@@ -250,10 +250,10 @@ pub const StreamHandler = struct {
     /// `cmd.exe` stops reading a line longer than 8191 characters, so a
     /// surface that answered forever would eventually wedge the prompt it
     /// was typing into. `per_run` replies of at most 80 bytes stay under
-    /// that line. A program that queries once per detection, or once per
-    /// start, does not reach it; one that queries a few times a second can
-    /// have the extra queries refused, and after `per_run` replies in one
-    /// run the surface answers no more until it is reset.
+    /// that line. One query per start stays far below it; a program that
+    /// starts more than `per_run` times in one pane, or queries a few times
+    /// a second, can have queries refused, and after `per_run` replies the
+    /// surface answers no more until a restart.
     ///
     /// Plain fields, no lock: every caller of `programStatus` runs under
     /// the renderer state mutex (the read thread, a continuation replay, a
@@ -2557,7 +2557,7 @@ pub const StreamHandler = struct {
     /// A reply is typed into every reader of the console, not only the
     /// program that asked, so it is rate limited by `ReplyBudget`. Longer
     /// than one pty write, it goes out as two; conhost reassembles an
-    /// escape sequence across writes (measured with gaps up to seconds).
+    /// escape sequence across writes.
     fn programStatus(
         self: *StreamHandler,
         cmd: terminal.osc.Command.ProgramStatus,
@@ -2614,11 +2614,11 @@ pub const StreamHandler = struct {
     }
 
     /// Start the reply budget over: full, with no drops carried in from a
-    /// previous run. `Termio.deepIdleTrim` calls this, so a child that
-    /// starts on this surface (a restart, which makes a new pseudoconsole)
-    /// does not begin with an empty budget or with the last run's count of
-    /// refused queries waiting to be reported. A deep idle does not reset
-    /// it: a quiet child causes one, and a bound a child can refill caps
+    /// previous run. `Surface.restartChildInner` calls this, so the child a
+    /// restart starts (into a new pseudoconsole) does not begin with an
+    /// empty budget or with the last run's count of refused queries waiting
+    /// to be reported. Nothing else resets it: a deep idle does not, because
+    /// a quiet child causes one, and a bound a child can refill caps
     /// nothing.
     pub fn resetReplyBudget(self: *StreamHandler) void {
         self.reply_budget = .{};
@@ -3930,6 +3930,16 @@ test "program status: a new child's restart reaches the budget" {
     );
 }
 
+test "program status: a deep idle does not refill the budget" {
+    // The idle tracker fires on inactivity, which a quiet child causes. A
+    // refill there would let a child spend one run's replies, wait out the
+    // timer, and spend another run's -- reopening the bound. The positive
+    // test above pins where the reset is; this pins where it is not.
+    try std.testing.expect(
+        std.mem.indexOf(u8, @embedFile("Termio.zig"), ".resetReplyBudget(") == null,
+    );
+}
+
 test "program status: a restarted surface starts with a full budget" {
     // A new child commonly queries as it starts. It must not inherit an
     // empty budget from whatever ran before it on the same surface.
@@ -3945,9 +3955,8 @@ test "program status: a restarted surface starts with a full budget" {
     defer answered.deinit(testing.allocator);
     try th.ptyWrites(&answered, testing.allocator);
 
-    // `Termio.deepIdleTrim` refills the budget (and `restartChildInner`
-    // calls it) through this, at the same instant, so only the refill can
-    // explain what follows.
+    // `Surface.restartChildInner` refills the budget through this, at the
+    // same instant, so only the refill can explain what follows.
     th.handler.resetReplyBudget();
     th.feed("\x1b]7501;?\x1b\\");
     answered.clearRetainingCapacity();
