@@ -250,8 +250,9 @@ pub const StreamHandler = struct {
     /// Plain fields, no lock: every caller of `programStatus` runs under
     /// the renderer state mutex (the read thread, a continuation replay, a
     /// host `writeVt`) or is the single read thread between its own calls.
-    /// Assigning `.{}` refills it; that is safe only where a host or user
-    /// action does it (a restart, going dormant), never from child output.
+    /// `resetReplyBudget` refills it, and is safe only where a host or user
+    /// action reaches it (a deep idle, a restart), never from child output:
+    /// dormancy leaves the budget alone and elapsed time refills it.
     pub const ReplyBudget = struct {
         tokens: u32 = burst,
 
