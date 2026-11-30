@@ -23,6 +23,14 @@
 //! later reaches the parser like every other sequence and is answered
 //! there.
 //!
+//! The hold is not tied to the cursor-inherit flag: the 1.25 build holds
+//! the child's first output for the same ~3 s when the pseudoconsole is
+//! created with no flags at all, which is how Wintty creates it. conhost
+//! takes the first DA1 reply it sees as the answer, whenever it arrives --
+//! a late one is still consumed, not typed, and does not hold the child's
+//! later output. Only the reader can answer before any of the child's
+//! output exists, so only the reader does.
+//!
 //! Pure: the reader owns the bytes and the reply path.
 const std = @import("std");
 

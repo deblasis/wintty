@@ -197,6 +197,19 @@ internal sealed partial class TabHost : UserControl, ITabHost
     }
 
     /// <summary>
+    /// The status glyph the header row is actually drawing, whether it
+    /// shows, and the word an assistive client reads beside it.
+    /// </summary>
+    internal (string Glyph, bool Shown, string Name)? TestSeamRenderedStatusH(TabModel tab)
+    {
+        if (!_iconRowByModel.TryGetValue(tab, out var row)) return null;
+        var g = row.Children.OfType<FontIcon>().FirstOrDefault(f => (f.Tag as string) == "program-status");
+        if (g is null) return null;
+        return (g.Glyph, g.Visibility == Visibility.Visible,
+            Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(g) ?? "");
+    }
+
+    /// <summary>
     /// What the horizontal strip is actually showing for <paramref name="tab"/>:
     /// its header TextBlock, the TabViewItem's own tooltip, and whether the
     /// home glyph stands in the title's place -- all off the live tree, so a
@@ -516,6 +529,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
         // slot (the pro family's stacked indicator cards).
         var statusGlyph = new FontIcon
         {
+            Tag = "program-status",
             Glyph = TabProgramStatusChrome.ProgramStatusGlyph(tab.ProgramStatus),
             FontFamily = (Microsoft.UI.Xaml.Media.FontFamily)
                 Application.Current.Resources["SymbolThemeFontFamily"],

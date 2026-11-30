@@ -1719,6 +1719,18 @@ fn restartChildInner(self: *Surface) !bool {
     // color, bell) instead of spending its fail-fast budget.
     self.io.terminal_stream.handler.teardown.store(false, .release);
 
+    // A restart brings a new pseudoconsole, so the previous child's reply
+    // budget goes with it: a program that queries as it starts must not
+    // inherit an empty budget or the last run's refused-query count. This is
+    // the only place the budget is refilled; a deep idle deliberately does
+    // not, because a quiet child causes one and could then refill a bound
+    // that exists to cap what a child can type into the console.
+    {
+        self.renderer_state.mutex.lockUncancelable(global.io());
+        defer self.renderer_state.mutex.unlock(global.io());
+        self.io.terminal_stream.handler.resetReplyBudget();
+    }
+
     self.io.mailbox.deinit(alloc);
     self.io.mailbox = run.mailbox;
 

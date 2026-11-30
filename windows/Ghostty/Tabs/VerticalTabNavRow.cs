@@ -244,6 +244,15 @@ internal sealed partial class VerticalTabNavRow : Grid
     /// </summary>
     internal string? TestSeamRenderedTooltip => ToolTipService.GetToolTip(this) as string;
 
+    /// <summary>
+    /// The program status glyph the row is actually drawing, whether it
+    /// shows, and the word an assistive client reads beside it.
+    /// </summary>
+    internal string TestSeamStatusGlyph => _status.Glyph;
+    internal bool TestSeamStatusShown => _status.Visibility == Visibility.Visible;
+    internal string TestSeamStatusName =>
+        Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(_status) ?? "";
+
     internal void Refresh(TabModel tab)
     {
         _tab = tab;

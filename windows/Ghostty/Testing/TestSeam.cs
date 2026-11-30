@@ -1172,6 +1172,50 @@ internal static class TestSeam
                 });
             }
 
+            case "tab-status":
+            {
+                // What a program status report put on each tab, and what
+                // the strip is drawing for it: the model value, and the
+                // glyph and word taken from the live element rather than
+                // recomputed, so a refresh that never reached the row is
+                // visible here.
+                var strip = window.TestSeamVerticalStrip;
+                return Json(json =>
+                {
+                    json.WriteStartObject();
+                    json.WriteBoolean("ok", true);
+                    json.WriteString("op", op);
+                    json.WriteBoolean("claimed", TabModel.ProgramStatusPresentationClaimed);
+                    json.WriteStartArray("tabs");
+                    for (int i = 0; i < manager.Tabs.Count; i++)
+                    {
+                        var tab = manager.Tabs[i];
+                        json.WriteStartObject();
+                        json.WriteNumber("index", i);
+                        json.WriteString("title", tab.EffectiveTitle);
+                        json.WriteString("status", tab.ProgramStatus.ToString());
+                        json.WriteBoolean("visible", Ghostty.Tabs.TabProgramStatusChrome.Visible(tab));
+                        json.WriteString("automation", Ghostty.Tabs.TabProgramStatusChrome.AutomationLabel(tab.ProgramStatus));
+                        json.WriteString("itemStatus", TabAccessibleText.Status(tab));
+                        json.WriteString("tooltip", tab.TooltipText);
+                        if (tab.HoverText is { } hover) json.WriteString("hover", hover);
+                        else json.WriteNull("hover");
+                        var drawn = strip?.TestSeamRenderedStatus(tab)
+                                    ?? strip?.TestSeamPinnedStatus(tab)
+                                    ?? window.TestSeamTabHost?.TestSeamRenderedStatusH(tab);
+                        if (drawn is { } d)
+                        {
+                            json.WriteString("renderedGlyph", d.Glyph);
+                            json.WriteBoolean("renderedShown", d.Shown);
+                            json.WriteString("renderedName", d.Name);
+                        }
+                        json.WriteEndObject();
+                    }
+                    json.WriteEndArray();
+                    json.WriteEndObject();
+                });
+            }
+
             case "probe":
                 // Reads only: where focus sits and how many KeyDown events
                 // the window content has seen. The one op that answers
