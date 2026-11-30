@@ -837,11 +837,13 @@ pub fn deepIdleTrim(self: *Termio) void {
     h.multipart_iterm2.deinit(h.alloc);
     h.multipart_iterm2 = .{};
     // The reply budget goes with the rest of the run's state: a child that
-    // starts on this surface (restart, or waking from dormancy) commonly
-    // queries as it starts, and must not inherit an empty budget from
-    // whatever ran before it. A host or user action reaches here, never
-    // child output, which is what makes the refill safe.
-    h.reply_budget = .{};
+    // starts on this surface commonly queries as it starts, and must not
+    // begin with an empty budget or the last run's refused-query count.
+    // This runs on a host-driven deep idle and on a user restart; dormancy
+    // leaves the budget alone and elapsed time refills it. A host or user
+    // action is what makes the refill safe: nothing in child output
+    // reaches here.
+    h.resetReplyBudget();
     h.kittyClipboardWriteAbort();
 }
 

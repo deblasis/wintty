@@ -2538,7 +2538,10 @@ pub const StreamHandler = struct {
     /// consumed on the way and the query goes unanswered.
     ///
     /// A reply is typed into every reader of the console, not only the
-    /// program that asked, so it is rate limited by `ReplyBudget`.
+    /// program that asked, so it is rate limited by `ReplyBudget`. The
+    /// reply is longer than one pty write and goes out as two writes in a
+    /// row; conhost gives up on an escape sequence whose tail arrives more
+    /// than about a third of a second later, so they must not be separated.
     fn programStatus(
         self: *StreamHandler,
         cmd: terminal.osc.Command.ProgramStatus,
@@ -2592,6 +2595,22 @@ pub const StreamHandler = struct {
             self.reply_budget_dropped,
         });
         self.reply_budget_dropped = 0;
+    }
+
+    /// Start the reply budget over: full, with no drops carried in from a
+    /// previous run. `Termio.deepIdleTrim` calls this, so a child that
+    /// starts on this surface (a host-driven deep idle, or a user restart)
+    /// does not begin with an empty budget or with the last run's count of
+    /// refused queries waiting to be reported.
+    pub fn resetReplyBudget(self: *StreamHandler) void {
+        self.reply_budget = .{};
+        self.reply_budget_dropped = 0;
+        self.reply_budget_warned_ms = null;
+    }
+
+    /// Support queries refused since the last warning. For tests.
+    fn replyBudgetPendingDrops(self: *const StreamHandler) usize {
+        return self.reply_budget_dropped;
     }
 
     /// A lifetime event for the embedder's program status records, sent
@@ -3857,14 +3876,35 @@ test "program status: a restarted surface starts with a full budget" {
     try th.ptyWrites(&answered, testing.allocator);
 
     // `Termio.deepIdleTrim` refills the budget (and `restartChildInner`
-    // calls it), at the same instant, so only the refill can explain what
-    // follows. TestHandler has no Termio to drive, so this is the same
-    // assignment that function makes.
-    th.handler.reply_budget = .{};
+    // calls it) through this, at the same instant, so only the refill can
+    // explain what follows.
+    th.handler.resetReplyBudget();
     th.feed("\x1b]7501;?\x1b\\");
     answered.clearRetainingCapacity();
     try th.ptyWrites(&answered, testing.allocator);
     try testing.expectEqual(@as(usize, 1), countReplies(answered.items));
+}
+
+test "program status: a refill clears the drop count" {
+    // Drops are reported per run. A new run must not open with a count of
+    // queries the previous one had refused.
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    var enabled: std.atomic.Value(bool) = .init(true);
+    th.handler.program_status = &enabled;
+
+    // Spend the budget, then refuse several more inside one interval.
+    for (0..StreamHandler.ReplyBudget.burst + 5) |_| th.feed("\x1b]7501;?\x1b\\");
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, StreamHandler.ReplyBudget.burst), countReplies(answered.items));
+    try testing.expect(th.handler.replyBudgetPendingDrops() > 0);
+
+    th.handler.resetReplyBudget();
+    try testing.expectEqual(@as(usize, 0), th.handler.replyBudgetPendingDrops());
 }
 
 test "program status: opted in, a report reaches the surface with every field" {

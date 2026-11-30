@@ -460,6 +460,11 @@ const WindowsPty = struct {
     /// query goes unanswered, and a program reads that as unsupported. The
     /// fallback paths log at `warn` so this loss of capability is visible
     /// in diagnostics.
+    ///
+    /// The in-box conhost also holds no startup handshake when the
+    /// pseudoconsole is created with no flags, as Wintty creates it: the
+    /// child's first output is not held there, and a device attributes
+    /// reply that arrives late is consumed whenever it lands.
     fn resolvePseudoConsoleApi() void {
         const fallback: PseudoConsoleApi = .{
             .create = windows.exp.kernel32.CreatePseudoConsole,
