@@ -241,11 +241,19 @@ pub const StreamHandler = struct {
     /// answered once per query.
     ///
     /// A token bucket: `burst` tokens, one minted per `interval_ms`, capped
-    /// at `burst`. It bounds a rate, not a count: in any window of W ms at
-    /// most `burst + W / interval_ms` replies leave, and a program querying
-    /// at or below one per interval is always answered. The specification
-    /// asks for one query per detection, so a conforming program never
-    /// meets the limit.
+    /// at `burst`. In any window of W ms at most `burst + W / interval_ms`
+    /// replies leave, and a program querying at or below one per interval
+    /// is answered in full.
+    ///
+    /// A run also has a total budget, `per_run`. The rate alone is not
+    /// enough: one reply a second is still typed input every second, and
+    /// `cmd.exe` stops reading a line longer than 8191 characters, so a
+    /// surface that answered forever would eventually wedge the prompt it
+    /// was typing into. `per_run` replies of at most 80 bytes stay under
+    /// that line. A program that queries once per detection, or once per
+    /// start, does not reach it; one that queries a few times a second can
+    /// have the extra queries refused, and after `per_run` replies in one
+    /// run the surface answers no more until it is reset.
     ///
     /// Plain fields, no lock: every caller of `programStatus` runs under
     /// the renderer state mutex (the read thread, a continuation replay, a
@@ -256,12 +264,18 @@ pub const StreamHandler = struct {
     pub const ReplyBudget = struct {
         tokens: u32 = burst,
 
+        /// Replies this run has left, at most `per_run`.
+        remaining: u32 = per_run,
+
         /// `reply_now_ms` of the last refill point; null until the first
         /// `take`, so an unread or stale clock mints at most `burst`.
         last_ms: ?u64 = null,
 
         pub const burst: u32 = 3;
         pub const interval_ms: u64 = 1000;
+        /// 64 replies of at most 80 bytes are 5120 characters, under the
+        /// 8191 a cmd.exe input line holds.
+        pub const per_run: u32 = 64;
 
         /// Whether a reply may be written at `now_ms`.
         pub fn take(self: *ReplyBudget, now_ms: u64) bool {
@@ -275,8 +289,9 @@ pub const StreamHandler = struct {
                 self.last_ms = now_ms;
             }
 
-            if (self.tokens == 0) return false;
+            if (self.tokens == 0 or self.remaining == 0) return false;
             self.tokens -= 1;
+            self.remaining -= 1;
             return true;
         }
     };
@@ -2539,10 +2554,9 @@ pub const StreamHandler = struct {
     /// consumed on the way and the query goes unanswered.
     ///
     /// A reply is typed into every reader of the console, not only the
-    /// program that asked, so it is rate limited by `ReplyBudget`. The
-    /// reply is longer than one pty write and goes out as two writes in a
-    /// row; conhost gives up on an escape sequence whose tail arrives more
-    /// than about a third of a second later, so they must not be separated.
+    /// program that asked, so it is rate limited by `ReplyBudget`. Longer
+    /// than one pty write, it goes out as two; conhost reassembles an
+    /// escape sequence across writes (measured with gaps up to seconds).
     fn programStatus(
         self: *StreamHandler,
         cmd: terminal.osc.Command.ProgramStatus,
@@ -2612,6 +2626,11 @@ pub const StreamHandler = struct {
     /// Support queries refused since the last warning. For tests.
     fn replyBudgetPendingDrops(self: *const StreamHandler) usize {
         return self.reply_budget_dropped;
+    }
+
+    /// The last warning's clock, null when none. For tests.
+    fn replyBudgetWarnedAt(self: *const StreamHandler) ?u64 {
+        return self.reply_budget_warned_ms;
     }
 
     /// A lifetime event for the embedder's program status records, sent
@@ -3861,6 +3880,53 @@ test "program status: the budget is per surface" {
     try testing.expectEqual(@as(usize, 1), countReplies(fresh.items));
 }
 
+test "program status: a run answers at most its total, then stops" {
+    // One reply a second is still typed input every second, and a cmd.exe
+    // input line stops at 8191 characters. Paced at the rate limit, a run
+    // still stops after ReplyBudget.per_run replies.
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    var enabled: std.atomic.Value(bool) = .init(true);
+    th.handler.program_status = &enabled;
+    const budget = StreamHandler.ReplyBudget;
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    for (0..budget.per_run) |_| {
+        th.feed("\x1b]7501;?\x1b\\");
+        th.handler.reply_now_ms = th.handler.reply_now_ms.? + budget.interval_ms;
+    }
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, budget.per_run), countReplies(answered.items));
+
+    // One more interval, one more query: the rate allows it, the run does not.
+    th.feed("\x1b]7501;?\x1b\\");
+    th.handler.reply_now_ms = th.handler.reply_now_ms.? + budget.interval_ms;
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), countReplies(answered.items));
+
+    // A new run answers again.
+    th.handler.resetReplyBudget();
+    th.feed("\x1b]7501;?\x1b\\");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), countReplies(answered.items));
+}
+
+test "program status: a run's reset reaches the budget" {
+    // The budget only learns a run ended through Termio.deepIdleTrim. A
+    // Termio needs a config, a backend and a loop, so nothing in this suite
+    // builds one, and deleting that one call would leave every other test
+    // green. This pins the call the suite cannot reach.
+    try std.testing.expect(
+        std.mem.indexOf(u8, @embedFile("Termio.zig"), "h.resetReplyBudget();") != null,
+    );
+}
+
 test "program status: a restarted surface starts with a full budget" {
     // A new child commonly queries as it starts. It must not inherit an
     // empty budget from whatever ran before it on the same surface.
@@ -3906,6 +3972,7 @@ test "program status: a refill clears the drop count" {
 
     th.handler.resetReplyBudget();
     try testing.expectEqual(@as(usize, 0), th.handler.replyBudgetPendingDrops());
+    try testing.expectEqual(@as(?u64, null), th.handler.replyBudgetWarnedAt());
 }
 
 test "program status: opted in, a report reaches the surface with every field" {
