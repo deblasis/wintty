@@ -218,6 +218,68 @@ pub const StreamHandler = struct {
     /// for a pane that is already non-functional.
     teardown: std.atomic.Value(bool) = .init(false),
 
+    /// Allowance of OSC 7501 support replies, per surface. See `ReplyBudget`.
+    reply_budget: ReplyBudget = .{},
+
+    /// Milliseconds on the `.awake` clock, for the reply budget. Null reads
+    /// the real clock; a test sets a number and advances it itself, so a
+    /// budget test never depends on how fast the machine runs.
+    reply_now_ms: ?u64 = null,
+
+    /// Support queries refused by `reply_budget` since the last warning.
+    reply_budget_dropped: usize = 0,
+
+    /// `reply_now_ms` of the last "budget exhausted" warning, null for never.
+    reply_budget_warned_ms: ?u64 = null,
+
+    /// Per-surface bound on OSC 7501 support replies.
+    ///
+    /// Under ConPTY a reply is typed into every reader of the console:
+    /// conhost has one input queue per console and no way to address only
+    /// the program that asked. An unbounded reply count is therefore
+    /// unbounded typed input, so a child that floods the query must not be
+    /// answered once per query.
+    ///
+    /// A token bucket: `burst` tokens, one minted per `interval_ms`, capped
+    /// at `burst`. It bounds a rate, not a count: in any window of W ms at
+    /// most `burst + W / interval_ms` replies leave, and a program querying
+    /// at or below one per interval is always answered. The specification
+    /// asks for one query per detection, so a conforming program never
+    /// meets the limit.
+    ///
+    /// Plain fields, no lock: every caller of `programStatus` runs under
+    /// the renderer state mutex (the read thread, a continuation replay, a
+    /// host `writeVt`) or is the single read thread between its own calls.
+    /// Assigning `.{}` refills it; that is safe only where a host or user
+    /// action does it (a restart, going dormant), never from child output.
+    pub const ReplyBudget = struct {
+        tokens: u32 = burst,
+
+        /// `reply_now_ms` of the last refill point; null until the first
+        /// `take`, so an unread or stale clock mints at most `burst`.
+        last_ms: ?u64 = null,
+
+        pub const burst: u32 = 3;
+        pub const interval_ms: u64 = 1000;
+
+        /// Whether a reply may be written at `now_ms`.
+        pub fn take(self: *ReplyBudget, now_ms: u64) bool {
+            if (self.last_ms) |last| {
+                // Whole intervals mint tokens; a partial one keeps its
+                // remainder. A clock that steps backwards mints nothing.
+                const whole = (now_ms -| last) / interval_ms;
+                self.tokens = @min(self.tokens + whole, burst);
+                self.last_ms = last + whole * interval_ms;
+            } else {
+                self.last_ms = now_ms;
+            }
+
+            if (self.tokens == 0) return false;
+            self.tokens -= 1;
+            return true;
+        }
+    };
+
     pub const Stream = terminal.Stream(StreamHandler);
 
     /// True if we have tmux control mode built in.
@@ -2466,6 +2528,17 @@ pub const StreamHandler = struct {
     /// embedder opted in (termio.program_status): an embedder that keeps no
     /// records must not claim support, so the query goes unanswered and
     /// reports are dropped here rather than forwarded to nobody.
+    ///
+    /// The reply goes down the pty's input as VT bytes, the one path a
+    /// reply can take: the bundled conpty passes an OSC on its input through
+    /// to the child. It must not be wrapped as win32 input mode keys with
+    /// Escape as VK_ESCAPE, because conhost drops the key-down of a
+    /// VK_ESCAPE record and the reply reaches the program without its
+    /// leading Escape. Under the in-box conhost fallback the reply is
+    /// consumed on the way and the query goes unanswered.
+    ///
+    /// A reply is typed into every reader of the console, not only the
+    /// program that asked, so it is rate limited by `ReplyBudget`.
     fn programStatus(
         self: *StreamHandler,
         cmd: terminal.osc.Command.ProgramStatus,
@@ -2473,17 +2546,52 @@ pub const StreamHandler = struct {
         if (!self.program_status.load(.acquire)) return;
         switch (cmd) {
             // The only bytes this protocol ever writes back: the fixed
-            // reply, ended with the query's own terminator.
-            .query => |terminator| self.messageWriter(.{ .write_stable = switch (terminator) {
-                .bel => "\x1b]7501;?\x07",
-                .st => "\x1b]7501;?\x1b\\",
-            } }),
+            // reply, ended with the query's own terminator. The body is the
+            // library's `query_reply`, the same one libghostty-vt and every
+            // other terminal that answers send; a program that reads the
+            // accepted states and kinds from the reply needs them here.
+            .query => |terminator| {
+                if (!self.reply_budget.take(self.replyNowMs())) {
+                    self.replyBudgetExhausted();
+                    return;
+                }
+                self.messageWriter(.{ .write_stable = switch (terminator) {
+                    .bel => "\x1b]7501;" ++ terminal.osc.program_status.query_reply ++ "\x07",
+                    .st => "\x1b]7501;" ++ terminal.osc.program_status.query_reply ++ "\x1b\\",
+                } });
+            },
 
             .report => |report| {
                 const owned = try apprt.action.ProgramStatus.Owned.create(self.alloc, report);
                 self.surfaceMessageWriter(.{ .program_status = .{ .report = owned } });
             },
         }
+    }
+
+    /// The reply budget's clock: the test override if one is set, else the
+    /// monotonic clock `messageWriter` already reads on this thread.
+    fn replyNowMs(self: *const StreamHandler) u64 {
+        return self.reply_now_ms orelse @max(
+            0,
+            std.Io.Timestamp.now(global.io(), .awake).toMilliseconds(),
+        );
+    }
+
+    /// A support query the reply budget refused. Counted and warned about
+    /// on its own: the pty write backlog is not full here, so the backlog
+    /// message would send an operator looking for a stall that isn't there.
+    fn replyBudgetExhausted(self: *StreamHandler) void {
+        self.reply_budget_dropped += 1;
+
+        const now = self.replyNowMs();
+        if (self.reply_budget_warned_ms) |last| {
+            if (now -| last < ReplyBudget.interval_ms) return;
+        }
+        self.reply_budget_warned_ms = now;
+        log.warn("OSC 7501 reply budget exhausted, dropped {} support queries", .{
+            self.reply_budget_dropped,
+        });
+        self.reply_budget_dropped = 0;
     }
 
     /// A lifetime event for the embedder's program status records, sent
@@ -2663,6 +2771,8 @@ const TestHandler = struct {
             .pwd_reported = false,
             .pwd_refused = false,
             .teardown = .init(false),
+            // The test's clock for the reply budget, advanced by assignment.
+            .reply_now_ms = 0,
         };
     }
 
@@ -3538,25 +3648,32 @@ test "program status: not opted in, the query gets no reply and nothing reaches 
     try testing.expectEqual(@as(usize, 0), drainProgramStatus(&th, &seen));
 }
 
-test "program status: opted in, the query is answered with its own terminator" {
+test "program status: opted in, the reply is the spec body, ended with the query's own terminator" {
+    // What the app's pty reader sends must be byte-identical to what
+    // libghostty-vt's handler writes (stream_terminal.zig, the
+    // `program_status` query arm): both compose
+    // `osc.program_status.query_reply`, so a drift in either is a drift in
+    // this string. Asserting against a second literal here would only prove
+    // the file agrees with itself.
     const testing = std.testing;
     var th: TestHandler = undefined;
     try th.init(testing.allocator);
     defer th.deinit(testing.allocator);
     var enabled: std.atomic.Value(bool) = .init(true);
     th.handler.program_status = &enabled;
+    const reply = "\x1b]7501;" ++ terminal.osc.program_status.query_reply;
 
     var answered: std.ArrayList(u8) = .empty;
     defer answered.deinit(testing.allocator);
 
     th.feed("\x1b]7501;?\x1b\\");
     try th.ptyWrites(&answered, testing.allocator);
-    try testing.expectEqualStrings("\x1b]7501;?\x1b\\", answered.items);
+    try testing.expectEqualStrings(reply ++ "\x1b\\", answered.items);
 
     answered.clearRetainingCapacity();
     th.feed("\x1b]7501;?\x07");
     try th.ptyWrites(&answered, testing.allocator);
-    try testing.expectEqualStrings("\x1b]7501;?\x07", answered.items);
+    try testing.expectEqualStrings(reply ++ "\x07", answered.items);
 
     // The query is not a report.
     var seen: [8]SeenProgramStatus = undefined;
@@ -3568,6 +3685,186 @@ test "program status: opted in, the query is answered with its own terminator" {
     th.feed("\x1b]7501;?\x1b\\");
     try th.ptyWrites(&answered, testing.allocator);
     try testing.expectEqualStrings("", answered.items);
+}
+
+/// Count the OSC 7501 replies among what the handler queued for the pty.
+/// `ptyWrites` concatenates every queued write, so replies are counted by
+/// their introducer rather than assumed to be one write each.
+fn countReplies(answered: []const u8) usize {
+    return std.mem.count(u8, answered, "\x1b]7501;");
+}
+
+test "program status: a burst of queries gets the burst allowance, then silence" {
+    // A reply is typed into every reader of the console (ConPTY cannot
+    // address only the asker), so an unbounded reply count is unbounded
+    // typed input. One read carrying a thousand queries is answered a
+    // bounded number of times. The test owns the clock, so this is the same
+    // number on a loaded machine as on an idle one.
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    var enabled: std.atomic.Value(bool) = .init(true);
+    th.handler.program_status = &enabled;
+
+    var query: std.ArrayList(u8) = .empty;
+    defer query.deinit(testing.allocator);
+    for (0..1000) |_| try query.appendSlice(testing.allocator, "\x1b]7501;?\x1b\\");
+    th.feed(query.items);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(
+        @as(usize, StreamHandler.ReplyBudget.burst),
+        countReplies(answered.items),
+    );
+}
+
+test "program status: the reply budget refills one per interval" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    var enabled: std.atomic.Value(bool) = .init(true);
+    th.handler.program_status = &enabled;
+    const budget = StreamHandler.ReplyBudget;
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // Empty the budget.
+    for (0..budget.burst) |_| th.feed("\x1b]7501;?\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, budget.burst), countReplies(answered.items));
+
+    // One interval short of the last refill point: still nothing.
+    th.handler.reply_now_ms = th.handler.reply_now_ms.? + budget.interval_ms - 1;
+    th.feed("\x1b]7501;?\x1b\\");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), countReplies(answered.items));
+
+    // On the interval: exactly one more, and a second query in the same
+    // instant is refused.
+    th.handler.reply_now_ms = th.handler.reply_now_ms.? + 1;
+    th.feed("\x1b]7501;?\x1b\\" ++ "\x1b]7501;?\x1b\\");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), countReplies(answered.items));
+}
+
+test "program status: a long idle refills the budget to the allowance, not past it" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    var enabled: std.atomic.Value(bool) = .init(true);
+    th.handler.program_status = &enabled;
+    const budget = StreamHandler.ReplyBudget;
+
+    // Empty it, then let forty intervals pass.
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    for (0..budget.burst) |_| th.feed("\x1b]7501;?\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    th.handler.reply_now_ms = th.handler.reply_now_ms.? + 40 * budget.interval_ms;
+
+    var query: std.ArrayList(u8) = .empty;
+    defer query.deinit(testing.allocator);
+    for (0..100) |_| try query.appendSlice(testing.allocator, "\x1b]7501;?\x1b\\");
+    th.feed(query.items);
+    // Only what the idle period allowed: the first drain above already
+    // holds the replies that emptied the budget.
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, budget.burst), countReplies(answered.items));
+}
+
+test "program status: the budget never refuses another terminal response" {
+    // The budget gates exactly one call site, the 7501 reply. With the
+    // budget empty, a cursor position report asked for in the same breath
+    // is still answered. (User keystrokes never enter the handler at all:
+    // they go Surface.keyCallback -> the termio mailbox directly.)
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    var enabled: std.atomic.Value(bool) = .init(true);
+    th.handler.program_status = &enabled;
+
+    for (0..StreamHandler.ReplyBudget.burst) |_| th.feed("\x1b]7501;?\x1b\\");
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+
+    th.feed("\x1b[6n");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expect(std.mem.startsWith(u8, answered.items, "\x1b["));
+    try testing.expect(std.mem.endsWith(u8, answered.items, "R"));
+
+    // ...while the 7501 reply, same instant, is still refused.
+    th.feed("\x1b]7501;?\x1b\\");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), countReplies(answered.items));
+}
+
+test "program status: the budget is per surface" {
+    const testing = std.testing;
+    var a: TestHandler = undefined;
+    try a.init(testing.allocator);
+    defer a.deinit(testing.allocator);
+    var b: TestHandler = undefined;
+    try b.init(testing.allocator);
+    defer b.deinit(testing.allocator);
+    var enabled: std.atomic.Value(bool) = .init(true);
+    a.handler.program_status = &enabled;
+    b.handler.program_status = &enabled;
+
+    // Surface A spends its whole budget.
+    for (0..StreamHandler.ReplyBudget.burst) |_| a.feed("\x1b]7501;?\x1b\\");
+    var spent: std.ArrayList(u8) = .empty;
+    defer spent.deinit(testing.allocator);
+    try a.ptyWrites(&spent, testing.allocator);
+    try testing.expectEqual(
+        @as(usize, StreamHandler.ReplyBudget.burst),
+        countReplies(spent.items),
+    );
+
+    // Surface B, same instant, still has all of its allowance.
+    b.feed("\x1b]7501;?\x1b\\");
+    var fresh: std.ArrayList(u8) = .empty;
+    defer fresh.deinit(testing.allocator);
+    try b.ptyWrites(&fresh, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), countReplies(fresh.items));
+}
+
+test "program status: a restarted surface starts with a full budget" {
+    // A new child commonly queries as it starts. It must not inherit an
+    // empty budget from whatever ran before it on the same surface.
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    var enabled: std.atomic.Value(bool) = .init(true);
+    th.handler.program_status = &enabled;
+
+    for (0..StreamHandler.ReplyBudget.burst) |_| th.feed("\x1b]7501;?\x1b\\");
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+
+    // `Termio.deepIdleTrim` refills the budget (and `restartChildInner`
+    // calls it), at the same instant, so only the refill can explain what
+    // follows. TestHandler has no Termio to drive, so this is the same
+    // assignment that function makes.
+    th.handler.reply_budget = .{};
+    th.feed("\x1b]7501;?\x1b\\");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), countReplies(answered.items));
 }
 
 test "program status: opted in, a report reaches the surface with every field" {

@@ -454,9 +454,12 @@ const WindowsPty = struct {
     /// strips the Kitty graphics (APC) and Sixel (DCS) sequences that
     /// only the bundled conpty.dll forwards. An in-box conhost older than
     /// the unconditional Win32 input request also leaves modified Enter on
-    /// the legacy path; the bundled conpty requests mode 9001. The fallback
-    /// paths log at `warn` so this loss of capability is visible in
-    /// diagnostics.
+    /// the legacy path; the bundled conpty requests mode 9001. The in-box
+    /// input parser also consumes any OSC it is sent, so a terminal reply
+    /// to an OSC query never reaches the child there: the OSC 7501 support
+    /// query goes unanswered, and a program reads that as unsupported. The
+    /// fallback paths log at `warn` so this loss of capability is visible
+    /// in diagnostics.
     fn resolvePseudoConsoleApi() void {
         const fallback: PseudoConsoleApi = .{
             .create = windows.exp.kernel32.CreatePseudoConsole,
