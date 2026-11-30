@@ -258,9 +258,10 @@ pub const StreamHandler = struct {
     /// Plain fields, no lock: every caller of `programStatus` runs under
     /// the renderer state mutex (the read thread, a continuation replay, a
     /// host `writeVt`) or is the single read thread between its own calls.
-    /// `resetReplyBudget` refills it, and is safe only where a host or user
-    /// action reaches it (a deep idle, a restart), never from child output:
-    /// dormancy leaves the budget alone and elapsed time refills it.
+    /// `resetReplyBudget` refills it at a restart, where a new
+    /// pseudoconsole replaces the one the old count described. Nothing a
+    /// child can cause refills it: a deep idle does not, and neither does
+    /// time alone.
     pub const ReplyBudget = struct {
         tokens: u32 = burst,
 
@@ -2614,9 +2615,11 @@ pub const StreamHandler = struct {
 
     /// Start the reply budget over: full, with no drops carried in from a
     /// previous run. `Termio.deepIdleTrim` calls this, so a child that
-    /// starts on this surface (a host-driven deep idle, or a user restart)
+    /// starts on this surface (a restart, which makes a new pseudoconsole)
     /// does not begin with an empty budget or with the last run's count of
-    /// refused queries waiting to be reported.
+    /// refused queries waiting to be reported. A deep idle does not reset
+    /// it: a quiet child causes one, and a bound a child can refill caps
+    /// nothing.
     pub fn resetReplyBudget(self: *StreamHandler) void {
         self.reply_budget = .{};
         self.reply_budget_dropped = 0;
@@ -3917,13 +3920,13 @@ test "program status: a run answers at most its total, then stops" {
     try testing.expectEqual(@as(usize, 1), countReplies(answered.items));
 }
 
-test "program status: a run's reset reaches the budget" {
-    // The budget only learns a run ended through Termio.deepIdleTrim. A
-    // Termio needs a config, a backend and a loop, so nothing in this suite
-    // builds one, and deleting that one call would leave every other test
-    // green. This pins the call the suite cannot reach.
+test "program status: a new child's restart reaches the budget" {
+    // The budget only learns a run ended through Surface.restartChildInner.
+    // A Surface needs an app, a window and a backend, so nothing in this
+    // suite builds one, and deleting that one call would leave every other
+    // test green. This pins the call the suite cannot reach.
     try std.testing.expect(
-        std.mem.indexOf(u8, @embedFile("Termio.zig"), "h.resetReplyBudget();") != null,
+        std.mem.indexOf(u8, @embedFile("../Surface.zig"), "handler.resetReplyBudget();") != null,
     );
 }
 
