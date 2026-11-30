@@ -210,6 +210,15 @@ internal sealed partial class VerticalTabPinnedRow : Grid
     }
 
     /// <summary>
+    /// The program status glyph the square is actually drawing, whether it
+    /// shows, and the word an assistive client reads beside it.
+    /// </summary>
+    internal string TestSeamStatusGlyph => _status.Glyph;
+    internal bool TestSeamStatusShown => _status.Visibility == Visibility.Visible;
+    internal string TestSeamStatusName =>
+        AutomationProperties.GetName(_status) ?? "";
+
+    /// <summary>
     /// Everything that follows the tab's title or transient state: the
     /// tooltip, the bell, and the text an assistive client reads.
     ///

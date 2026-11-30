@@ -6107,6 +6107,25 @@ internal sealed partial class VerticalTabStrip : UserControl
             ? (row.TestSeamRenderedTitle, row.TestSeamRenderedTooltip, item.Icon, row.TestSeamShowsHomeGlyph)
             : null;
 
+    /// <summary>
+    /// The status glyph the tab's own row is drawing, whether it shows, and
+    /// the word an assistive client reads beside it. Null when the tab has
+    /// no body row (it lives on the pinned shelf).
+    /// </summary>
+    internal (string Glyph, bool Shown, string Name)? TestSeamRenderedStatus(TabModel tab)
+        => _items.TryGetValue(tab, out var item)
+           && item.Content is VerticalTabNavRow row
+            ? (row.TestSeamStatusGlyph, row.TestSeamStatusShown, row.TestSeamStatusName)
+            : null;
+
+    /// <summary>
+    /// The same three, from the pinned square.
+    /// </summary>
+    internal (string Glyph, bool Shown, string Name)? TestSeamPinnedStatus(TabModel tab)
+        => _pinnedRows.TryGetValue(tab, out var row)
+            ? (row.TestSeamStatusGlyph, row.TestSeamStatusShown, row.TestSeamStatusName)
+            : null;
+
 
     /// The rail's inventory, top to bottom: the pinned shelf, then the
     /// list. Reported in tree order rather than projection order because
