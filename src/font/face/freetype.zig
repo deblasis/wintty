@@ -580,9 +580,21 @@ pub const Face = struct {
                         .normal,
                 );
 
-                // Copy the glyph's bitmap, making sure
-                // that it's 8bpp and densely packed.
-                if (freetype.c.FT_Bitmap_Convert(
+                // A color font can render an outline glyph as BGRA, which
+                // is what a glyph with color layers comes out as.
+                // FT_Bitmap_Convert produces 8bpp grayscale from any input,
+                // including 32bpp BGRA, and would discard the color, so copy
+                // those as they are. Everything else is converted to a dense
+                // 8bpp bitmap.
+                if (glyph.*.bitmap.pixel_mode == freetype.c.FT_PIXEL_MODE_BGRA) {
+                    if (freetype.c.FT_Bitmap_Copy(
+                        self.lib.lib.handle,
+                        &glyph.*.bitmap,
+                        &bitmap,
+                    ) != 0) {
+                        return error.BitmapHandlingError;
+                    }
+                } else if (freetype.c.FT_Bitmap_Convert(
                     self.lib.lib.handle,
                     &glyph.*.bitmap,
                     &bitmap,
@@ -757,8 +769,16 @@ pub const Face = struct {
         // We assume the rest of this that it is non-zero so this is important.
         assert(px_width > 0 and px_height > 0);
 
-        // If this doesn't match then something is wrong.
-        assert(px_width * atlas.format.depth() == bitmap.pitch);
+        // The atlas copies whole rows of width * depth bytes, so a bitmap
+        // whose rows are padded would be read past its useful pixels.
+        if (px_width * atlas.format.depth() != bitmap.pitch) {
+            log.warn("glyph={} pitch={} expected={}", .{
+                glyph_index,
+                bitmap.pitch,
+                px_width * atlas.format.depth(),
+            });
+            return error.WrongAtlas;
+        }
 
         // Allocate our texture atlas region and copy our bitmap in to it.
         const region = try atlas.reserve(alloc, px_width, px_height);
@@ -1221,6 +1241,137 @@ test "color emoji" {
         const glyph_id = ft_font.glyphIndex('🥸').?;
         try testing.expect(ft_font.isColorGlyph(glyph_id));
     }
+}
+
+/// Segoe UI Emoji from the machine, the color font Windows ships. It is
+/// absent on stripped images, so tests built on it skip when it is missing.
+const SegoeEmoji = struct {
+    const path = "C:/Windows/Fonts/seguiemj.ttf";
+
+    bytes: [:0]const u8,
+    lib: Library,
+    face: Face,
+
+    fn init() !SegoeEmoji {
+        if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+
+        const alloc = testing.allocator;
+        const bytes = std.Io.Dir.cwd().readFileAllocOptions(
+            testing.io,
+            path,
+            alloc,
+            .limited(1 << 30),
+            .of(u8),
+            0,
+        ) catch |err| switch (err) {
+            error.FileNotFound => {
+                std.debug.print("skipping: {s} not found\n", .{path});
+                return error.SkipZigTest;
+            },
+            else => return err,
+        };
+        errdefer alloc.free(bytes);
+
+        var lib = try Library.init(alloc);
+        errdefer lib.deinit();
+
+        const face = try Face.init(lib, bytes, .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } });
+
+        return .{ .bytes = bytes, .lib = lib, .face = face };
+    }
+
+    fn deinit(self: *SegoeEmoji) void {
+        self.face.deinit();
+        self.lib.deinit();
+        testing.allocator.free(self.bytes);
+        self.* = undefined;
+    }
+
+    fn metrics(self: *SegoeEmoji) font.Metrics {
+        return font.Metrics.calc(self.face.getMetrics());
+    }
+};
+
+/// Whether a BGRA atlas region holds a visible pixel whose channels
+/// disagree. Grayscale stored as BGRA repeats one value across B, G and R.
+fn regionHasColor(atlas: *const font.Atlas, glyph: Glyph) bool {
+    for (0..glyph.height) |y| {
+        for (0..glyph.width) |x| {
+            const px = atlas.data[((glyph.atlas_y + y) * atlas.size + glyph.atlas_x + x) * 4 ..][0..4];
+            if (px[3] == 0) continue;
+            if (px[0] != px[1] or px[1] != px[2]) return true;
+        }
+    }
+    return false;
+}
+
+test "renderGlyph keeps color for a glyph with COLR layers" {
+    var fixture = try SegoeEmoji.init();
+    defer fixture.deinit();
+
+    const alloc = testing.allocator;
+    var atlas = try font.Atlas.init(alloc, 512, .bgra);
+    defer atlas.deinit(alloc);
+
+    const index = fixture.face.glyphIndex(0x1F602).?;
+    try testing.expect(fixture.face.isColorGlyph(index));
+
+    const glyph = try fixture.face.renderGlyph(alloc, &atlas, index, .{
+        .grid_metrics = fixture.metrics(),
+    });
+
+    try testing.expect(glyph.width > 0 and glyph.height > 0);
+    try testing.expect(regionHasColor(&atlas, glyph));
+}
+
+test "renderGlyph rejects a color bitmap in the grayscale atlas" {
+    // The grayscale atlas cannot hold BGRA pixels. Converting them to gray
+    // would draw a color emoji as a gray blob, so a mismatch is an error.
+    const alloc = testing.allocator;
+    const testFont = font.embedded.emoji;
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
+    var atlas = try font.Atlas.init(alloc, 512, .grayscale);
+    defer atlas.deinit(alloc);
+
+    var face = try Face.init(lib, testFont, .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } });
+    defer face.deinit();
+
+    const index = face.glyphIndex('🥸').?;
+    try testing.expect(face.isColorGlyph(index));
+    try testing.expectError(error.WrongAtlas, face.renderGlyph(alloc, &atlas, index, .{
+        .grid_metrics = font.Metrics.calc(face.getMetrics()),
+    }));
+}
+
+test "renderGlyph keeps a monochrome outline grayscale in a color font" {
+    // A color font has plain outlines too. 'A' has no color layers, so it
+    // takes the outline path and has to stay grayscale, not fail as a
+    // mismatch or come out tinted.
+    var fixture = try SegoeEmoji.init();
+    defer fixture.deinit();
+
+    const alloc = testing.allocator;
+    var atlas = try font.Atlas.init(alloc, 512, .grayscale);
+    defer atlas.deinit(alloc);
+
+    const index = fixture.face.glyphIndex('A').?;
+    try testing.expect(!fixture.face.isColorGlyph(index));
+
+    const glyph = try fixture.face.renderGlyph(alloc, &atlas, index, .{
+        .grid_metrics = fixture.metrics(),
+    });
+
+    try testing.expect(glyph.width > 0 and glyph.height > 0);
+    var inked = false;
+    for (0..glyph.height) |y| {
+        for (0..glyph.width) |x| {
+            if (atlas.data[(glyph.atlas_y + y) * atlas.size + glyph.atlas_x + x] != 0) inked = true;
+        }
+    }
+    try testing.expect(inked);
 }
 
 test "mono to bgra" {
