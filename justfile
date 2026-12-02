@@ -1073,4 +1073,12 @@ doctor-build:
 # Fetch standalone DirectX Shader Compiler (dxc.exe) from GitHub releases
 [windows]
 _fetch-dxc:
-    @if (-not (Test-Path ".zig-cache/dxc/bin/x64/dxc.exe")) { $rel = Invoke-RestMethod "https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest"; $asset = $rel.assets | Where-Object { $_.name -match '^dxc_.*\.zip$' } | Select-Object -First 1; New-Item -ItemType Directory -Force -Path ".zig-cache/dxc" | Out-Null; $zip = ".zig-cache/dxc.zip"; Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip; Expand-Archive -Path $zip -DestinationPath ".zig-cache/dxc" -Force; Remove-Item $zip }
+    #!pwsh -NoProfile
+    if (Test-Path ".zig-cache/dxc/bin/x64/dxc.exe") { exit 0 }
+    $rel = Invoke-RestMethod "https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest"
+    $asset = $rel.assets | Where-Object { $_.name -match '^dxc_.*\.zip$' } | Select-Object -First 1
+    New-Item -ItemType Directory -Force -Path ".zig-cache/dxc" | Out-Null
+    $zip = ".zig-cache/dxc.zip"
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
+    Expand-Archive -Path $zip -DestinationPath ".zig-cache/dxc" -Force
+    Remove-Item $zip
