@@ -901,7 +901,7 @@ pub const Face = struct {
                 bitmap.pitch,
                 px_width * atlas.format.depth(),
             });
-            return error.WrongAtlas;
+            return error.BadBitmapPitch;
         }
 
         // Allocate our texture atlas region and copy our bitmap in to it.

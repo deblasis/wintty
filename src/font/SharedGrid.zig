@@ -314,6 +314,10 @@ pub const RenderGlyphError = error{
     ArrayTooLarge,
     AtlasFull,
     BadArgument,
+    /// A bitmap's rows are not tightly packed at the atlas' pixel depth, so
+    /// copying it into the atlas would read the wrong bytes. Distinct from
+    /// `WrongAtlas`, which means the pixel mode does not fit the atlas.
+    BadBitmapPitch,
     BbxTooBig,
     BitmapHandlingError,
     CMapTableMissing,
