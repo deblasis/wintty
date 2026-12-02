@@ -245,7 +245,8 @@ _test-examples-cmake:
 
 # Build libghostty DLL
 [windows]
-build-dll: (_lane "build-dll" "_build-dll-in-lane" "39m")
+build-dll target="msvc" config="debug":
+    @if ("{{target}}" -eq "mingw") { just _fetch-dxc }; $zigArgs = @("-Dapp-runtime=none"); if ("{{target}}" -eq "mingw") { $zigArgs += "-Dtarget=x86_64-windows-gnu" }; if ("{{config}}" -eq "release") { $zigArgs += @("-Doptimize=ReleaseFast", "-Dcpu=baseline") }; zig build @zigArgs
 
 [unix]
 build-dll:
@@ -280,11 +281,9 @@ _build-dll-release-in-lane: (_require-lane "build-dll-release")
 # cannot move under a fresh restore. A PackageReference edit is refused
 # until `dotnet restore` regenerates the lock and it is committed.
 [windows]
-build-win: (_lane "build-win" "_build-win-in-lane" "39m")
-
-[private]
-_build-win-in-lane: (_require-lane "build-win")
-    dotnet build windows/Ghostty.sln /p:Platform=x64 /p:RestoreLockedMode=true
+[windows]
+build-win config="debug":
+    @if ("{{config}}" -eq "release") { dotnet build windows/Ghostty.sln /p:Platform=x64 /p:Configuration=Release /p:RestoreLockedMode=true } else { dotnet build windows/Ghostty.sln /p:Platform=x64 /p:RestoreLockedMode=true }
 
 # Recipe body has no shebang so it runs under the platform shell selected by
 # `set windows-shell` above (pwsh on Windows). The previous version used a
@@ -322,8 +321,9 @@ check-dll-portable:
 # is isolated by default; REAL_CONFIG=1 overrides that, loudly. The modes
 # and their precedence live in windows/scripts/run-win-launch.ps1.
 [windows]
-run-win: (_build-in-lane "run-win" "build-dll" "build-win")
-    pwsh -NoProfile -File windows/scripts/run-win-launch.ps1 -ExePath windows/Ghostty/bin/x64/Debug/net10.0-windows10.0.19041.0/Wintty.exe
+run-win target="msvc" mode="lane" config="debug":
+    @if ("{{mode}}" -eq "no-lane") { just build-dll {{target}} {{config}}; just build-win {{config}} } else { just _build-in-lane "run-win" "build-dll {{target}} {{config}}" "build-win {{config}}" }
+    @$cfg = if ("{{config}}" -eq "release") { "Release" } else { "Debug" }; pwsh -NoProfile -File windows/scripts/run-win-launch.ps1 -ExePath "windows/Ghostty/bin/x64/$cfg/net10.0-windows10.0.19041.0/Wintty.exe"
 
 # Same, optimized on both sides. Startup timings taken from `run-win` are
 # Debug timings and are not the ones users see: the C# shell carries no
@@ -1064,3 +1064,13 @@ release-gate-check: (_lane "release-gate-check" "_release-gate-check-in-lane" "1
 [private]
 _release-gate-check-in-lane: (_require-lane "release-gate-check")
     pwsh -NoProfile -File .agents/scripts/release_gate_check.ps1
+
+# Windows build/installation environment doctor
+[windows]
+doctor-build:
+    pwsh -NoProfile -File windows/scripts/doctor-build.ps1
+
+# Fetch standalone DirectX Shader Compiler (dxc.exe) from GitHub releases
+[windows]
+_fetch-dxc:
+    @if (-not (Test-Path ".zig-cache/dxc/bin/x64/dxc.exe")) { $rel = Invoke-RestMethod "https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest"; $asset = $rel.assets | Where-Object { $_.name -match '^dxc_.*\.zip$' } | Select-Object -First 1; New-Item -ItemType Directory -Force -Path ".zig-cache/dxc" | Out-Null; $zip = ".zig-cache/dxc.zip"; Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip; Expand-Archive -Path $zip -DestinationPath ".zig-cache/dxc" -Force; Remove-Item $zip }
