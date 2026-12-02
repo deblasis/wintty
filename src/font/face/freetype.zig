@@ -453,9 +453,52 @@ pub const Face = struct {
             _ = freetype.c.FT_Outline_Embolden(&glyph.*.outline, @intFromFloat(amount));
         }
 
+        // A glyph composited from COLR layers is not drawn from the base
+        // glyph's outline: FT_Render_Glyph_Internal loads each layer fresh
+        // (the FT_LOAD_COLOR branch of FT_Render_Glyph_Internal in
+        // FreeType's src/base/ftobjs.c), so the base outline is ignored.
+        // The only way to scale or place such a glyph is the face
+        // transform, which FT_Load_Glyph applies to every layer load.
+        // Probe for layers with a zeroed iterator; only fonts with color
+        // can have them, because the layer loader needs FT_LOAD_COLOR,
+        // which glyphLoadFlags only sets when hasColor().
+        var composited = false;
+        if (self.face.hasColor()) {
+            var iterator: freetype.c.FT_LayerIterator =
+                std.mem.zeroes(freetype.c.FT_LayerIterator);
+            var layer_glyph: freetype.c.FT_UInt = 0;
+            var layer_color: freetype.c.FT_UInt = 0;
+            composited = freetype.c.FT_Get_Color_Glyph_Layer(
+                self.face.handle,
+                glyph_index,
+                &layer_glyph,
+                &layer_color,
+                &iterator,
+            ) != 0;
+        }
+
         // We get a rect that represents the position
         // and size of the glyph before constraints.
-        const rect = getGlyphSize(glyph);
+        //
+        // A composited glyph's outline says nothing about what gets drawn,
+        // so for those we measure the true box by rendering once with the
+        // identity transform and reading the slot bitmap, the same way the
+        // bitmap branch below describes its glyph.
+        var rect = getGlyphSize(glyph);
+        var measured_left: f64 = 0.0;
+        var measured_top: f64 = 0.0;
+        if (composited) {
+            try self.face.renderGlyph(.normal);
+            measured_left = @floatFromInt(glyph.*.bitmap_left);
+            measured_top = @floatFromInt(glyph.*.bitmap_top);
+            rect = .{
+                .x = @floatFromInt(glyph.*.bitmap_left),
+                .y = @as(f64, @floatFromInt(glyph.*.bitmap_top)) -
+                    @as(f64, @floatFromInt(glyph.*.bitmap.rows)),
+                .width = @floatFromInt(glyph.*.bitmap.width),
+                .height = @floatFromInt(glyph.*.bitmap.rows),
+            };
+        }
 
         // If our glyph is smaller than a quarter pixel in either axis
         // then it has no outlines or they're too small to render.
@@ -516,10 +559,84 @@ pub const Face = struct {
             x += @round((cell_width - metrics.face_width) / 2);
         }
 
+        // The layers are composited at their natural size and position, so
+        // the constrained size has to be applied through the face transform,
+        // which FT_Load_Glyph applies to every layer load. The transform
+        // persists on the face, which is shared across surfaces, so it is
+        // reset before returning; renderGlyph holds ft_mutex for its whole
+        // body, so the set/reset pair is atomic with respect to other
+        // callers.
+        var scale: f64 = 0.0;
+        if (composited) {
+            // Uniform scale from the measured box to the constrained box.
+            scale = if (rect.width > 0 and rect.height > 0)
+                @min(width / rect.width, height / rect.height)
+            else
+                0.0;
+
+            // Delta derivation, from how FT_Load_Glyph applies the
+            // transform (scale by the 16.16 matrix, then translate by the
+            // 26.6 delta, both added to the 26.6 outline coordinates,
+            // ftobjs.c FT_Load_Glyph) and how px_x/px_y below consume the
+            // rendered bitmap: each layer outline point moves to
+            // x' = x*scale + dx, y' = y*scale + dy, so the untransformed
+            // glyph's left edge L = measured_left (its bitmap_left) moves
+            // to L*scale + dx and its top T = measured_top (its
+            // bitmap_top) moves to T*scale + dy. The constrained target is
+            // x/y measured from the cell's bottom-left, matching the
+            // px_x/px_y convention. The tail computes
+            // px_x = bitmap_left, which must come out as the constrained
+            // x, so dx = x - L*scale. For the vertical side, offset_y =
+            // px_y + height = bitmap_top + cell_baseline, the glyph's top
+            // measured from the cell bottom, which must equal the
+            // constrained top y: T*scale + dy + cell_baseline = y, so
+            // dy = y - cell_baseline - T*scale.
+            self.face.setTransform(
+                &.{
+                    .xx = @intFromFloat(scale * 65536.0),
+                    .xy = 0,
+                    .yx = 0,
+                    .yy = @intFromFloat(scale * 65536.0),
+                },
+                &.{
+                    .x = @intFromFloat(
+                        @round((x - measured_left * scale) * 64.0),
+                    ),
+                    .y = @intFromFloat(@round(
+                        (y - cell_baseline - measured_top * scale) * 64.0,
+                    )),
+                },
+            );
+        }
+        defer if (composited) self.face.setTransform(null, null);
+
+        if (composited and (scale <= 0 or width <= 0 or height <= 0))
+            return font.Glyph{
+                .width = 0,
+                .height = 0,
+                .offset_x = 0,
+                .offset_y = 0,
+                .atlas_x = 0,
+                .atlas_y = 0,
+            };
+
+        // Reload and render so the transform is applied to the layers.
+        //
+        // The measurement render above leaves the slot as
+        // FT_GLYPH_FORMAT_BITMAP (FreeType's FT_Render_Glyph_Internal sets
+        // slot->format = FT_GLYPH_FORMAT_BITMAP after a successful layer
+        // composite, src/base/ftobjs.c), so this reload is what restores
+        // the outline slot the layers are composited from.
+        if (composited) {
+            try self.face.loadGlyph(glyph_index, self.glyphLoadFlags(opts.constraint.doesAnything()));
+        }
+
         // If this is a bitmap glyph, it will always render as full pixels,
         // not fractional pixels, so we need to quantize its position and
         // size accordingly to align to full pixels so we get good results.
-        if (glyph.*.format == freetype.c.FT_GLYPH_FORMAT_BITMAP) {
+        // A composited glyph is reloaded and rendered through the face
+        // transform instead.
+        if (!composited and glyph.*.format == freetype.c.FT_GLYPH_FORMAT_BITMAP) {
             width = cell_width - @round(cell_width - width - x) - @round(x);
             height = cell_height - @round(cell_height - height - y) - @round(y);
             x = @round(x);
@@ -538,8 +655,11 @@ pub const Face = struct {
                 // matrix, since that has 16.16 coefficients, and also I was having
                 // weird issues that I can only assume where due to freetype doing
                 // some bad caching or something when I did this using the matrix.
-                const scale_x = width / rect.width;
-                const scale_y = height / rect.height;
+                //
+                // For a glyph composited from COLR layers, the base outline is
+                // not what gets drawn (it may be empty): the layers are
+                // positioned by the face transform set above, so the point
+                // rewrite below must not run for those.
                 const skew: f64 =
                     if (self.synthetic.italic)
                         // We skew by 12 degrees to synthesize italics.
@@ -547,30 +667,34 @@ pub const Face = struct {
                     else
                         0.0;
 
-                const outline: *freetype.c.FT_Outline = &glyph.*.outline;
-                for (outline.points[0..@intCast(outline.n_points)]) |*p| {
-                    // Convert to f64 for processing
-                    var px = f26dot6ToF64(p.x);
-                    var py = f26dot6ToF64(p.y);
+                if (!composited) {
+                    const scale_x = width / rect.width;
+                    const scale_y = height / rect.height;
+                    const outline: *freetype.c.FT_Outline = &glyph.*.outline;
+                    for (outline.points[0..@intCast(outline.n_points)]) |*p| {
+                        // Convert to f64 for processing
+                        var px = f26dot6ToF64(p.x);
+                        var py = f26dot6ToF64(p.y);
 
-                    // Subtract original bearings
-                    px -= rect.x;
-                    py -= rect.y;
+                        // Subtract original bearings
+                        px -= rect.x;
+                        py -= rect.y;
 
-                    // Scale
-                    px *= scale_x;
-                    py *= scale_y;
+                        // Scale
+                        px *= scale_x;
+                        py *= scale_y;
 
-                    // Add new bearings
-                    px += x;
-                    py += y - cell_baseline;
+                        // Add new bearings
+                        px += x;
+                        py += y - cell_baseline;
 
-                    // Skew
-                    px += py * skew;
+                        // Skew
+                        px += py * skew;
 
-                    // Convert back and store
-                    p.x = @as(i32, @bitCast(F26Dot6.from(px)));
-                    p.y = @as(i32, @bitCast(F26Dot6.from(py)));
+                        // Convert back and store
+                        p.x = @as(i32, @bitCast(F26Dot6.from(px)));
+                        p.y = @as(i32, @bitCast(F26Dot6.from(py)));
+                    }
                 }
 
                 try self.face.renderGlyph(
@@ -1372,6 +1496,81 @@ test "renderGlyph keeps a monochrome outline grayscale in a color font" {
         }
     }
     try testing.expect(inked);
+}
+
+test "renderGlyph keeps color for a glyph with COLR layers and no base outline" {
+    if (comptime @import("terminal_options").artifact == .lib) return error.SkipZigTest;
+    // Every colour base glyph in this font has an empty outline; all the
+    // drawing is in the layers. The glyph still has to be measured, scaled
+    // and drawn from its layers.
+    const alloc = testing.allocator;
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
+    var atlas = try font.Atlas.init(alloc, 512, .bgra);
+    defer atlas.deinit(alloc);
+
+    var face = try Face.init(lib, font.embedded.twemojiMozilla(), .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } });
+    defer face.deinit();
+
+    const index = face.glyphIndex(0x1F602).?;
+    try testing.expect(face.isColorGlyph(index));
+
+    const glyph = try face.renderGlyph(alloc, &atlas, index, .{
+        .grid_metrics = font.Metrics.calc(face.getMetrics()),
+    });
+
+    try testing.expect(glyph.width > 0 and glyph.height > 0);
+    try testing.expect(regionHasColor(&atlas, glyph));
+}
+
+test "renderGlyph applies the constraint to a glyph with color layers" {
+    if (comptime @import("terminal_options").artifact == .lib) return error.SkipZigTest;
+    // The emoji constraint scales the glyph to cover its cells, centred
+    // and padded. The layers are composited by FreeType at the face
+    // transform, so with room for two cells the emoji must be wider than
+    // one cell, and with a single cell available it must shrink to fit.
+    const alloc = testing.allocator;
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
+    var atlas = try font.Atlas.init(alloc, 512, .bgra);
+    defer atlas.deinit(alloc);
+
+    var face = try Face.init(lib, font.embedded.twemojiMozilla(), .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } });
+    defer face.deinit();
+
+    const index = face.glyphIndex(0x1F602).?;
+    try testing.expect(face.isColorGlyph(index));
+
+    // The constraint SharedGrid applies to every emoji.
+    const constraint: font.Glyph.RenderOptions.Constraint = .{
+        .size = .cover,
+        .align_horizontal = .center,
+        .align_vertical = .center,
+        .pad_left = 0.025,
+        .pad_right = 0.025,
+    };
+
+    const metrics = font.Metrics.calc(face.getMetrics());
+
+    const wide = try face.renderGlyph(alloc, &atlas, index, .{
+        .grid_metrics = metrics,
+        .constraint = constraint,
+        .constraint_width = 2,
+    });
+    try testing.expect(wide.width > metrics.cell_width);
+    try testing.expect(regionHasColor(&atlas, wide));
+
+    const narrow = try face.renderGlyph(alloc, &atlas, index, .{
+        .grid_metrics = metrics,
+        .constraint = constraint,
+        .constraint_width = 1,
+    });
+    try testing.expect(narrow.width <= metrics.cell_width);
+    try testing.expect(regionHasColor(&atlas, narrow));
 }
 
 test "mono to bgra" {
