@@ -910,11 +910,23 @@ pub const Face = struct {
 
         // This should be the distance from the bottom of
         // the cell to the top of the glyph's bounding box.
-        const offset_y: i32 = px_y + @as(i32, @intCast(px_height));
+        //
+        // A glyph composited from color layers is placed from the
+        // constrained box instead: the transform has already put its layers
+        // where constrain asked, so the top is the constrained bottom plus
+        // its height. Its bitmap bearings describe the transformed bitmap
+        // and would place it as if it were rendered at the baseline.
+        const offset_y: i32 = if (composited)
+            @intFromFloat(@round(y + height))
+        else
+            px_y + @as(i32, @intCast(px_height));
 
         // This should be the distance from the left of
         // the cell to the left of the glyph's bounding box.
-        const offset_x: i32 = px_x;
+        const offset_x: i32 = if (composited)
+            @intFromFloat(@round(x))
+        else
+            px_x;
 
         return Glyph{
             .width = px_width,
@@ -1529,6 +1541,42 @@ test "renderGlyph applies the constraint to a glyph with color layers" {
     });
     try testing.expect(narrow.width <= metrics.cell_width);
     try testing.expect(regionHasColor(&atlas, narrow));
+}
+
+test "renderGlyph places a constrained color glyph inside its cell" {
+    if (comptime @import("terminal_options").artifact == .lib) return error.SkipZigTest;
+
+    // offset_y is the distance from the cell's bottom to the glyph's top.
+    // A glyph whose top sits below its own height is drawn through the row
+    // beneath, and one above the cell is clipped. Both are visible bugs.
+    const alloc = testing.allocator;
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
+    var atlas = try font.Atlas.init(alloc, 512, .bgra);
+    defer atlas.deinit(alloc);
+
+    var face = try Face.init(lib, font.embedded.twemojiMozilla(), .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } });
+    defer face.deinit();
+
+    const metrics = font.Metrics.calc(face.getMetrics());
+    const index = face.glyphIndex(0x1F602).?;
+
+    const glyph = try face.renderGlyph(alloc, &atlas, index, .{
+        .grid_metrics = metrics,
+        .constraint = .{
+            .size = .cover,
+            .align_horizontal = .center,
+            .align_vertical = .center,
+            .pad_left = 0.025,
+            .pad_right = 0.025,
+        },
+    });
+
+    try testing.expect(glyph.height > 0);
+    try testing.expect(glyph.offset_y >= @as(i32, @intCast(glyph.height)));
+    try testing.expect(glyph.offset_y <= @as(i32, @intCast(metrics.cell_height)));
 }
 
 test "mono to bgra" {
