@@ -1068,7 +1068,7 @@ _release-gate-check-in-lane: (_require-lane "release-gate-check")
 # Windows build/installation environment doctor
 [windows]
 doctor-build:
-    pwsh -NoProfile -File windows/scripts/doctor-build.ps1
+    pwsh -NoProfile -Command ".\windows\scripts\doctor-build.ps1 | Format-Table -AutoSize -Wrap; exit `$LASTEXITCODE"
 
 # Fetch standalone DirectX Shader Compiler (dxc.exe) from GitHub releases
 [windows]
