@@ -14,8 +14,13 @@ build` is never the way here.
     compilation.
 - **Test (Zig):** `just test`
   - Prefer to run targeted tests with `-Dtest-filter` because the full
-    test suite is slow to run: `just test-full -Dtest-filter=<test name>`
-- **Test filter (Zig)**: `just test-full -Dtest-filter=<test name>`
+    test suite is slow to run. `just test-full` takes no arguments, so
+    a filtered run goes through the lane directly:
+    `incoda run --queue wintty-build --pty=false --reason "<what>" --wait 39m -- zig build test -Dapp-runtime=none "-Dversion-string=0.0.0-test" "-Dtest-filter=<test name>" --summary all`
+    Quote the dotted flags. The recipe body runs under `pwsh -Command`,
+    which splits an unquoted value at its first dot.
+  - The filter is a substring match on qualified test names and narrows
+    which named tests compile in, so confirm the test you meant ran.
 - **Formatting (Zig)**: `zig fmt .`
 - **Formatting (Swift)**: `swiftlint lint --strict --fix`
 - **Formatting (other)**: `prettier -w .`
@@ -24,8 +29,9 @@ build` is never the way here.
 
 - Build: `just build-dll` (the lane recipe)
 - Build WASM: `incoda run --queue wintty-build --reason "libghostty-vt wasm" -- zig build -Demit-lib-vt -Dtarget=wasm32-freestanding -Doptimize=ReleaseSmall`
-- Test: `just test-lib-vt` (`-Dtest-filter=<filter>` goes through the recipe's ARGS)
-  - Prefer this when the change is in a libghostty-vt file
+- Test: `just test-lib-vt`, preferred when the change is in a libghostty-vt
+  file. It takes no arguments either; for a filter use the lane form above
+  with `test-lib-vt` in place of `test`.
 - Test on FreeBSD (in a QEMU VM): see `.github/scripts/freebsd-vm/vm.sh help`
 - All C enums in `include/ghostty/vt/` must have a `_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE`
   sentinel as the last entry to force int enum sizing (pre-C23 portability).
