@@ -910,3 +910,92 @@ test "init error" {
         );
     }
 }
+
+test "renderGlyph routes a glyph with color layers to the color atlas" {
+    // This is the path a cell takes in the renderer: the grid asks the face
+    // whether the glyph is color, picks the atlas from the answer, applies
+    // the emoji constraint and renders. A face that reports color but then
+    // fails to render into the color atlas draws nothing, which is how
+    // Windows color emoji went invisible (#1498).
+    if (comptime @import("builtin").os.tag != .windows) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const path = "C:/Windows/Fonts/seguiemj.ttf";
+    const bytes = std.Io.Dir.cwd().readFileAllocOptions(
+        testing.io,
+        path,
+        alloc,
+        .limited(1 << 30),
+        .of(u8),
+        0,
+    ) catch |err| switch (err) {
+        error.FileNotFound => {
+            std.debug.print("skipping: {s} not found\n", .{path});
+            return error.SkipZigTest;
+        },
+        else => return err,
+    };
+    defer alloc.free(bytes);
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
+    var grid = grid: {
+        var c = Collection.init();
+        c.load_options = .{ .library = lib };
+        added: {
+            // Until the resolver takes it, the collection is ours alone.
+            errdefer c.deinit(alloc);
+            _ = try c.add(alloc, try .init(
+                lib,
+                bytes,
+                .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } },
+            ), .{
+                .style = .regular,
+                .fallback = true,
+                .size_adjustment = .none,
+            });
+            break :added;
+        }
+        var r: CodepointResolver = .{ .collection = c };
+        // From here the resolver owns the collection.
+        errdefer r.deinit(alloc);
+        break :grid try init(alloc, r);
+    };
+    defer grid.deinit(alloc);
+
+    const idx = (try grid.getIndex(alloc, 0x1F602, .regular, null)).?;
+
+    const glyph_index = glyph_index: {
+        grid.lock.lockSharedUncancelable(testing.io);
+        defer grid.lock.unlockShared(testing.io);
+        const face = try grid.resolver.collection.getFace(idx);
+        break :glyph_index face.glyphIndex(0x1F602).?;
+    };
+
+    const render = try grid.renderGlyph(alloc, idx, glyph_index, .{
+        .grid_metrics = grid.metrics,
+    });
+
+    // The grid chose the color atlas for it...
+    try testing.expectEqual(.emoji, render.presentation);
+    const glyph = render.glyph;
+    try testing.expect(glyph.width > 0 and glyph.height > 0);
+
+    // ...and the pixels there are color, not gray stored as BGRA.
+    const atlas = &grid.atlas_color;
+    var found_color = false;
+    for (0..glyph.height) |y| {
+        for (0..glyph.width) |x| {
+            const px = atlas.data[((glyph.atlas_y + y) * atlas.size + glyph.atlas_x + x) * 4 ..][0..4];
+            if (px[3] == 0) continue;
+            if (px[0] != px[1] or px[1] != px[2]) {
+                found_color = true;
+                break;
+            }
+        }
+        if (found_color) break;
+    }
+    try testing.expect(found_color);
+}
