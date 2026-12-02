@@ -20,6 +20,23 @@ pub const regular = @embedFile("jetbrains_mono_regular");
 pub const emoji = @embedFile("res/NotoColorEmoji.ttf");
 pub const emoji_text = @embedFile("res/NotoEmoji-Regular.ttf");
 
+/// TESTING ONLY
+///
+/// A color font built from COLR layers over outlines. Every color base
+/// glyph has an empty outline and the drawing is in the layers, unlike a
+/// CBDT font such as NotoColorEmoji above. Maps digits and '#' but no
+/// letters.
+///
+/// This is a function, not a constant, so the font cannot be used outside
+/// a test: the bytes are embedded only where this is called, and calling
+/// it from code that is not a test does not compile.
+pub fn twemojiMozilla() [:0]const u8 {
+    comptime if (!@import("builtin").is_test)
+        @compileError("This font is for testing only!");
+
+    return @embedFile("res/TwemojiMozilla.ttf");
+}
+
 // Fonts below are ONLY used for testing.
 
 /// Fonts with general properties
