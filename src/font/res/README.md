@@ -1,6 +1,6 @@
 # Fonts and Licenses
 
-This project uses several fonts which fall under the SIL Open Font License (OFL-1.1), MIT License, and BSD 2-Clause License:
+This project uses several fonts which fall under the SIL Open Font License (OFL-1.1), MIT License, BSD 2-Clause License, Apache License 2.0, and CC-BY-4.0:
 
 - Code New Roman (OFL-1.1)
   - [© 2014 Sam Radian. All Rights Reserved.](https://github.com/chrissimpkins/codeface/blob/master/fonts/code-new-roman/license.txt)
@@ -30,6 +30,9 @@ This project uses several fonts which fall under the SIL Open Font License (OFL-
   - [Copyright (c) 2011-2023 Tilman Blumenbach with Reserved Font Name "Terminus (TTF)"](https://files.ax86.net/terminus-ttf/)
 - Spleen (BSD 2-Clause)
   - [Copyright (c) 2018-2024, Frederic Cambus](https://github.com/fcambus/spleen)
+- Twemoji Mozilla (Apache-2.0, with Twemoji artwork under CC-BY-4.0)
+  - [Copyright 2016-2018, Mozilla Foundation](https://github.com/mozilla/twemoji-colr/blob/master/LICENSE.md)
+  - [Twemoji by Twitter, and other contributors](https://github.com/twitter/twemoji)
 
 A full copy of the OFL license can be found at [OFL.txt](./OFL.txt).
 An accompanying FAQ is also available at <https://openfontlicense.org/>.
@@ -37,3 +40,5 @@ An accompanying FAQ is also available at <https://openfontlicense.org/>.
 A full copy of the MIT license can be found at [MIT.txt](./MIT.txt).
 
 A full copy of the BSD 2-Clause license can be found at [BSD-2-Clause.txt](./BSD-2-Clause.txt).
+
+A full copy of the Apache 2.0 license can be found at [Apache-2.0.txt](./Apache-2.0.txt).
