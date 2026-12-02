@@ -1367,58 +1367,11 @@ test "color emoji" {
     }
 }
 
-/// Segoe UI Emoji from the machine, the color font Windows ships. It is
-/// absent on stripped images, so tests built on it skip when it is missing.
-const SegoeEmoji = struct {
-    const path = "C:/Windows/Fonts/seguiemj.ttf";
-
-    bytes: [:0]const u8,
-    lib: Library,
-    face: Face,
-
-    fn init() !SegoeEmoji {
-        if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
-
-        const alloc = testing.allocator;
-        const bytes = std.Io.Dir.cwd().readFileAllocOptions(
-            testing.io,
-            path,
-            alloc,
-            .limited(1 << 30),
-            .of(u8),
-            0,
-        ) catch |err| switch (err) {
-            error.FileNotFound => {
-                std.debug.print("skipping: {s} not found\n", .{path});
-                return error.SkipZigTest;
-            },
-            else => return err,
-        };
-        errdefer alloc.free(bytes);
-
-        var lib = try Library.init(alloc);
-        errdefer lib.deinit();
-
-        const face = try Face.init(lib, bytes, .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } });
-
-        return .{ .bytes = bytes, .lib = lib, .face = face };
-    }
-
-    fn deinit(self: *SegoeEmoji) void {
-        self.face.deinit();
-        self.lib.deinit();
-        testing.allocator.free(self.bytes);
-        self.* = undefined;
-    }
-
-    fn metrics(self: *SegoeEmoji) font.Metrics {
-        return font.Metrics.calc(self.face.getMetrics());
-    }
-};
-
 /// Whether a BGRA atlas region holds a visible pixel whose channels
 /// disagree. Grayscale stored as BGRA repeats one value across B, G and R.
 fn regionHasColor(atlas: *const font.Atlas, glyph: Glyph) bool {
+    assert(atlas.format == .bgra);
+
     for (0..glyph.height) |y| {
         for (0..glyph.width) |x| {
             const px = atlas.data[((glyph.atlas_y + y) * atlas.size + glyph.atlas_x + x) * 4 ..][0..4];
@@ -1430,18 +1383,24 @@ fn regionHasColor(atlas: *const font.Atlas, glyph: Glyph) bool {
 }
 
 test "renderGlyph keeps color for a glyph with COLR layers" {
-    var fixture = try SegoeEmoji.init();
-    defer fixture.deinit();
+    if (comptime @import("terminal_options").artifact == .lib) return error.SkipZigTest;
 
     const alloc = testing.allocator;
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
     var atlas = try font.Atlas.init(alloc, 512, .bgra);
     defer atlas.deinit(alloc);
 
-    const index = fixture.face.glyphIndex(0x1F602).?;
-    try testing.expect(fixture.face.isColorGlyph(index));
+    var face = try Face.init(lib, font.embedded.twemojiMozilla(), .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } });
+    defer face.deinit();
 
-    const glyph = try fixture.face.renderGlyph(alloc, &atlas, index, .{
-        .grid_metrics = fixture.metrics(),
+    const index = face.glyphIndex(0x1F602).?;
+    try testing.expect(face.isColorGlyph(index));
+
+    const glyph = try face.renderGlyph(alloc, &atlas, index, .{
+        .grid_metrics = font.Metrics.calc(face.getMetrics()),
     });
 
     try testing.expect(glyph.width > 0 and glyph.height > 0);
@@ -1470,32 +1429,31 @@ test "renderGlyph rejects a color bitmap in the grayscale atlas" {
     }));
 }
 
-test "renderGlyph keeps a monochrome outline grayscale in a color font" {
-    // A color font has plain outlines too. 'A' has no color layers, so it
-    // takes the outline path and has to stay grayscale, not fail as a
-    // mismatch or come out tinted.
-    var fixture = try SegoeEmoji.init();
-    defer fixture.deinit();
+test "renderGlyph treats a non-color glyph of a color font as an outline" {
+    if (comptime @import("terminal_options").artifact == .lib) return error.SkipZigTest;
 
+    // The font's mapped plain glyphs are empty placeholders: every visible
+    // glyph is composed from colour layers. That still pins the branch a
+    // grayscale glyph takes: '#' is not a colour glyph, so it has to reach
+    // a grayscale atlas as an outline. If it were composited into BGRA
+    // instead, the atlas check would reject it with WrongAtlas.
     const alloc = testing.allocator;
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
     var atlas = try font.Atlas.init(alloc, 512, .grayscale);
     defer atlas.deinit(alloc);
 
-    const index = fixture.face.glyphIndex('A').?;
-    try testing.expect(!fixture.face.isColorGlyph(index));
+    var face = try Face.init(lib, font.embedded.twemojiMozilla(), .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } });
+    defer face.deinit();
 
-    const glyph = try fixture.face.renderGlyph(alloc, &atlas, index, .{
-        .grid_metrics = fixture.metrics(),
+    const index = face.glyphIndex('#').?;
+    try testing.expect(!face.isColorGlyph(index));
+
+    _ = try face.renderGlyph(alloc, &atlas, index, .{
+        .grid_metrics = font.Metrics.calc(face.getMetrics()),
     });
-
-    try testing.expect(glyph.width > 0 and glyph.height > 0);
-    var inked = false;
-    for (0..glyph.height) |y| {
-        for (0..glyph.width) |x| {
-            if (atlas.data[(glyph.atlas_y + y) * atlas.size + glyph.atlas_x + x] != 0) inked = true;
-        }
-    }
-    try testing.expect(inked);
 }
 
 test "renderGlyph keeps color for a glyph with COLR layers and no base outline" {
