@@ -6,6 +6,28 @@ namespace Ghostty.Tests.Profiles.Fakes;
 /// <summary>
 /// Dictionary-backed registry fake. Tests configure values via
 /// <see cref="SetValue"/>; absent keys/values return null/false.
+///
+/// Values carry the registry view they were set in, and the fake models what
+/// Windows does with those views, which differs by hive:
+///
+/// <list type="bullet">
+/// <item><b>HKLM</b>: the 64-bit and 32-bit views are separate places. A
+/// 64-bit process reads the 64-bit one by default and cannot see the other
+/// unless it asks. setup-x86.exe writes the 32-bit one.</item>
+/// <item><b>HKCU</b>: the views are shared for the paths a probe reads. A
+/// value is visible from either view, so asking twice finds the same key
+/// (harmless, redundant). Source: Microsoft's "Shared and Redirected Registry
+/// Keys" table, and measured in WindowsRegistryReaderTests.</item>
+/// </list>
+///
+/// <see cref="SetValue"/> without a view writes the default view, so every
+/// test that predates registry bitness reads what it always read. Wintty is a
+/// 64-bit process, so its default view IS the 64-bit view; the fake says so.
+///
+/// The HKLM separation is what lets a test prove a probe asks for the 32-bit
+/// view instead of being handed it by accident. The HKCU sharing is why the
+/// 32-bit-only Cygwin row is written under HKLM: under HKCU it would pass
+/// even if the probe never asked.
 /// </summary>
 internal sealed class FakeRegistryReader : IRegistryReader
 {
@@ -16,19 +38,36 @@ internal sealed class FakeRegistryReader : IRegistryReader
         => _keys.Add(KeyKey(hive, keyPath));
 
     public void SetValue(RegistryHive hive, string keyPath, string valueName, string value)
+        => SetValue(hive, keyPath, valueName, value, RegistryBitness.Default);
+
+    public void SetValue(RegistryHive hive, string keyPath, string valueName, string value, RegistryBitness bitness)
     {
-        _values[ValueKey(hive, keyPath, valueName)] = value;
+        _values[ValueKey(hive, keyPath, valueName, bitness)] = value;
         _keys.Add(KeyKey(hive, keyPath));
     }
 
     public string? ReadString(RegistryHive hive, string keyPath, string valueName)
-        => _values.TryGetValue(ValueKey(hive, keyPath, valueName), out var v) ? v : null;
+        => ReadString(hive, keyPath, valueName, RegistryBitness.Default);
+
+    public string? ReadString(RegistryHive hive, string keyPath, string valueName, RegistryBitness bitness)
+        => _values.TryGetValue(ValueKey(hive, keyPath, valueName, bitness), out var v) ? v : null;
 
     public bool KeyExists(RegistryHive hive, string keyPath)
         => _keys.Contains(KeyKey(hive, keyPath));
 
     private static string KeyKey(RegistryHive hive, string keyPath) => $"{hive}::{keyPath}";
 
-    private static string ValueKey(RegistryHive hive, string keyPath, string valueName)
-        => $"{hive}::{keyPath}::{valueName}";
+    private static string ValueKey(RegistryHive hive, string keyPath, string valueName, RegistryBitness bitness)
+        => $"{hive}::{keyPath}::{valueName}::{Canonical(hive, bitness)}";
+
+    // Three labels, two real views under HKLM, and one under HKCU.
+    //  - A 64-bit process's default view is its 64-bit view.
+    //  - HKCU shares its Software tree between the views, so every label
+    //    there names the same place.
+    private static RegistryBitness Canonical(RegistryHive hive, RegistryBitness bitness)
+    {
+        if (bitness == RegistryBitness.Default) bitness = RegistryBitness.Bitness64;
+        if (hive == RegistryHive.CurrentUser) bitness = RegistryBitness.Bitness64;
+        return bitness;
+    }
 }
