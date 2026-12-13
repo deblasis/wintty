@@ -648,7 +648,10 @@ pub const StreamHandler = struct {
             .iterm2_image_transmit => try self.iterm2ImageTransmit(value),
             .iterm2_multipart_image => try self.iterm2MultipartImage(value),
 
-            // Unimplemented
+            // Parsed; not answered yet
+            .iterm2_report_capabilities,
+            .kitty_desktop_notification,
+            .app_report,
             .title_push,
             .title_pop,
             .kitty_dnd,

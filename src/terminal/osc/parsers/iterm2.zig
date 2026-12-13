@@ -48,6 +48,7 @@ const Key = enum {
     ShellIntegrationVersion,
     StealFocus,
     UnicodeVersion,
+    Capabilities,
 };
 
 // Instead of using `std.meta.stringToEnum` we set up a StaticStringMap so
@@ -148,7 +149,7 @@ fn parseFileOptions(options: []const u8) FileOptions {
 
 /// Parse OSC 1337
 /// https://iterm2.com/documentation-escape-codes.html
-pub fn parse(parser: *Parser, _: ?u8) ?*Command {
+pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
     assert(parser.state == .@"1337");
 
     const cap = if (parser.capture) |*c| c else {
@@ -351,6 +352,22 @@ pub fn parse(parser: *Parser, _: ?u8) ?*Command {
                 }
             }
             parser.command = .iterm2_report_cell_size;
+            return &parser.command;
+        },
+
+        .Capabilities => {
+            // Bare-key query only. ANY value after `=` is the response
+            // shape `Capabilities=<list>`, empty list included: this
+            // build's reply is an empty list, and answering a sequence
+            // shaped like a reply would let a terminal's own reply, or
+            // another terminal's, be answered again.
+            if (value_ != null) {
+                parser.command = .invalid;
+                return null;
+            }
+            parser.command = .{ .iterm2_report_capabilities = .{
+                .terminator = .init(terminator_ch),
+            } };
             return &parser.command;
         },
 
@@ -613,6 +630,53 @@ test "OSC: 1337: test valid unimplemented key with no value" {
     defer p.deinit();
 
     const input = "1337;SetBadgeFormat";
+    for (input) |ch| p.next(ch);
+
+    try testing.expect(p.end('\x1b') == null);
+}
+
+test "OSC: 1337: Capabilities as a bare key is a query" {
+    // The form terminfo.dev's osc1337-capabilities sends.
+    const testing = std.testing;
+
+    var p: Parser = .init(testing.allocator);
+    defer p.deinit();
+
+    const input = "1337;Capabilities";
+    for (input) |ch| p.next(ch);
+
+    const cmd = p.end('\x1b') orelse return error.ExpectedCommand;
+    try testing.expect(cmd.* == .iterm2_report_capabilities);
+    // The request's terminator rides along, so the reply can end the
+    // same way. This one ended with ST.
+    try testing.expectEqual(.st, cmd.iterm2_report_capabilities.terminator);
+}
+
+test "OSC: 1337: Capabilities with an empty value is not a query" {
+    // `Capabilities=` is the reply shape for a terminal with no
+    // capabilities to advertise, which is this build's reply. Answering
+    // it would let a terminal's own reply be asked again, so the only
+    // query is the bare key.
+    const testing = std.testing;
+
+    var p: Parser = .init(testing.allocator);
+    defer p.deinit();
+
+    const input = "1337;Capabilities=";
+    for (input) |ch| p.next(ch);
+
+    try testing.expect(p.end(0x07) == null);
+}
+
+test "OSC: 1337: Capabilities with a value is not a query and is refused" {
+    // `Capabilities=<list>` is the shape of the REPLY. Accepting it as a
+    // request would let a program's output be mistaken for its own query.
+    const testing = std.testing;
+
+    var p: Parser = .init(testing.allocator);
+    defer p.deinit();
+
+    const input = "1337;Capabilities=ReportCellSize";
     for (input) |ch| p.next(ch);
 
     try testing.expect(p.end('\x1b') == null);

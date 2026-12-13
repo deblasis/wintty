@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const app_report = @import("parsers/app_report.zig");
 pub const change_window_icon = @import("parsers/change_window_icon.zig");
 pub const hierarchical_context = @import("parsers/hierarchical_context.zig");
 pub const change_window_title = @import("parsers/change_window_title.zig");

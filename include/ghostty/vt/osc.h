@@ -109,6 +109,25 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * instead (see GhosttyTerminalProgramStatus).
    */
   GHOSTTY_OSC_COMMAND_PROGRAM_STATUS = 32,
+  /**
+   * An OSC 1337 Capabilities query (the bare key, with no value). The
+   * OSC parser only identifies this command; what a build reports is
+   * decided by the application that embeds the terminal.
+   */
+  GHOSTTY_OSC_COMMAND_ITERM2_REPORT_CAPABILITIES = 33,
+
+  /**
+   * A query whose answer is a fact about the application rather than the
+   * terminal: the cell size in pixels (OSC 776), the font size in points
+   * (OSC 7770) or the application version (OSC 702). The application that
+   * embeds the terminal answers it.
+   *
+   * Across the C ABI a caller receives only this tag for all three. Which
+   * of them was asked is not readable from the command: there is no
+   * GhosttyOscCommandData entry for the kind, so take it from the bytes
+   * the caller fed the parser.
+   */
+  GHOSTTY_OSC_COMMAND_APP_REPORT = 34,
   GHOSTTY_OSC_COMMAND_TYPE_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyOscCommandType;
 

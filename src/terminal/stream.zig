@@ -152,6 +152,27 @@ pub const Action = union(Key) {
     forward_index,
     insert_columns: usize,
     delete_columns: usize,
+    /// iTerm2 OSC 1337 Capabilities query. Carries the terminator the
+    /// request used so the reply can end the same way; it carries no
+    /// size, so it does not ride the size-report action.
+    ///
+    /// The three payloads below are the newest, and go last. A tag's
+    /// number is its index in the `Key` list, and `union(Key)` requires
+    /// this union's fields in the list's order: Zig refuses a union whose
+    /// field order differs from its tag enum's, at compile time. So the
+    /// two cannot drift apart. What nothing else guards is the list
+    /// itself: a key added anywhere but the end of it renumbers every key
+    /// after it, and this action has no C header to be compared against.
+    /// The pin below the list is the guard.
+    iterm2_report_capabilities: osc.Iterm2ReportCapabilities,
+    /// Kitty desktop notification (OSC 99). Carries the parsed OSC so the
+    /// handler can both show the notification and answer the `p=?`
+    /// capability query, whose reply echoes the caller's `i=` identifier.
+    kitty_desktop_notification: osc.Command.KittyDesktopNotification,
+    /// A query whose answer is a fact about the app rather than the
+    /// terminal (OSC 702/776/7770). The terminal only names which fact was
+    /// requested; the surface answers it, as it does for `size_report`.
+    app_report: osc.AppReport,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -266,8 +287,23 @@ pub const Action = union(Key) {
             "forward_index",
             "insert_columns",
             "delete_columns",
+            "iterm2_report_capabilities",
+            "kitty_desktop_notification",
+            "app_report",
         },
     );
+
+    // `delete_columns` is the last key before the three above were
+    // added, at index 109. There is no C header for this action, so this
+    // count is the only record of the numbering: a key inserted anywhere
+    // above it in the list shifts every number after it, and nothing
+    // else would fail. This fails every build of every target.
+    comptime {
+        assert(@intFromEnum(Key.delete_columns) == 109);
+        assert(@intFromEnum(Key.iterm2_report_capabilities) == 110);
+        assert(@intFromEnum(Key.kitty_desktop_notification) == 111);
+        assert(@intFromEnum(Key.app_report) == 112);
+    }
 
     /// C ABI functions.
     const c_union = lib.TaggedUnion(
@@ -3121,6 +3157,14 @@ pub fn Stream(comptime H: type) type {
                     self.handler.vt(.size_report, .iterm2_report_cell_size);
                 },
 
+                .iterm2_report_capabilities => |query| {
+                    self.handler.vt(.iterm2_report_capabilities, query);
+                },
+
+                .app_report => |kind| {
+                    self.handler.vt(.app_report, kind);
+                },
+
                 .prompt_report => |v| {
                     // The record's directory feeds the same slot OSC 7 and
                     // OSC 9;9 feed, and takes the same validation on the way
@@ -3160,10 +3204,13 @@ pub fn Stream(comptime H: type) type {
                 .conemu_output_environment_variable,
                 .conemu_run_process,
                 .kitty_text_sizing,
-                .kitty_desktop_notification,
                 .hierarchical_context,
                 => {
                     log.debug("unimplemented OSC callback: {}", .{cmd});
+                },
+
+                .kitty_desktop_notification => |v| {
+                    self.handler.vt(.kitty_desktop_notification, v);
                 },
 
                 .invalid => {

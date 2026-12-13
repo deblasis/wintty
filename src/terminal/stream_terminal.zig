@@ -841,6 +841,15 @@ pub const Handler = struct {
             // the image gets decoded and dispatched to the renderer.
             .iterm2_image_transmit,
             .iterm2_multipart_image,
+            // The three below are parsed and dropped. `Effects` has no
+            // callback for them, so this handler cannot tell an embedder
+            // one arrived, and `write_pty` only carries bytes out. A
+            // libghostty-vt embedder is silent on these queries; the app
+            // answers them in termio's StreamHandler. Adding a callback
+            // would be an addition to the library's ABI.
+            .iterm2_report_capabilities,
+            .kitty_desktop_notification,
+            .app_report,
             => {},
         }
     }
