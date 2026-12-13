@@ -1408,3 +1408,147 @@ pub const ThreadData = struct {
 pub fn getProcessInfo(self: *Termio, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
     return self.backend.getProcessInfo(info);
 }
+
+/// A `DerivedConfig` for the reply colour tests. Only the foreground,
+/// background and the three colours under test are read by
+/// `applyReplyColors`; every other field is left to the function that owns
+/// it, and no field here is read by anything else.
+fn replyColorConfig(
+    fg: configpkg.Config.Color,
+    bg: configpkg.Config.Color,
+    bold: ?configpkg.Config.BoldColor,
+    selection_bg: ?configpkg.Config.TerminalColor,
+    selection_fg: ?configpkg.Config.TerminalColor,
+) DerivedConfig {
+    return .{
+        .arena = undefined,
+        .palette = undefined,
+        .image_storage_limit = undefined,
+        .cursor_style = undefined,
+        .cursor_blink = undefined,
+        .cursor_color = null,
+        .foreground = fg,
+        .background = bg,
+        .bold_color = bold,
+        .selection_background = selection_bg,
+        .selection_foreground = selection_fg,
+        .osc_color_report_format = undefined,
+        .clipboard_write = undefined,
+        .clipboard_write_limit = undefined,
+        .tmux_control_mode = undefined,
+        .enquiry_response = undefined,
+        .xt_checksum_report = undefined,
+        .xt_checksum_extension = undefined,
+        .conditional_state = undefined,
+    };
+}
+
+const reply_fg = configpkg.Config.Color{ .r = 0x0d, .g = 0x0e, .b = 0x0f };
+const reply_bg = configpkg.Config.Color{ .r = 0x0a, .g = 0x0b, .b = 0x0c };
+const reply_rgb_fg = terminalpkg.color.RGB{ .r = 0x0d, .g = 0x0e, .b = 0x0f };
+const reply_rgb_bg = terminalpkg.color.RGB{ .r = 0x0a, .g = 0x0b, .b = 0x0c };
+
+/// A terminal colour state with the fixture's foreground and background, as
+/// `init` leaves them. `applyReplyColors` reads those two from the terminal
+/// rather than from the configuration, because a program's OSC 10/11 change
+/// moves them; a bare `.default` has neither and would derive nothing.
+fn replyColorState() terminalpkg.Terminal.Colors {
+    var colors: terminalpkg.Terminal.Colors = .default;
+    colors.foreground = .init(reply_rgb_fg);
+    colors.background = .init(reply_rgb_bg);
+    return colors;
+}
+
+test "reply colours: unconfigured, the selection is the foreground over the background" {
+    // The renderer's own rule for a selection with no configured colour, so
+    // the reply and the drawing are one value. OSC 17 is the selection
+    // BACKGROUND and OSC 19 the FOREGROUND; the two are not interchangeable.
+    var config = replyColorConfig(reply_fg, reply_bg, null, null, null);
+    var colors = replyColorState();
+    applyReplyColors(&config, &colors);
+    // The optionals are compared as they are: a colour that was never
+    // written fails as `expected ..., found null`, not as a panic.
+    try std.testing.expectEqual(@as(?terminalpkg.color.RGB, reply_rgb_fg), colors.highlight_background.get());
+    try std.testing.expectEqual(@as(?terminalpkg.color.RGB, reply_rgb_bg), colors.highlight_foreground.get());
+    // Bold text with no colour of its own is drawn in the foreground.
+    try std.testing.expectEqual(@as(?terminalpkg.color.RGB, reply_rgb_fg), colors.bold.get());
+}
+
+test "reply colours: a config change re-derives the three colours" {
+    // The shipped theme sets different selection colours for light and
+    // dark, and an OS theme flip reloads the config. Before the reload
+    // re-derived these, OSC 17 kept reporting the previous theme's colour
+    // while the renderer drew the new one.
+    const light = configpkg.Config.Color{ .r = 0xcf, .g = 0xe0, .b = 0xf5 };
+    const dark = configpkg.Config.Color{ .r = 0x2b, .g = 0x33, .b = 0x50 };
+
+    var colors = replyColorState();
+    var light_config = replyColorConfig(reply_fg, reply_bg, null, .{ .color = light }, null);
+    applyReplyColors(&light_config, &colors);
+    try std.testing.expectEqual(
+        @as(?terminalpkg.color.RGB, .{ .r = 0xcf, .g = 0xe0, .b = 0xf5 }),
+        colors.highlight_background.get(),
+    );
+
+    // The reload hands over a new configuration and nothing else: this is
+    // what `changeConfig` does with it.
+    var dark_config = replyColorConfig(reply_fg, reply_bg, null, .{ .color = dark }, null);
+    applyReplyColors(&dark_config, &colors);
+    try std.testing.expectEqual(
+        @as(?terminalpkg.color.RGB, .{ .r = 0x2b, .g = 0x33, .b = 0x50 }),
+        colors.highlight_background.get(),
+    );
+}
+
+test "reply colours: a wake from dormancy restores the configured colours" {
+    // The snapshot carries none of the three, so a decoded terminal has
+    // them unset and OSC 5, 17 and 19 were silent after a wake. They are
+    // re-derived from the configuration, which outlives the snapshot.
+    var config = replyColorConfig(reply_fg, reply_bg, null, null, null);
+    var colors = replyColorState();
+    try std.testing.expect(colors.highlight_background.get() == null);
+    try std.testing.expect(colors.bold.get() == null);
+
+    applyReplyColors(&config, &colors);
+    // The configured values, which are what OSC 5, 17 and 19 report and the
+    // renderer draws with: not merely something.
+    try std.testing.expectEqual(@as(?terminalpkg.color.RGB, reply_rgb_fg), colors.highlight_background.get());
+    try std.testing.expectEqual(@as(?terminalpkg.color.RGB, reply_rgb_bg), colors.highlight_foreground.get());
+    try std.testing.expectEqual(@as(?terminalpkg.color.RGB, reply_rgb_fg), colors.bold.get());
+}
+
+test "reply colours: a colour a program set survives a config change" {
+    // An override is the program's. A configuration change alters what
+    // "unconfigured" means, not what the program asked for.
+    const set_bg = terminalpkg.color.RGB{ .r = 0x11, .g = 0x22, .b = 0x33 };
+    var colors = replyColorState();
+    var config = replyColorConfig(reply_fg, reply_bg, null, null, null);
+    applyReplyColors(&config, &colors);
+    colors.highlight_background.set(set_bg);
+
+    var other = replyColorConfig(reply_fg, reply_bg, null, .{ .color = .{ .r = 0xcf, .g = 0xe0, .b = 0xf5 } }, null);
+    applyReplyColors(&other, &colors);
+    try std.testing.expectEqual(@as(?terminalpkg.color.RGB, set_bg), colors.highlight_background.get());
+    // The default did change; only the override was kept.
+    try std.testing.expectEqual(
+        @as(?terminalpkg.color.RGB, .{ .r = 0xcf, .g = 0xe0, .b = 0xf5 }),
+        colors.highlight_background.default,
+    );
+}
+
+test "reply colours: a bright bold colour has no single value to report" {
+    // `bold-color = bright` is each cell's own bright variant, so OSC 5
+    // is silent rather than naming one. A configured colour is itself.
+    var colors = replyColorState();
+    var bright = replyColorConfig(reply_fg, reply_bg, .bright, null, null);
+    applyReplyColors(&bright, &colors);
+    try std.testing.expect(colors.bold.get() == null);
+
+    const red = configpkg.Config.Color{ .r = 0xcc, .g = 0x66, .b = 0x66 };
+    var colored = replyColorConfig(reply_fg, reply_bg, .{ .color = red }, null, null);
+    applyReplyColors(&colored, &colors);
+    try std.testing.expectEqual(
+        @as(?terminalpkg.color.RGB, .{ .r = 0xcc, .g = 0x66, .b = 0x66 }),
+        colors.bold.get(),
+    );
+}

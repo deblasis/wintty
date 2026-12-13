@@ -2236,21 +2236,42 @@ pub const StreamHandler = struct {
                             self.terminal.colors.palette.set(i, set.color);
                         },
                         .dynamic => |dynamic| switch (dynamic) {
-                            .foreground => self.terminal.colors.foreground.set(set.color),
-                            .background => self.terminal.colors.background.set(set.color),
+                            .foreground => {
+                                self.terminal.colors.foreground.set(set.color);
+                                self.rederiveReplyColors();
+                            },
+                            .background => {
+                                self.terminal.colors.background.set(set.color);
+                                self.rederiveReplyColors();
+                            },
                             .cursor => self.terminal.colors.cursor.set(set.color),
+                            .highlight_background => {
+                                self.terminal.flags.dirty.reply_colors = true;
+                                self.terminal.colors.highlight_background.set(set.color);
+                            },
+                            .highlight_foreground => {
+                                self.terminal.flags.dirty.reply_colors = true;
+                                self.terminal.colors.highlight_foreground.set(set.color);
+                            },
                             .pointer_foreground,
                             .pointer_background,
                             .tektronix_foreground,
                             .tektronix_background,
-                            .highlight_background,
                             .tektronix_cursor,
-                            .highlight_foreground,
                             => log.info("setting dynamic color {s} not implemented", .{
                                 @tagName(dynamic),
                             }),
                         },
-                        .special => log.info("setting special colors not implemented", .{}),
+                        .special => |special| switch (special) {
+                            .bold => {
+                                self.terminal.flags.dirty.reply_colors = true;
+                                self.terminal.colors.bold.set(set.color);
+                            },
+                            .underline, .blink, .reverse, .italic => log.info(
+                                "setting special color {s} not implemented",
+                                .{@tagName(special)},
+                            ),
+                        },
                     }
 
                     // Notify the surface of the color change
@@ -2275,6 +2296,7 @@ pub const StreamHandler = struct {
                     .dynamic => |dynamic| switch (dynamic) {
                         .foreground => {
                             self.terminal.colors.foreground.reset();
+                            self.rederiveReplyColors();
 
                             if (self.terminal.colors.foreground.default) |c| {
                                 self.surfaceMessageWriter(.{ .color_change = .{
@@ -2285,6 +2307,7 @@ pub const StreamHandler = struct {
                         },
                         .background => {
                             self.terminal.colors.background.reset();
+                            self.rederiveReplyColors();
 
                             if (self.terminal.colors.background.default) |c| {
                                 self.surfaceMessageWriter(.{ .color_change = .{
@@ -2303,18 +2326,38 @@ pub const StreamHandler = struct {
                                 } });
                             }
                         },
+                        // A reset restores the colour the app initialised
+                        // from the selection configuration, which is what
+                        // the renderer draws when no program has set an
+                        // override. Nothing is announced: a highlight
+                        // change is not a change-notification kind.
+                        .highlight_background => {
+                            self.terminal.flags.dirty.reply_colors = true;
+                            self.terminal.colors.highlight_background.reset();
+                        },
+                        .highlight_foreground => {
+                            self.terminal.flags.dirty.reply_colors = true;
+                            self.terminal.colors.highlight_foreground.reset();
+                        },
                         .pointer_foreground,
                         .pointer_background,
                         .tektronix_foreground,
                         .tektronix_background,
-                        .highlight_background,
                         .tektronix_cursor,
-                        .highlight_foreground,
                         => log.warn("resetting dynamic color {s} not implemented", .{
                             @tagName(dynamic),
                         }),
                     },
-                    .special => log.info("resetting special colors not implemented", .{}),
+                    .special => |special| switch (special) {
+                        .bold => {
+                            self.terminal.flags.dirty.reply_colors = true;
+                            self.terminal.colors.bold.reset();
+                        },
+                        .underline, .blink, .reverse, .italic => log.info(
+                            "resetting special color {s} not implemented",
+                            .{@tagName(special)},
+                        ),
+                    },
                 },
 
                 .reset_palette => {
@@ -2333,10 +2376,10 @@ pub const StreamHandler = struct {
                     mask.* = .empty;
                 },
 
-                .reset_special => log.warn(
-                    "resetting all special colors not implemented",
-                    .{},
-                ),
+                .reset_special => {
+                    self.terminal.flags.dirty.reply_colors = true;
+                    self.terminal.colors.bold.reset();
+                },
 
                 .query => |kind| report: {
                     // Fire validation log before the early-return so we capture
@@ -3465,6 +3508,308 @@ test "OSC 1337: a capabilities reply-shaped sequence is not answered" {
     defer answered.deinit(testing.allocator);
     try th.ptyWrites(&answered, testing.allocator);
     try testing.expectEqual(@as(usize, 0), answered.items.len);
+}
+
+// The colour queries below are the apprt's own report path, which is the
+// one the shipped app answers on. The library has its own tests for its
+// path; these go through `ptyWrites` so what they assert is the bytes a
+// program would receive from this one.
+//
+// Every sequence here goes through `feedAlloc`, the stream the app
+// builds. A colour OSC with a body is captured only when the parser has
+// an allocator, and `feed` passes none: through it every colour set and
+// every numbered colour query is dropped before it reaches the handler.
+// So each test that asserts silence also sets a colour and asks for it,
+// and expects the reply: that is what shows its queries arrived at all.
+
+test "OSC 17 and 19: the apprt answers the configured selection colours, a set one, and a reset back to them" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // What Termio leaves for an unconfigured selection: the selection
+    // background is the foreground, the selection foreground the
+    // background.
+    th.term.colors.foreground = .init(.{ .r = 0x0d, .g = 0x0e, .b = 0x0f });
+    th.term.colors.background = .init(.{ .r = 0x0a, .g = 0x0b, .b = 0x0c });
+    th.term.colors.highlight_background = .init(.{ .r = 0x0d, .g = 0x0e, .b = 0x0f });
+    th.term.colors.highlight_foreground = .init(.{ .r = 0x0a, .g = 0x0b, .b = 0x0c });
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // With no program set, each query answers the configured default,
+    // and each reply ends the way its query did.
+    th.feedAlloc("\x1b]17;?\x07");
+    th.feedAlloc("\x1b]19;?\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]17;rgb:0d0d/0e0e/0f0f\x07\x1b]19;rgb:0a0a/0b0b/0c0c\x1b\\",
+        answered.items,
+    );
+
+    // A program's set overrides it.
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]17;rgb:11/22/33\x1b\\");
+    th.feedAlloc("\x1b]19;rgb:44/55/66\x1b\\");
+    th.feedAlloc("\x1b]17;?\x07");
+    th.feedAlloc("\x1b]19;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]17;rgb:1111/2222/3333\x07\x1b]19;rgb:4444/5555/6666\x07",
+        answered.items,
+    );
+
+    // OSC 117 / 119 restore the configured default, not silence: the app
+    // gave both a value at init.
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]117\x1b\\");
+    th.feedAlloc("\x1b]119\x1b\\");
+    th.feedAlloc("\x1b]17;?\x07");
+    th.feedAlloc("\x1b]19;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]17;rgb:0d0d/0e0e/0f0f\x07\x1b]19;rgb:0a0a/0b0b/0c0c\x07",
+        answered.items,
+    );
+}
+
+test "OSC 5: the apprt answers the configured bold colour, a set one, and a reset back to it" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // What Termio leaves for an unconfigured `bold-color`: the foreground,
+    // because bold text with no colour of its own is drawn in the
+    // foreground. (xterm's `colorBD` is a resource xterm does not draw
+    // with unless OSC 6 is on, and there is no OSC 6 here.)
+    th.term.colors.foreground = .init(.{ .r = 0x0d, .g = 0x0e, .b = 0x0f });
+    th.term.colors.bold = .init(.{ .r = 0x0d, .g = 0x0e, .b = 0x0f });
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // Index 0 is bold; both terminators are answered with the default.
+    th.feedAlloc("\x1b]5;0;?\x07");
+    th.feedAlloc("\x1b]5;0;?\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]5;0;rgb:0d0d/0e0e/0f0f\x07\x1b]5;0;rgb:0d0d/0e0e/0f0f\x1b\\",
+        answered.items,
+    );
+
+    // The other specials have no colour of their own.
+    for ([_][]const u8{
+        "\x1b]5;1;?\x07",
+        "\x1b]5;2;?\x07",
+        "\x1b]5;3;?\x07",
+        "\x1b]5;4;?\x07",
+    }) |query| {
+        answered.clearRetainingCapacity();
+        th.feedAlloc(query);
+        try th.ptyWrites(&answered, testing.allocator);
+        try testing.expectEqual(@as(usize, 0), answered.items.len);
+    }
+
+    // A program's set overrides the default; OSC 105 restores it.
+    th.feedAlloc("\x1b]5;0;rgb:11/22/33\x1b\\");
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]5;0;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]5;0;rgb:1111/2222/3333\x07", answered.items);
+
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]105\x1b\\");
+    th.feedAlloc("\x1b]5;0;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]5;0;rgb:0d0d/0e0e/0f0f\x07", answered.items);
+}
+
+test "OSC 17 and 19: the apprt answers the current colours when unset" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // An unset highlight colour follows the terminal's CURRENT foreground
+    // and background, which is what the renderer draws a selection with.
+    // Before the reply tracked OSC 10/11 it could not disagree with the
+    // screen here; it now must name the colour the screen uses.
+    th.feedAlloc("\x1b]11;rgb:0a/0b/0c\x1b\\");
+    th.feedAlloc("\x1b]10;rgb:0d/0e/0f\x1b\\");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    answered.clearRetainingCapacity();
+
+    // The selection background is the foreground and the selection
+    // foreground the background, each terminated as its query was.
+    th.feedAlloc("\x1b]17;?\x07");
+    th.feedAlloc("\x1b]19;?\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]17;rgb:0d0d/0e0e/0f0f\x07\x1b]19;rgb:0a0a/0b0b/0c0c\x1b\\",
+        answered.items,
+    );
+
+    // A program's set still wins on its own side; the other keeps the
+    // background fallback.
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]17;rgb:11/22/33\x1b\\");
+    th.feedAlloc("\x1b]17;?\x07");
+    th.feedAlloc("\x1b]19;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]17;rgb:1111/2222/3333\x07\x1b]19;rgb:0a0a/0b0b/0c0c\x07",
+        answered.items,
+    );
+}
+
+test "OSC 5: the apprt answers bold with the current foreground and the rest stay silent" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // xterm numbers its special colours from 0: bold, underline, blink,
+    // reverse, italic. Only bold has a colour this build draws with, and
+    // that is the terminal's current foreground: bold text with no colour
+    // of its own is drawn in it. The other four are drawn without a colour
+    // of their own (a reversed cell is the foreground and background
+    // swapped), so they stay silent.
+    th.feedAlloc("\x1b]10;rgb:0d/0e/0f\x1b\\");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    answered.clearRetainingCapacity();
+
+    // Index 0 answers the foreground, in terminfo.dev's form and in the
+    // string-terminated one.
+    th.feedAlloc("\x1b]5;0;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]5;0;rgb:0d0d/0e0e/0f0f\x07", answered.items);
+
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]5;0;?\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]5;0;rgb:0d0d/0e0e/0f0f\x1b\\", answered.items);
+
+    // Indices 1 to 4 are silent, one at a time so a reply has nowhere to
+    // hide.
+    for (1..5) |i| {
+        answered.clearRetainingCapacity();
+        var query: [16]u8 = undefined;
+        const form = try std.fmt.bufPrint(&query, "\x1b]5;{d};?\x07", .{i});
+        th.feedAlloc(form);
+        try th.ptyWrites(&answered, testing.allocator);
+        try testing.expectEqual(@as(usize, 0), answered.items.len);
+    }
+
+    // A numbered colour query on the same stream does reach the handler
+    // and is answered, so the silence above is the apprt's decision and
+    // not the harness dropping the sequence.
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]10;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]10;rgb:0d0d/0e0e/0f0f\x07", answered.items);
+}
+
+test "OSC 10: a program's new foreground is what OSC 5 and 17 report" {
+    // Uncoloured bold text and selections fall back to the terminal's
+    // CURRENT foreground. Once a program sets OSC 10, that is the
+    // program's colour, so the reply must follow: answering the configured
+    // colour would name one the screen does not draw with.
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // What Termio leaves: a foreground and background, and the derived
+    // colours from no selection or bold configuration.
+    th.term.colors.foreground = .init(.{ .r = 0x0d, .g = 0x0e, .b = 0x0f });
+    th.term.colors.background = .init(.{ .r = 0x0a, .g = 0x0b, .b = 0x0c });
+    termio.Termio.applyReplyColorsWith(null, null, null, &th.term.colors);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    th.feedAlloc("\x1b]10;rgb:aa/bb/cc\x1b\\");
+    th.feedAlloc("\x1b]5;0;?\x07");
+    th.feedAlloc("\x1b]17;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]5;0;rgb:aaaa/bbbb/cccc\x07\x1b]17;rgb:aaaa/bbbb/cccc\x07",
+        answered.items,
+    );
+
+    // And a reset restores the configured foreground for both.
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]110\x1b\\");
+    th.feedAlloc("\x1b]5;0;?\x07");
+    th.feedAlloc("\x1b]17;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]5;0;rgb:0d0d/0e0e/0f0f\x07\x1b]17;rgb:0d0d/0e0e/0f0f\x07",
+        answered.items,
+    );
+}
+
+test "colour queries: the apprt is silent, not a panic, when no colour is set" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // No foreground and no background at all: neither an override nor a
+    // default. The app's own init always sets both, so this state is not
+    // reached in the shipped app; it is what a library embedder, or a
+    // failed theme, can hand the handler. Each query below used to unwrap
+    // one of them with `.?`, which is a panic rather than silence.
+    th.term.colors.foreground = .unset;
+    th.term.colors.background = .unset;
+    th.term.colors.cursor = .unset;
+    th.term.colors.highlight_background = .unset;
+    th.term.colors.highlight_foreground = .unset;
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // The highlight queries, which used to unwrap the background and the
+    // foreground as fallbacks; the foreground and background themselves;
+    // the cursor, which falls back to the foreground; and a special
+    // colour, which used to unwrap the foreground outright.
+    for ([_][]const u8{
+        "\x1b]17;?\x07",
+        "\x1b]19;?\x07",
+        "\x1b]10;?\x07",
+        "\x1b]11;?\x07",
+        "\x1b]12;?\x07",
+        "\x1b]5;0;?\x07",
+        "\x1b]17;?\x1b\\",
+        "\x1b]10;?\x1b\\",
+    }) |query| {
+        th.feedAlloc(query);
+        try th.ptyWrites(&answered, testing.allocator);
+        try testing.expectEqual(@as(usize, 0), answered.items.len);
+    }
+
+    // The queries do reach the handler: with a foreground set again, it
+    // is answered. So the silence above is the handler's decision and
+    // not a sequence dropped on the way.
+    th.feedAlloc("\x1b]10;rgb:0d/0e/0f\x1b\\");
+    th.feedAlloc("\x1b]10;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]10;rgb:0d0d/0e0e/0f0f\x07", answered.items);
 }
 
 test "kitty clipboard read: targets-only never consumes a one-time grant" {
