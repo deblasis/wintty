@@ -134,6 +134,11 @@ pub const StreamHandler = struct {
     locale: [internal_os.i18n.max_locale_bytes]u8 = @splat(0),
     locale_len: u8 = 0,
 
+    /// The configured scrollback line limit, for XTGETXRES's saveLines
+    /// resource. null when the limit is the byte budget, which has no
+    /// line count to report.
+    save_lines: ?usize = null,
+
     /// The color reporting format for OSC requests.
     osc_color_report_format: configpkg.Config.OSCColorReportFormat,
 
@@ -879,6 +884,47 @@ pub const StreamHandler = struct {
                     const response = map.get(key) orelse continue;
                     self.messageWriter(.{ .write_stable = response });
                 }
+            },
+
+            .xtgetxres => |*req| {
+                // XTGETXRES: `DCS +Q <hex name> ST` asks for one
+                // resource; the reply is `DCS 1+R <hex name>=<hex value>
+                // ST`, or `DCS 0+R <hex name> ST` when there is none.
+                var name_buf: [128]u8 = undefined;
+                const name = req.name(&name_buf) orelse return;
+                const name_hex = req.data.written();
+                var buf: [256]u8 = undefined;
+                var writer: std.Io.Writer = .fixed(&buf);
+                if (std.mem.eql(u8, name, "termName")) {
+                    try terminal.dcs.Command.XTGETXRES.encode(
+                        &writer,
+                        name_hex,
+                        build_config.term_program,
+                    );
+                } else if (std.mem.eql(u8, name, "saveLines")) {
+                    if (self.save_lines) |lines| {
+                        var dec: [32]u8 = undefined;
+                        const value = std.fmt.bufPrint(&dec, "{d}", .{lines}) catch return;
+                        try terminal.dcs.Command.XTGETXRES.encode(
+                            &writer,
+                            name_hex,
+                            value,
+                        );
+                    } else {
+                        try terminal.dcs.Command.XTGETXRES.encode(
+                            &writer,
+                            name_hex,
+                            null,
+                        );
+                    }
+                } else {
+                    try terminal.dcs.Command.XTGETXRES.encode(
+                        &writer,
+                        name_hex,
+                        null,
+                    );
+                }
+                self.messageWriter(try termio.Message.writeReq(self.alloc, writer.buffered()));
             },
 
             .decrqss => |decrqss| {
@@ -3209,6 +3255,30 @@ test "osc7Host requires a host" {
     const uri = try internal_os.uri.parse("file:///tmp", .{});
     var buf: [std.Io.net.HostName.max_len]u8 = undefined;
     try testing.expectError(error.UriMissingHost, osc7Host(uri, &buf));
+}
+
+test "XTGETXRES: the apprt answers termName, and says saveLines has no value" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // terminfo.dev's row asks saveLines first; no line limit is set, so
+    // the honest answer is status 0.
+    th.feedAlloc("\x1bP+Q736176654c696e6573\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1bP0+R736176654c696e6573\x1b\\", answered.items);
+
+    th.feedAlloc("\x1bP+Q7465726d4e616d65\x1b\\");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1bP1+R7465726d4e616d65=77696e747479\x1b\\",
+        answered.items,
+    );
 }
 
 test "OSC 701: the apprt answers with the locale it runs under" {

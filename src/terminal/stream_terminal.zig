@@ -896,6 +896,11 @@ pub const Handler = struct {
 
     fn dcsCommand(self: *Handler, cmd: *dcs.Command) !void {
         switch (cmd.*) {
+            // XTGETXRES asks for a fact the app holds; an embedder has
+            // none to give, so the library drops it the way it drops the
+            // app-report queries.
+            .xtgetxres => {},
+
             .decrqss => |request| {
                 var response: [
                     dcs.Command.DECRQSS.max_response_bytes + 1

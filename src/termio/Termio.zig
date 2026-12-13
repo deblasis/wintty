@@ -434,6 +434,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .tmux_control_mode = opts.config.tmux_control_mode,
         .enquiry_response = opts.config.enquiry_response,
         .xt_checksum_report = opts.config.xt_checksum_report,
+        .save_lines = opts.full_config.@"scrollback-limit-lines".optional(),
     };
 
     // The locale OSC 701 reports, read once: it does not change under a

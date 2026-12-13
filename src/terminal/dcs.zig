@@ -109,6 +109,16 @@ pub const Handler = struct {
                         },
                     },
 
+                    // XTGETXRES
+                    'Q' => .{
+                        .state = .{
+                            .xtgetxres = try .initCapacity(
+                                alloc,
+                                128, // Arbitrary choice
+                            ),
+                        },
+                    },
+
                     else => null,
                 },
 
@@ -152,7 +162,7 @@ pub const Handler = struct {
                 };
             } else unreachable,
 
-            .xtgettcap => |*list| {
+            .xtgettcap, .xtgetxres => |*list| {
                 if (list.written().len >= self.max_bytes) {
                     return error.OutOfMemory;
                 }
@@ -210,6 +220,8 @@ pub const Handler = struct {
                 break :xtgettcap .{ .xtgettcap = .{ .data = list.* } };
             },
 
+            .xtgetxres => |*list| .{ .xtgetxres = .{ .data = list.* } },
+
             .decrqss => |buffer| .{ .decrqss = switch (buffer.len) {
                 0 => .none,
                 1 => switch (buffer.data[0]) {
@@ -255,6 +267,9 @@ pub const Command = union(enum) {
     /// XTGETTCAP
     xtgettcap: XTGETTCAP,
 
+    /// XTGETXRES
+    xtgetxres: XTGETXRES,
+
     /// DECRQSS
     decrqss: DECRQSS,
 
@@ -270,6 +285,7 @@ pub const Command = union(enum) {
     pub fn deinit(self: *Command) void {
         switch (self.*) {
             .xtgettcap => |*v| v.data.deinit(),
+            .xtgetxres => |*v| v.data.deinit(),
             .decrqss => {},
             .tmux => {},
             .sixel => |*v| v.deinit(),
@@ -295,6 +311,52 @@ pub const Command = union(enum) {
             self.i += idx + 1;
 
             return rem[0..idx];
+        }
+    };
+
+    /// XTGETXRES: a DCS `+Q` query for one named resource, and the reply
+    /// that answers it.
+    pub const XTGETXRES = struct {
+        data: std.Io.Writer.Allocating,
+
+        pub fn deinit(self: *XTGETXRES) void {
+            self.data.deinit();
+        }
+
+        /// The resource name, hex-decoded from the request, written to
+        /// `buf`. Returns null when the payload is not hex or does not
+        /// fit.
+        pub fn name(self: *XTGETXRES, buf: []u8) ?[]const u8 {
+            const src = self.data.written();
+            if (src.len % 2 != 0) return null;
+            var i: usize = 0;
+            var o: usize = 0;
+            while (i < src.len) : (i += 2) {
+                const hi = std.fmt.charToDigit(src[i], 16) catch return null;
+                const lo = std.fmt.charToDigit(src[i + 1], 16) catch return null;
+                if (o >= buf.len) return null;
+                buf[o] = (hi << 4) | lo;
+                o += 1;
+            }
+            return buf[0..o];
+        }
+
+        /// Encode a reply. `name_hex` is the request's own spelling,
+        /// which the reply repeats; a null value answers status 0 (the
+        /// resource has no value), and a value is hex-encoded byte by
+        /// byte after `=`.
+        pub fn encode(
+            writer: anytype,
+            name_hex: []const u8,
+            value: ?[]const u8,
+        ) !void {
+            if (value) |v| {
+                try writer.print("\x1bP1+R{s}=", .{name_hex});
+                for (v) |b| try writer.print("{x:0>2}", .{b});
+                try writer.writeAll("\x1b\\");
+            } else {
+                try writer.print("\x1bP0+R{s}\x1b\\", .{name_hex});
+            }
         }
     };
 
@@ -376,6 +438,9 @@ const State = union(enum) {
     /// XTGETTCAP
     xtgettcap: std.Io.Writer.Allocating,
 
+    /// XTGETXRES
+    xtgetxres: std.Io.Writer.Allocating,
+
     /// DECRQSS
     decrqss: struct {
         data: [2]u8 = undefined,
@@ -398,6 +463,7 @@ const State = union(enum) {
             => {},
 
             .xtgettcap => |*v| v.deinit(),
+            .xtgetxres => |*v| v.deinit(),
             .decrqss => {},
             .tmux => |*v| if (comptime build_options.tmux_control_mode) {
                 v.deinit();
@@ -479,6 +545,43 @@ test "XTGETTCAP command invalid data" {
     try testing.expectEqualStrings("WHO", cmd.xtgettcap.next().?);
     try testing.expectEqualStrings("536D756C78", cmd.xtgettcap.next().?);
     try testing.expect(cmd.xtgettcap.next() == null);
+}
+
+test "XTGETXRES: the resource name is decoded from the request" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var h: Handler = .{};
+    defer h.deinit();
+    _ = h.hook(alloc, .{ .intermediates = "+", .final = 'Q' });
+    for ("7465726d4e616d65") |byte| _ = h.put(byte);
+    var cmd = h.unhook().?;
+    defer cmd.deinit();
+    try testing.expect(cmd == .xtgetxres);
+
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("termName", cmd.xtgetxres.name(&buf).?);
+    try testing.expectEqualStrings("7465726d4e616d65", cmd.xtgetxres.data.written());
+}
+
+test "XTGETXRES: the reply carries status 1 with a hex value, or status 0" {
+    const testing = std.testing;
+
+    var buf: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try Command.XTGETXRES.encode(&writer, "7465726d4e616d65", "wintty");
+    try testing.expectEqualStrings(
+        "\x1bP1+R7465726d4e616d65=77696e747479\x1b\\",
+        writer.buffered(),
+    );
+
+    var zero_buf: [64]u8 = undefined;
+    var zero_writer: std.Io.Writer = .fixed(&zero_buf);
+    try Command.XTGETXRES.encode(&zero_writer, "736176654c696e6573", null);
+    try testing.expectEqualStrings(
+        "\x1bP0+R736176654c696e6573\x1b\\",
+        zero_writer.buffered(),
+    );
 }
 
 test "DECRQSS command" {
