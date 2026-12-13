@@ -424,10 +424,11 @@ internal sealed class PaneActionRouter
     /// <summary>
     /// The split chords' dispatch with the pane to divide named: the seam's
     /// <c>leaf = N</c> op resolves N against the live tree and needs THAT
-    /// leaf divided, not whichever pane last took focus (#3521). Same
-    /// active-tab host lookup and the same action mapping as
-    /// <see cref="Invoke"/>, so a seam split cannot drift from the real
-    /// action.
+    /// leaf divided, not whichever pane last took focus: between the
+    /// caller's decision and the splice, a later focus write moves the
+    /// active slot. Same active-tab host lookup and the same action
+    /// mapping as <see cref="Invoke"/>, so a seam split cannot drift from
+    /// the real action.
     /// </summary>
     internal void Split(PaneAction action, LeafPane target)
     {

@@ -761,8 +761,7 @@ internal static class TestSeam
                 // splice (the previous split's own focus restoration, a
                 // daemon attach completing, a creation-time AutoFocus)
                 // moved the split to another pane while the ack reported a
-                // newborn found by reference and still read plausible
-                // (#3521).
+                // newborn found by reference and still read plausible.
                 var target = ArgInt(args, "leaf", -1);
                 var leavesBefore = host.TestSeamLeaves;
                 Ghostty.Core.Panes.LeafPane? targetLeaf = null;

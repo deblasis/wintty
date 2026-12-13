@@ -9,7 +9,7 @@ namespace Ghostty.Tests.Wiring;
 
 /// <summary>
 /// A split divides the pane it was asked to divide, never whichever leaf
-/// last took focus (deblasis/wintty-release#3521).
+/// last took focus.
 ///
 /// The window is structural, not timing luck: the split splice is
 /// synchronous while the newborn's focus is queued a dispatcher turn

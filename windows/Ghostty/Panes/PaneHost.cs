@@ -886,11 +886,10 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
     /// caller that names a leaf means that leaf even if a focus write
     /// lands between its decision and this call -- the splice's own
     /// deferred focus, a daemon attach completing, a creation-time
-    /// AutoFocus. That window is deblasis/wintty-release#3521: a split
-    /// asked for leaf N divided another leaf because the target was read
-    /// from the active slot. The newborn inherits the divided pane's
-    /// profile snapshot and becomes the active leaf, as it does for the
-    /// chord.
+    /// AutoFocus. A split asked for leaf N that way divided another leaf,
+    /// because its target was read from the active slot. The newborn
+    /// inherits the divided pane's profile snapshot and becomes the active
+    /// leaf, as it does for the chord.
     /// </summary>
     internal void Split(PaneOrientation orientation, LeafPane target)
         => Split(
