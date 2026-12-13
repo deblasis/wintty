@@ -693,6 +693,18 @@ pub const Handler = struct {
             .insert_columns => self.terminal.insertColumns(value),
             .delete_columns => self.terminal.deleteColumns(value),
             .delete_lines => self.terminal.deleteLines(value),
+            .push_colors => self.terminal.pushColors(value),
+            .pop_colors => _ = self.terminal.popColors(value),
+            .report_colors => {
+                const report = self.terminal.reportColors();
+                var buf: [32]u8 = undefined;
+                var writer: std.Io.Writer = .fixed(&buf);
+                writer.print(
+                    "\x1b[?{d};{d}#Q",
+                    .{ report.used, report.last },
+                ) catch unreachable;
+                self.writePty(buf[0..writer.end]);
+            },
             .scroll_up => try self.terminal.scrollUp(value),
             .scroll_down => self.terminal.scrollDown(value),
             .horizontal_tab => self.horizontalTab(value),
@@ -3829,6 +3841,46 @@ test "OSC color query responses" {
         "\x1b]12;rgb:0101/0202/0303\x07",
         S.last_response.?,
     );
+}
+
+test "XTREPORTCOLORS: the library answers with the palette stack's numbers" {
+    // terminfo.dev's xtreportcolors row sends CSI # R and accepts
+    // CSI [?]<entry>;<count>#Q. xterm's reply carries the DEC-private
+    // `?`; the two numbers are its `used` and `last`.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    const S = struct {
+        var last_response: ?[:0]const u8 = null;
+
+        fn reset() void {
+            if (last_response) |old| testing.allocator.free(old);
+            last_response = null;
+        }
+
+        fn writePty(_: *Handler, data: []const u8) void {
+            reset();
+            last_response = testing.allocator.dupeSentinel(u8, data, 0) catch @panic("OOM");
+        }
+    };
+    S.last_response = null;
+    defer S.reset();
+
+    var handler: Handler = .init(&t);
+    handler.effects.write_pty = &S.writePty;
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[#R");
+    try testing.expectEqualStrings("\x1b[?0;0#Q", S.last_response.?);
+
+    s.nextSlice("\x1b[#P");
+    s.nextSlice("\x1b[#R");
+    try testing.expectEqualStrings("\x1b[?1;1#Q", S.last_response.?);
+
+    s.nextSlice("\x1b[#Q");
+    s.nextSlice("\x1b[#R");
+    try testing.expectEqualStrings("\x1b[?0;1#Q", S.last_response.?);
 }
 
 test "OSC 17 and 19: an unset highlight colour is not reported" {

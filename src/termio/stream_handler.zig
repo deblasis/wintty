@@ -574,6 +574,21 @@ pub const StreamHandler = struct {
             .insert_blanks => self.terminal.insertBlanks(value),
             .insert_columns => self.terminal.insertColumns(value),
             .delete_columns => self.terminal.deleteColumns(value),
+            .push_colors => self.terminal.pushColors(value),
+            .pop_colors => _ = self.terminal.popColors(value),
+            .report_colors => {
+                const report = self.terminal.reportColors();
+                var buf: [32]u8 = undefined;
+                var writer: std.Io.Writer = .fixed(&buf);
+                writer.print(
+                    "\x1b[?{d};{d}#Q",
+                    .{ report.used, report.last },
+                ) catch unreachable;
+                self.messageWriter(try termio.Message.writeReq(
+                    self.alloc,
+                    writer.buffered(),
+                ));
+            },
             .delete_lines => self.terminal.deleteLines(value),
             .scroll_up => try self.terminal.scrollUp(value),
             .scroll_down => self.terminal.scrollDown(value),
@@ -3162,6 +3177,33 @@ test "osc7Host requires a host" {
     const uri = try internal_os.uri.parse("file:///tmp", .{});
     var buf: [std.Io.net.HostName.max_len]u8 = undefined;
     try testing.expectError(error.UriMissingHost, osc7Host(uri, &buf));
+}
+
+test "XTREPORTCOLORS: the apprt answers with the palette stack's numbers" {
+    // The same row through the stream the shipped app builds.
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    th.feedAlloc("\x1b[#R");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b[?0;0#Q", answered.items);
+
+    th.feedAlloc("\x1b[#P");
+    th.feedAlloc("\x1b[#R");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b[?1;1#Q", answered.items);
+
+    th.feedAlloc("\x1b[#Q");
+    th.feedAlloc("\x1b[#R");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b[?0;1#Q", answered.items);
 }
 
 test "OSC 99: the capability query is answered with the caller's identifier" {

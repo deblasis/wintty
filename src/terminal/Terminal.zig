@@ -76,6 +76,10 @@ title: std.ArrayList(u8),
 /// The color state for this terminal.
 colors: Colors,
 
+/// xterm's palette stack: the colours XTPUSHCOLORS saves and
+/// XTPOPCOLORS restores.
+saved_colors: ColorStack = .{},
+
 /// The previous printed character. This is used for the repeat previous
 /// char CSI (ESC [ <n> b).
 previous_char: ?u21 = null,
@@ -198,6 +202,89 @@ pub const Colors = struct {
     };
 };
 
+/// The palette stack xterm's XTPUSHCOLORS, XTPOPCOLORS and
+/// XTREPORTCOLORS use. Ten entries, xterm's own limit (`MAX_SAVED_SGR`).
+///
+/// An entry is a value copy of the palette and of the dynamic colours a
+/// push saves, so a pop restores what the screen drew with. The palette's
+/// `original` pointer is deliberately not saved: it belongs to the
+/// terminal and can be replaced independently of a saved entry.
+pub const ColorStack = struct {
+    pub const max: usize = 10;
+
+    pub const Entry = struct {
+        palette: color.Palette,
+        mask: color.PaletteMask,
+        background: color.DynamicRGB,
+        foreground: color.DynamicRGB,
+        cursor: color.DynamicRGB,
+        bold: color.DynamicRGB,
+        highlight_background: color.DynamicRGB,
+        highlight_foreground: color.DynamicRGB,
+    };
+
+    /// The report's two numbers: how many entries are stored, and the
+    /// highest number ever stored (xterm's `used` and `last`).
+    pub const Report = struct { used: u8, last: u8 };
+
+    entries: [max]Entry = undefined,
+    stored: [max]bool = @splat(false),
+    used: u8 = 0,
+    last: u8 = 0,
+
+    fn capture(colors: *const Colors) Entry {
+        return .{
+            .palette = colors.palette.current,
+            .mask = colors.palette.mask,
+            .background = colors.background,
+            .foreground = colors.foreground,
+            .cursor = colors.cursor,
+            .bold = colors.bold,
+            .highlight_background = colors.highlight_background,
+            .highlight_foreground = colors.highlight_foreground,
+        };
+    }
+
+    /// XTPUSHCOLORS. No parameter (or 0) pushes onto the stack; a
+    /// parameter of 1 through 10 stores into that slot without pushing.
+    /// xterm's source takes the slot as `value - 1`, sets `used` to the
+    /// parameter, and moves `last` only on a push.
+    pub fn push(self: *ColorStack, colors: *const Colors, value: u16) void {
+        const slot: usize = if (value == 0) self.used else @as(usize, value) - 1;
+        if (slot >= max) return;
+        self.entries[slot] = capture(colors);
+        self.stored[slot] = true;
+        if (value == 0) {
+            self.used += 1;
+            if (self.last < self.used) self.last = self.used;
+        } else {
+            self.used = @intCast(value);
+        }
+    }
+
+    /// XTPOPCOLORS. Restores the top entry, or the slot a parameter
+    /// names, and returns whether a saved palette was restored. xterm
+    /// sets `used` to the slot it restored.
+    pub fn pop(self: *ColorStack, colors: *Colors, value: u16) bool {
+        const slot: usize = if (value == 0) blk: {
+            if (self.used == 0) return false;
+            break :blk self.used - 1;
+        } else @as(usize, value) - 1;
+        if (slot >= max or !self.stored[slot]) return false;
+        const entry = self.entries[slot];
+        colors.palette.current = entry.palette;
+        colors.palette.mask = entry.mask;
+        colors.background = entry.background;
+        colors.foreground = entry.foreground;
+        colors.cursor = entry.cursor;
+        colors.bold = entry.bold;
+        colors.highlight_background = entry.highlight_background;
+        colors.highlight_foreground = entry.highlight_foreground;
+        self.used = @intCast(slot);
+        return true;
+    }
+};
+
 /// Returns the current color for an xterm OSC color target.
 ///
 /// A target without a color returns null, which the report paths turn
@@ -237,6 +324,57 @@ pub fn colorForXterm(self: *const Terminal, target: osc.color.Target) ?color.RGB
             .underline, .blink, .reverse, .italic => null,
         },
     };
+}
+
+/// XTPUSHCOLORS: save the colours the screen draws with. No parameter
+/// (or 0) pushes onto the stack; 1 through 10 stores into that slot.
+pub fn pushColors(self: *Terminal, value: u16) void {
+    self.saved_colors.push(&self.colors, value);
+}
+
+/// XTPOPCOLORS: restore saved colours. Returns whether a saved palette
+/// was restored, so a caller can tell a pop that changed nothing.
+pub fn popColors(self: *Terminal, value: u16) bool {
+    if (!self.saved_colors.pop(&self.colors, value)) return false;
+    self.flags.dirty.palette = true;
+    self.flags.dirty.reply_colors = true;
+    return true;
+}
+
+/// XTREPORTCOLORS: the two numbers its reply carries.
+pub fn reportColors(self: *const Terminal) ColorStack.Report {
+    return .{ .used = self.saved_colors.used, .last = self.saved_colors.last };
+}
+
+test "XTPUSHCOLORS and XTPOPCOLORS save and restore the colours the screen draws with" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    try testing.expectEqual(ColorStack.Report{ .used = 0, .last = 0 }, t.reportColors());
+
+    const saved = color.RGB{ .r = 0x11, .g = 0x22, .b = 0x33 };
+    t.colors.palette.set(1, saved);
+    t.colors.foreground.set(saved);
+    t.pushColors(0);
+    try testing.expectEqual(ColorStack.Report{ .used = 1, .last = 1 }, t.reportColors());
+
+    const changed = color.RGB{ .r = 0xaa, .g = 0xbb, .b = 0xcc };
+    t.colors.palette.set(1, changed);
+    t.colors.foreground.set(changed);
+    try testing.expect(t.popColors(0));
+    try testing.expectEqual(saved, t.colors.palette.current[1]);
+    try testing.expectEqual(saved, t.colors.foreground.get().?);
+    try testing.expectEqual(ColorStack.Report{ .used = 0, .last = 1 }, t.reportColors());
+
+    // A pop with nothing stored changes nothing.
+    try testing.expect(!t.popColors(0));
+
+    // The numbered form stores into that slot without pushing: a
+    // parameter of 3 stores at index 2 and reports three stored.
+    t.pushColors(3);
+    try testing.expectEqual(ColorStack.Report{ .used = 3, .last = 1 }, t.reportColors());
+    try testing.expect(t.popColors(3));
+    try testing.expectEqual(ColorStack.Report{ .used = 2, .last = 1 }, t.reportColors());
 }
 
 /// Returns the current color for a Kitty color protocol key.

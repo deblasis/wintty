@@ -173,6 +173,13 @@ pub const Action = union(Key) {
     /// terminal (OSC 702/776/7770). The terminal only names which fact was
     /// requested; the surface answers it, as it does for `size_report`.
     app_report: osc.AppReport,
+    /// XTPUSHCOLORS (CSI Pm # P): save the colours the screen draws with.
+    /// 0 pushes; 1 through 10 stores into that slot.
+    push_colors: u16,
+    /// XTPOPCOLORS (CSI Pm # Q): restore saved colours.
+    pop_colors: u16,
+    /// XTREPORTCOLORS (CSI # R): answer with the palette stack's numbers.
+    report_colors: void,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -290,6 +297,9 @@ pub const Action = union(Key) {
             "iterm2_report_capabilities",
             "kitty_desktop_notification",
             "app_report",
+            "push_colors",
+            "pop_colors",
+            "report_colors",
         },
     );
 
@@ -303,6 +313,9 @@ pub const Action = union(Key) {
         assert(@intFromEnum(Key.iterm2_report_capabilities) == 110);
         assert(@intFromEnum(Key.kitty_desktop_notification) == 111);
         assert(@intFromEnum(Key.app_report) == 112);
+        assert(@intFromEnum(Key.push_colors) == 113);
+        assert(@intFromEnum(Key.pop_colors) == 114);
+        assert(@intFromEnum(Key.report_colors) == 115);
     }
 
     /// C ABI functions.
@@ -2077,10 +2090,51 @@ pub fn Stream(comptime H: type) type {
                         },
                     }),
 
+                    // XTPUSHCOLORS: save the colours the screen draws
+                    // with. No parameter (or 0) pushes; 1 through 10
+                    // stores into that slot (xterm).
+                    1 => switch (input.intermediates[0]) {
+                        '#' => self.handler.vt(
+                            .push_colors,
+                            if (input.params.len > 0) input.params[0] else 0,
+                        ),
+                        else => log.warn(
+                            "ignoring unimplemented CSI P with intermediates: {s}",
+                            .{input.intermediates},
+                        ),
+                    },
+
                     else => log.warn(
                         "ignoring unimplemented CSI P with intermediates: {s}",
                         .{input.intermediates},
                     ),
+                },
+
+                // XTPOPCOLORS: restore colours from the palette stack.
+                'Q' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '#' => self.handler.vt(
+                            .pop_colors,
+                            if (input.params.len > 0) input.params[0] else 0,
+                        ),
+                        else => log.warn(
+                            "ignoring unimplemented CSI Q with intermediates: {s}",
+                            .{input.intermediates},
+                        ),
+                    },
+                    else => log.warn("ignoring unimplemented CSI Q: {f}", .{input}),
+                },
+
+                // XTREPORTCOLORS: report the palette stack's entries.
+                'R' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '#' => self.handler.vt(.report_colors, {}),
+                        else => log.warn(
+                            "ignoring unimplemented CSI R with intermediates: {s}",
+                            .{input.intermediates},
+                        ),
+                    },
+                    else => log.warn("ignoring unimplemented CSI R: {f}", .{input}),
                 },
 
                 // Scroll Up (SD)
