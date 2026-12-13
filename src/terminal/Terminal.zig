@@ -173,19 +173,48 @@ pub const Colors = struct {
     cursor: color.DynamicRGB,
     palette: color.DynamicPalette,
 
+    // OSC 5's bold colour. The renderer draws bold text with it when a
+    // program sets one, and the answer path reports it. The app
+    // initialises it from `bold-color` (see Termio); an embedder without
+    // one is silent rather than inventing a colour.
+    bold: color.DynamicRGB,
+
+    // OSC 17 / OSC 19. The renderer draws a selection with one a program
+    // sets and otherwise uses its configured selection colours; the app
+    // initialises these from that configuration so the answer path and
+    // the drawing carry one value. An unset one is not reported: an
+    // embedder without a highlight colour has none to report.
+    highlight_background: color.DynamicRGB,
+    highlight_foreground: color.DynamicRGB,
+
     pub const default: Colors = .{
         .background = .unset,
         .foreground = .unset,
         .cursor = .unset,
         .palette = .default,
+        .bold = .unset,
+        .highlight_background = .unset,
+        .highlight_foreground = .unset,
     };
 };
 
 /// Returns the current color for an xterm OSC color target.
 ///
-/// Unsupported dynamic and special colors return null. The cursor color
-/// follows xterm-style reporting and falls back to the foreground color when
-/// no explicit cursor color is set.
+/// A target without a color returns null, which the report paths turn
+/// into silence: a reply reports only a color this terminal has.
+///
+/// The cursor color falls back to the foreground when unset, which is
+/// xterm's own rule. The highlight colors (OSC 17 and 19) and the bold
+/// color (OSC 5) have no built-in fallback here: an embedder that draws
+/// with one initialises it (the app does, from its configuration), and a
+/// program that sets one overrides it. An unset one is not reported.
+///
+/// The other special colors (underline, blink, reverse, italic) are in
+/// xterm overridable resources, `colorUL` and the like, and OSC 5 reports
+/// the color assigned to that resource. This build has no such
+/// resources: those attributes are drawn without a color of their own,
+/// and a reversed cell is the foreground and background swapped. So there
+/// is no color to report, and the answer is null.
 pub fn colorForXterm(self: *const Terminal, target: osc.color.Target) ?color.RGB {
     return switch (target) {
         .palette => |i| self.colors.palette.current[i],
@@ -194,16 +223,19 @@ pub fn colorForXterm(self: *const Terminal, target: osc.color.Target) ?color.RGB
             .background => self.colors.background.get(),
             .cursor => self.colors.cursor.get() orelse
                 self.colors.foreground.get(),
+            .highlight_background => self.colors.highlight_background.get(),
+            .highlight_foreground => self.colors.highlight_foreground.get(),
             .pointer_foreground,
             .pointer_background,
             .tektronix_foreground,
             .tektronix_background,
-            .highlight_background,
             .tektronix_cursor,
-            .highlight_foreground,
             => null,
         },
-        .special => null,
+        .special => |special| switch (special) {
+            .bold => self.colors.bold.get(),
+            .underline, .blink, .reverse, .italic => null,
+        },
     };
 }
 
@@ -248,6 +280,12 @@ pub const Dirty = packed struct {
     /// glyphs can affect already-visible PUA cells, so this requires a full
     /// render-state rebuild.
     glyph_glossary: bool = false,
+
+    /// Set when a colour OSC 5, 17 or 19 reports is set or reset: the bold
+    /// colour and the selection's background and foreground. Cells already
+    /// on screen are drawn with these, so the reply would describe a screen
+    /// that is not there until every row is rebuilt.
+    reply_colors: bool = false,
 };
 
 /// Scrolling region is the area of the screen designated where scrolling

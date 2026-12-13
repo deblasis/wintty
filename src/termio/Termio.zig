@@ -245,6 +245,13 @@ pub const DerivedConfig = struct {
     cursor_color: ?configpkg.Config.TerminalColor,
     foreground: configpkg.Config.Color,
     background: configpkg.Config.Color,
+    /// The three colours OSC 5, 17 and 19 report, which the renderer also
+    /// draws with. Carried here, beside the foreground and background, so
+    /// that a config change can re-derive them: `full_config` is available
+    /// only during init.
+    bold_color: ?configpkg.Config.BoldColor,
+    selection_background: ?configpkg.Config.TerminalColor,
+    selection_foreground: ?configpkg.Config.TerminalColor,
     osc_color_report_format: configpkg.Config.OSCColorReportFormat,
     clipboard_write: configpkg.ClipboardAccess,
     clipboard_write_limit: usize,
@@ -285,6 +292,9 @@ pub const DerivedConfig = struct {
             .cursor_color = config.@"cursor-color",
             .foreground = config.foreground,
             .background = config.background,
+            .bold_color = config.@"bold-color",
+            .selection_background = config.@"selection-background",
+            .selection_foreground = config.@"selection-foreground",
             .osc_color_report_format = config.@"osc-color-report-format",
             .clipboard_write = config.@"clipboard-write",
             .clipboard_write_limit = config.@"clipboard-write-limit-bytes".value,
@@ -339,15 +349,22 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
             .default_cursor_style = opts.config.cursor_style,
             .default_cursor_blink = opts.config.cursor_blink,
             .default_xt_checksum = opts.config.xt_checksum_extension,
-            .colors = .{
-                .background = .init(opts.config.background.toTerminalRGB()),
-                .foreground = .init(opts.config.foreground.toTerminalRGB()),
-                .cursor = cursor: {
-                    const color = opts.config.cursor_color orelse break :cursor .unset;
-                    const rgb = color.toTerminalRGB() orelse break :cursor .unset;
-                    break :cursor .init(rgb);
-                },
-                .palette = .default,
+            .colors = colors: {
+                const fg = opts.config.foreground.toTerminalRGB();
+                const bg = opts.config.background.toTerminalRGB();
+                break :colors .{
+                    .background = .init(bg),
+                    .foreground = .init(fg),
+                    .cursor = cursor: {
+                        const color = opts.config.cursor_color orelse break :cursor .unset;
+                        const rgb = color.toTerminalRGB() orelse break :cursor .unset;
+                        break :cursor .init(rgb);
+                    },
+                    .palette = .default,
+                    .bold = .unset,
+                    .highlight_background = .unset,
+                    .highlight_foreground = .unset,
+                };
             },
             .kitty_image_storage_limit = opts.config.image_storage_limit,
             .kitty_image_loading_limits = .allWithTempDir(global.tmpDirPath()),
@@ -356,8 +373,11 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
     errdefer term.deinit(alloc);
 
     // The default palette may be an allocator-owned copy, so it is set
-    // once the terminal owns its memory and can release it on deinit.
+    // once the terminal owns its memory and can release it on deinit. The
+    // colours OSC 5, 17 and 19 report are derived here too, for the same
+    // reason `changeConfig` and the wake re-derive them: from one function.
     try term.colors.palette.changeDefault(alloc, opts.config.palette);
+    applyReplyColors(&opts.config, &term.colors);
 
     // Setup our terminal size in pixels for certain requests.
     term.width_px = term.cols * opts.size.cell.width;
@@ -583,6 +603,79 @@ pub inline fn queueWrite(
     linefeed: bool,
 ) !void {
     try self.backend.queueWrite(self.alloc, td, data, linefeed);
+}
+
+/// Write the three colours OSC 5, 17 and 19 report from the configuration:
+/// the bold colour, and the selection's background and foreground.
+///
+/// These are the colours the renderer draws a selection and uncoloured
+/// bold text with. The foreground and background they fall back to are
+/// read from the TERMINAL, not from the configuration: a program that sets
+/// OSC 10 or 11 changes what uncoloured bold text and selections are drawn
+/// with, and the reply must follow that change or it names a colour the
+/// screen does not use. The configuration supplies only the values that
+/// override the fallback.
+///
+/// `init`, `changeConfig` and the wake from dormancy all call this. The
+/// wake matters twice: the snapshot carries the terminal's foreground,
+/// background and their overrides, so a program's OSC 10 survives it, and
+/// the derived colours must be re-derived from the restored value rather
+/// than from the configuration.
+///
+/// Only the defaults are written. A colour a program set with OSC 5, 17 or
+/// 19 is an override and is left alone: a configuration change alters what
+/// "unconfigured" means, not what a program asked for.
+pub fn applyReplyColors(
+    config: *const DerivedConfig,
+    colors: *terminalpkg.Terminal.Colors,
+) void {
+    applyReplyColorsWith(
+        config.selection_background,
+        config.selection_foreground,
+        config.bold_color,
+        colors,
+    );
+}
+
+/// The core of `applyReplyColors`, taking the raw configuration values.
+///
+/// The apprt calls this after a program sets or resets OSC 10 or 11: it
+/// holds those three values from `changeConfig` but no `DerivedConfig`,
+/// and the terminal's own foreground has just changed.
+pub fn applyReplyColorsWith(
+    selection_background: ?configpkg.Config.TerminalColor,
+    selection_foreground: ?configpkg.Config.TerminalColor,
+    bold_color: ?configpkg.Config.BoldColor,
+    colors: *terminalpkg.Terminal.Colors,
+) void {
+    const fg = colors.foreground.get();
+    const bg = colors.background.get();
+
+    // The selection colours. What the renderer falls back to when a
+    // selection has no configured colour: the foreground for the selection
+    // background, the background for the selection foreground. A configured
+    // `.color` wins; `.cell-*` is drawn per cell, and the single value kept
+    // here is the default cell's.
+    colors.highlight_background.default = if (selection_background) |v| switch (v) {
+        .color => |c| c.toTerminalRGB(),
+        .@"cell-foreground" => fg,
+        .@"cell-background" => bg,
+    } else fg;
+    colors.highlight_foreground.default = if (selection_foreground) |v| switch (v) {
+        .color => |c| c.toTerminalRGB(),
+        .@"cell-foreground" => fg,
+        .@"cell-background" => bg,
+    } else bg;
+
+    // The bold colour. Bold text with no colour of its own is drawn in the
+    // foreground, so that is what an unconfigured `bold-color` reports. A
+    // configured colour is reported as itself. `bright` is each cell's own
+    // bright variant, so there is no single colour to report and it is
+    // left unset: OSC 5 is silent rather than naming one.
+    colors.bold.default = if (bold_color) |v| switch (v) {
+        .color => |c| c.toTerminalRGB(),
+        .bright => null,
+    } else fg;
 }
 
 /// Update the configuration.
