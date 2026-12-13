@@ -8512,3 +8512,51 @@ test "semantic prompt redraw=0 keeps a marked prompt line across resize" {
         std.mem.indexOf(u8, contents2, "C:\\Users\\Alessandro>") == null,
     );
 }
+
+test "OSC 30001 pushes and OSC 30101 pops the colour the screen draws with" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // Set A, push, set B: the stack holds A, the screen draws B.
+    s.nextSlice("\x1b]10;rgb:12/34/56\x1b\\");
+    s.nextSlice("\x1b]30001\x1b\\");
+    s.nextSlice("\x1b]10;rgb:aa/bb/cc\x1b\\");
+    try testing.expectEqual(@as(u8, 0xaa), t.colors.foreground.get().?.r);
+
+    // Pop restores A, as XTPOPCOLORS does.
+    s.nextSlice("\x1b]30101\x1b\\");
+    const fg = t.colors.foreground.get().?;
+    try testing.expectEqual(@as(u8, 0x12), fg.r);
+    try testing.expectEqual(@as(u8, 0x34), fg.g);
+    try testing.expectEqual(@as(u8, 0x56), fg.b);
+}
+
+test "OSC 30101 with an empty stack changes nothing" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]10;rgb:12/34/56\x1b\\");
+    s.nextSlice("\x1b]30101\x1b\\");
+    try testing.expectEqual(@as(u8, 0x12), t.colors.foreground.get().?.r);
+}
+
+test "OSC 30001 with a payload is not the stack push" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]10;rgb:12/34/56\x1b\\");
+    s.nextSlice("\x1b]30001;1\x1b\\");
+    s.nextSlice("\x1b]10;rgb:aa/bb/cc\x1b\\");
+    // Nothing was pushed, so a pop restores nothing and B stays.
+    s.nextSlice("\x1b]30101\x1b\\");
+    try testing.expectEqual(@as(u8, 0xaa), t.colors.foreground.get().?.r);
+}

@@ -3176,6 +3176,12 @@ pub fn Stream(comptime H: type) type {
                     self.handler.vt(.kitty_color_report, v);
                 },
 
+                // OSC 30001/30101 are kitty's spelling of the same stack
+                // XTPUSHCOLORS/XTPOPCOLORS use, with no slot argument: 0 means
+                // "push onto the stack" / "pop the most recent".
+                .kitty_color_stack_push => self.handler.vt(.push_colors, 0),
+                .kitty_color_stack_pop => self.handler.vt(.pop_colors, 0),
+
                 .show_desktop_notification => |v| {
                     self.handler.vt(.show_desktop_notification, .{
                         .title = v.title,

@@ -336,6 +336,14 @@ pub const Command = union(Key) {
     /// answers it.
     font_window_size: FontWindowSize,
 
+    /// kitty's colour stack push (OSC 30001). No payload: the sequence itself
+    /// saves the current dynamic colours and the whole ANSI table.
+    kitty_color_stack_push: void,
+
+    /// kitty's colour stack pop (OSC 30101). No payload: restores the most
+    /// recently pushed colours. The same stack XTPUSHCOLORS uses.
+    kitty_color_stack_pop: void,
+
     pub const SemanticPrompt = parsers.semantic_prompt.Command;
     pub const HierarchicalContext = parsers.hierarchical_context.Command;
 
@@ -513,6 +521,8 @@ pub const Command = union(Key) {
             "app_report",
             "locale",
             "font_window_size",
+            "kitty_color_stack_push",
+            "kitty_color_stack_pop",
         },
     );
 
@@ -528,6 +538,8 @@ pub const Command = union(Key) {
         assert(@intFromEnum(Key.app_report) == 34);
         assert(@intFromEnum(Key.locale) == 35);
         assert(@intFromEnum(Key.font_window_size) == 36);
+        assert(@intFromEnum(Key.kitty_color_stack_push) == 37);
+        assert(@intFromEnum(Key.kitty_color_stack_pop) == 38);
     }
 
     /// An OSC sequence whose number this parser does not implement. For
@@ -801,6 +813,11 @@ pub const Parser = struct {
         @"1337",
         @"7777",
         @"5522",
+        @"3000",
+        @"30001",
+        @"301",
+        @"3010",
+        @"30101",
     };
 
     pub fn init(alloc: ?Allocator) Parser {
@@ -874,6 +891,8 @@ pub const Parser = struct {
             .iterm2_report_capabilities,
             .app_report,
             .locale,
+            .kitty_color_stack_push,
+            .kitty_color_stack_pop,
             .font_window_size,
             .prompt_report,
             .unknown,
@@ -1331,13 +1350,37 @@ pub const Parser = struct {
 
             .@"30" => switch (c) {
                 '0' => self.state = .@"300",
+                '1' => self.state = .@"301",
                 else => self.unknownOrInvalid(c),
             },
 
             .@"300" => switch (c) {
+                '0' => self.state = .@"3000",
                 '8' => self.state = .@"3008",
                 else => self.unknownOrInvalid(c),
             },
+
+            // OSC 30001 (kitty colour stack push) and OSC 30101 (pop) carry no
+            // payload: the number IS the whole sequence, so any further byte
+            // before the terminator makes it unknown.
+            .@"3000" => switch (c) {
+                '1' => self.state = .@"30001",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"30001" => self.unknownOrInvalid(c),
+
+            .@"301" => switch (c) {
+                '0' => self.state = .@"3010",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"3010" => switch (c) {
+                '1' => self.state = .@"30101",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"30101" => self.unknownOrInvalid(c),
 
             .@"3008" => switch (c) {
                 ';' => self.captureTrailing(.fixed),
@@ -1663,6 +1706,9 @@ pub const Parser = struct {
             .@"3",
             .@"30",
             .@"300",
+            .@"3000",
+            .@"301",
+            .@"3010",
             .@"55",
             .@"552",
             .@"6",
@@ -1711,6 +1757,17 @@ pub const Parser = struct {
             .@"7" => parsers.report_pwd.parse(self, terminator_ch),
 
             .@"8" => parsers.hyperlink.parse(self, terminator_ch),
+
+            // kitty's colour stack: the number is the whole sequence.
+            .@"30001" => command: {
+                self.command = .{ .kitty_color_stack_push = {} };
+                break :command &self.command;
+            },
+
+            .@"30101" => command: {
+                self.command = .{ .kitty_color_stack_pop = {} };
+                break :command &self.command;
+            },
 
             .@"9" => parsers.osc9.parse(self, terminator_ch),
 
