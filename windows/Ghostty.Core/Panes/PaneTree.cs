@@ -72,6 +72,20 @@ internal static class PaneTree
     }
 
     /// <summary>
+    /// The leaf at <paramref name="index"/> in leaf order, or null when no
+    /// leaf answers to it: a negative index, or one at or past
+    /// <paramref name="leaves"/>.Count. One home for the accepted range, so
+    /// a caller resolving "leaf N" of a list it just read cannot drift by
+    /// an off-by-one or a widened bound, and the range is testable without
+    /// a XAML host.
+    /// </summary>
+    public static LeafPane? LeafAt(IReadOnlyList<LeafPane> leaves, int index)
+    {
+        ArgumentNullException.ThrowIfNull(leaves);
+        return index >= 0 && index < leaves.Count ? leaves[index] : null;
+    }
+
+    /// <summary>
     /// Find the parent of <paramref name="target"/> by walking from
     /// <paramref name="root"/>. Returns null if <paramref name="target"/>
     /// is the root itself.
@@ -127,6 +141,35 @@ internal static class PaneTree
         if (targetIsChild1) split.Child1 = newSplit;
         else split.Child2 = newSplit;
         return root;
+    }
+
+    /// <summary>
+    /// The leaf that <see cref="Split"/> divided to place
+    /// <paramref name="newborn"/>: the newborn's sibling, since the split
+    /// wraps the divided leaf and the newborn in one new
+    /// <see cref="SplitPane"/>. Returns null when <paramref name="newborn"/>
+    /// has no parent (it is the whole tree), is not in the tree, or sits
+    /// beside a subtree rather than a leaf -- none of which a split of a
+    /// leaf produces.
+    ///
+    /// This is the fact a split's caller cannot read off the newborn: the
+    /// divided leaf keeps its leaf-order position, so its index is the one
+    /// that names where the split landed, while the newborn's own index is
+    /// one past it. Both are only correct against the tree the split left
+    /// behind: an index read before the split names a different leaf
+    /// whenever the settle at the head of the split completed a close.
+    /// </summary>
+    public static LeafPane? DividedLeafOf(PaneNode root, LeafPane newborn)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        ArgumentNullException.ThrowIfNull(newborn);
+
+        var found = FindParent(root, newborn);
+        if (found is null) return null;
+        var split = found.Value.Parent;
+        return ReferenceEquals(split.Child1, newborn)
+            ? split.Child2 as LeafPane
+            : split.Child1 as LeafPane;
     }
 
     /// <summary>

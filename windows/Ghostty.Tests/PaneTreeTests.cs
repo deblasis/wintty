@@ -564,4 +564,83 @@ public sealed class PaneTreeTests
         Assert.True(PaneTree.ResizeSplit(root, right, ResizeDirection.Left, 0.5));
         Assert.Equal(SplitPane.MinRatio, root.Ratio, 6);
     }
+
+    // LeafAt -----------------------------------------------------------
+
+    /// <summary>
+    /// The accepted range is 0 to count-1 inclusive. Both ends are the
+    /// interesting mutations: an index one past the last is the one a
+    /// bounds check written as `>` lets through, and a negative index is
+    /// what "no leaf named" looks like before a caller checks it.
+    /// </summary>
+    [Fact]
+    public void LeafAt_ResolvesOnlyIndexesThatNameALeaf()
+    {
+        var first = new LeafPane();
+        var second = new LeafPane();
+        var leaves = PaneTree.Leaves(
+            new SplitPane(PaneOrientation.Vertical, first, second)).ToList();
+
+        Assert.Same(first, PaneTree.LeafAt(leaves, 0));
+        Assert.Same(second, PaneTree.LeafAt(leaves, 1));
+        Assert.Null(PaneTree.LeafAt(leaves, 2));
+        Assert.Null(PaneTree.LeafAt(leaves, -1));
+    }
+
+    // DividedLeafOf ----------------------------------------------------
+
+    [Fact]
+    public void DividedLeafOf_PlainSplit_ReturnsTheLeafThatWasDivided()
+    {
+        var left = new LeafPane();
+        var right = new LeafPane();
+        var root = new SplitPane(PaneOrientation.Vertical, left, right);
+        var newborn = new LeafPane();
+
+        var afterSplit = PaneTree.Split(root, right, newborn, PaneOrientation.Horizontal);
+
+        Assert.Same(right, PaneTree.DividedLeafOf(afterSplit, newborn));
+    }
+
+    /// <summary>
+    /// The shifted-index case. A close removes a leaf before the split, so
+    /// the divided leaf's index moves: a caller that read it before the
+    /// close names the newborn afterwards. The reference answer does not.
+    /// </summary>
+    [Fact]
+    public void DividedLeafOf_SplitAfterAClose_ReturnsTheDividedLeafAtItsNewIndex()
+    {
+        var first = new LeafPane();
+        var second = new LeafPane();
+        var root = new SplitPane(PaneOrientation.Vertical, first, second);
+        Assert.Equal(1, PaneTree.Leaves(root).ToList().IndexOf(second));
+
+        // What the settle at the head of a split completes: the close
+        // already committed to, whose surviving sibling becomes the root.
+        var afterClose = PaneTree.Close(root, first)!;
+        Assert.Same(second, afterClose);
+        Assert.Equal(0, PaneTree.Leaves(afterClose).ToList().IndexOf(second));
+
+        var newborn = new LeafPane();
+        var afterSplit = PaneTree.Split(afterClose, second, newborn, PaneOrientation.Horizontal);
+
+        var divided = PaneTree.DividedLeafOf(afterSplit, newborn);
+        Assert.Same(second, divided);
+        var leaves = PaneTree.Leaves(afterSplit).ToList();
+        // The index the divided leaf had before the close (1) is the
+        // newborn's index after the split; the reference is 0.
+        Assert.Equal(1, leaves.IndexOf(newborn));
+        Assert.Equal(0, leaves.IndexOf(divided!));
+    }
+
+    [Fact]
+    public void DividedLeafOf_SingleLeafRoot_ReturnsIt()
+    {
+        var only = new LeafPane();
+        var newborn = new LeafPane();
+
+        var afterSplit = PaneTree.Split(only, only, newborn, PaneOrientation.Vertical);
+
+        Assert.Same(only, PaneTree.DividedLeafOf(afterSplit, newborn));
+    }
 }

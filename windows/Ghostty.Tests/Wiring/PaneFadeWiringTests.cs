@@ -27,10 +27,13 @@ public class PaneFadeWiringTests
 
     private static ShellSource Fades() => ShellSource.Load("Panes.PaneFades.cs");
 
-    private static MethodDeclarationSyntax SplitOverload() =>
-        Host().Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
-            .Single(m => m.Identifier.ValueText == "Split"
-                         && m.ParameterList.Parameters.Count == 2);
+    /// <summary>
+    /// The split that owns the body: the one carrying the tree splice and
+    /// the fade site. The three entry forms beside it only delegate -- the
+    /// chord's orientation-only and snapshot forms, and the seam's
+    /// (orientation, leaf).
+    /// </summary>
+    private static MethodDeclarationSyntax SplitOverload() => Host().Method("Split", 3);
 
     private static MethodDeclarationSyntax CloseOverload() =>
         Host().Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
@@ -318,7 +321,9 @@ public class PaneFadeWiringTests
         AssertFirstStatement(host.Method("Rebuild"), "Rebuild");
 
         // Split, the zoom toggle, and the rehost: same head, before any of
-        // them reads the tree.
+        // them reads the tree. The split's head is the one body all three
+        // entry forms reach; the delegating entries themselves hold no
+        // tree read to settle ahead of.
         AssertFirstStatement(SplitOverload(), "Split");
         AssertFirstStatement(host.Method("ToggleSplitZoom"), "ToggleSplitZoom");
         AssertFirstStatement(host.Method("RehostTo"), "RehostTo");

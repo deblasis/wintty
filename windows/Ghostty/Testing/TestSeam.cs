@@ -748,33 +748,52 @@ internal static class TestSeam
             case "split":
             {
                 // The chord's own dispatch, so a seam split cannot drift
-                // from the real action. The new leaf becomes the active
-                // one, exactly as it does for a user.
+                // from the real action: the same routing entry and the same
+                // orientation mapping. The new leaf becomes the active one,
+                // exactly as it does for a user.
                 var horizontal = ArgString(args, "orientation") == "horizontal";
                 var host = window.TestSeamActivePaneHost;
-                // An explicit target (leaf=N) makes a burst deterministic:
-                // the driver says WHICH pane to divide instead of trusting
-                // the active slot to survive every late focus - a daemon
-                // attach completing mid-burst focuses its pane far after
-                // any drained-turn streak could prove the queue empty.
+                // An explicit target (leaf=N) names WHICH pane to divide.
+                // The index is resolved against the live tree HERE, and
+                // that leaf is what the split divides -- never the active
+                // slot. Trusting the active slot is the race: a focus write
+                // landing between the driver's last drained turn and the
+                // splice (the previous split's own focus restoration, a
+                // daemon attach completing, a creation-time AutoFocus)
+                // moved the split to another pane while the ack reported a
+                // newborn found by reference and still read plausible.
                 var target = ArgInt(args, "leaf", -1);
-                if (target >= 0)
-                {
-                    var targets = host.TestSeamLeaves;
-                    if (target >= targets.Count)
-                        return Error(op, $"the active tab has no leaf at index {target}");
-                    if (!ReferenceEquals(host.ActiveLeaf, targets[target]))
-                    {
-                        host.TestSeamMakeActive(targets[target]);
-                        if (!await HoldActiveAsync(host, targets[target], window.DispatcherQueue))
-                            return Error(op,
-                                $"leaf {target} did not hold focus across drained turns");
-                    }
-                }
                 var leavesBefore = host.TestSeamLeaves;
-                window.TestSeamRouter.Invoke(horizontal
+                var targetLeaf = Ghostty.Core.Panes.PaneTree.LeafAt(leavesBefore, target);
+                // A negative target is "no leaf named" -- the chord's own
+                // untargeted form -- not a bad index. Only an index the
+                // driver actually wrote is bounds-checked.
+                if (target >= 0 && targetLeaf is null)
+                    return Error(op, $"the active tab has no leaf at index {target}");
+                var action = horizontal
                     ? Ghostty.Core.Input.PaneAction.SplitHorizontal
-                    : Ghostty.Core.Input.PaneAction.SplitVertical);
+                    : Ghostty.Core.Input.PaneAction.SplitVertical;
+                if (targetLeaf is null)
+                    window.TestSeamRouter.Invoke(action);
+                else
+                    window.TestSeamRouter.Split(action, targetLeaf);
+                // Which leaf this split divided, read off the tree the
+                // dispatch left behind: the newborn's sibling, by
+                // reference. Never an index taken before the dispatch --
+                // that is the request echoed back for the targeted form,
+                // and for either form it names a leaf that moved whenever
+                // the settle at the head of the split completed a soft
+                // close (removing one leaf and shifting every index after
+                // it by one).
+                var leavesAfter = host.TestSeamLeaves;
+                var newborn = leavesAfter.FirstOrDefault(
+                    l => !leavesBefore.Contains(l));
+                if (newborn is null)
+                    return Error(op, "the split added no leaf");
+                var divided = Ghostty.Core.Panes.PaneTree.DividedLeafOf(host.RootNode, newborn);
+                if (divided is null)
+                    return Error(op, "the split added a leaf but divided no leaf");
+                var splitAt = leavesAfter.IndexOf(divided);
                 // Split defers its focus and the border reposition by a
                 // dispatcher turn (the new leaf has no measured size yet),
                 // so the ack owes the driver that turn.
@@ -782,22 +801,22 @@ internal static class TestSeam
                 // That turn lets the deferred focus RUN, not SURVIVE: the
                 // splice removed the previously focused terminal, and the
                 // focus restoration that follows can hand ActiveLeaf to an
-                // older pane after the newborn's turn already ran. A
-                // back-to-back split burst then divides the wrong pane
-                // while every ack still reports its own newborn (observed
-                // as a machine-timing race; the split ack is the only
-                // place the contract can be held). So the ack now holds it
-                // itself: find the newborn by reference, re-assert it
-                // bounded, and say so honestly if it will not stick
-                // instead of acking a lie.
-                var newborn = host.TestSeamLeaves.FirstOrDefault(
-                    l => !leavesBefore.Contains(l));
-                if (newborn is null)
-                    return Error(op, "the split added no leaf");
+                // older pane after the newborn's turn already ran. So the
+                // ack holds the newborn -- found by reference above --
+                // re-asserted bounded, and says so honestly if it will not
+                // stick instead of acking a lie.
                 if (!await HoldActiveAsync(host, newborn, window.DispatcherQueue))
                     return Error(op,
                         "the split's new pane did not hold focus across drained turns");
-                return OkWithState(window, manager, op);
+                return Json(json =>
+                {
+                    json.WriteStartObject();
+                    json.WriteBoolean("ok", true);
+                    json.WriteString("op", op);
+                    json.WriteNumber("splitAt", splitAt);
+                    WriteState(json, window, manager);
+                    json.WriteEndObject();
+                });
             }
 
             case "focus-pane":

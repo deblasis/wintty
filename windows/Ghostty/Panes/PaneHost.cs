@@ -413,13 +413,13 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
             : 0u;
 
     /// <summary>
-    /// <summary>
     /// The tree's leaves as live references, in <see cref="PaneTree.Leaves"/>
-    /// order. Seam-only: the split ack diffs this list around a split to
-    /// identify the newborn by reference, then holds the contract that the
-    /// newborn is active before the ack returns.
+    /// order and indexable by that order. Seam-only: the split ack diffs
+    /// this list around a split to identify the newborn by reference, then
+    /// names the divided leaf by its index in the post-split list and holds
+    /// the contract that the newborn is active before the ack returns.
     /// </summary>
-    internal IReadOnlyList<LeafPane> TestSeamLeaves
+    internal List<LeafPane> TestSeamLeaves
         => PaneTree.Leaves(_root).ToList();
 
     /// <summary>
@@ -876,13 +876,68 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
     /// Split the active leaf with the given orientation. The new leaf
     /// becomes the active leaf. <paramref name="snapshot"/> (when
     /// non-null) is stored on the new <see cref="LeafPane"/>.
+    ///
+    /// <c>target: null</c> is the point, not a default. The chord, New Pane
+    /// and the seam's untargeted form name no pane, and their dispatch is
+    /// asynchronous -- a keybind reaches the router through the host's
+    /// dispatcher turn (<c>GhosttyHost.DispatchPaneAction</c>), a palette
+    /// command through one of its own -- so no caller here can know which
+    /// leaf will be active when the action runs. Reading <c>_activeLeaf</c>
+    /// at this line and naming it would answer with the leaf active NOW,
+    /// and during a soft close's fade that is the leaf the settle at the
+    /// head of the split is about to remove; the vanished-target guard
+    /// would then throw on a UI event path. Null defers the read to the
+    /// split, after that settle: the chord divides whatever is active when
+    /// it runs.
     /// </summary>
     public void Split(PaneOrientation orientation, ProfileSnapshot? snapshot)
+        => Split(orientation, snapshot, target: null);
+
+    /// <summary>
+    /// Split <paramref name="target"/>: the pane the caller NAMED, never
+    /// whichever leaf happens to hold the active slot when this runs. A
+    /// caller that names a leaf means that leaf even if a focus write
+    /// lands between its decision and this call -- the splice's own
+    /// deferred focus, a daemon attach completing, a creation-time
+    /// AutoFocus. A split asked for leaf N that way divided another leaf,
+    /// because its target was read from the active slot. The newborn
+    /// inherits the divided pane's profile snapshot and becomes the active
+    /// leaf, as it does for the chord.
+    /// </summary>
+    internal void Split(PaneOrientation orientation, LeafPane target)
+        => Split(
+            orientation,
+            Ghostty.Core.Profiles.PaneCommandPolicy.Inherit(
+                target.Snapshot, () => App.ImplicitDefaultSnapshot()),
+            target);
+
+    /// <summary>
+    /// The one split body. <paramref name="target"/> is the leaf to divide
+    /// -- the caller's own answer to "which pane" -- or null for the
+    /// chord's form, which divides the active leaf as of the tree this call
+    /// operates on (read below, after the settles that can move it).
+    /// </summary>
+    private void Split(PaneOrientation orientation, ProfileSnapshot? snapshot, LeafPane? target)
     {
         // No fade outlives a tree operation: a fade standing (a split's
         // fade-in, a soft close's fade-away) is settled -- and the soft
         // cut it was holding runs -- before this split reads the tree.
         SettlePaneFades();
+
+        // A named leaf is resolved against the tree this call found, and
+        // this is the first point where that tree is final: the settle
+        // above can complete a pending soft close, and a caller outside
+        // this class holds the reference across turns. PaneTree.Split
+        // cannot find a leaf that is gone and takes it for the root,
+        // replacing the whole tree with the pair, so refuse instead of
+        // splicing a pane that is no longer here. Refused here, before
+        // the undo capture and the unzoom, the split leaves nothing
+        // behind: no phantom undo entry, no cleared redo stack.
+        if (target is not null
+            && !ReferenceEquals(_root, target)
+            && PaneTree.FindParent(_root, target) is null)
+            throw new InvalidOperationException(
+                "the pane named to split is no longer in this tab's tree");
 
         // Capture BEFORE the implicit unzoom below so undo restores the
         // pre-split zoom state too.
@@ -896,7 +951,7 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
             Rebuild();
         }
 
-        var oldActive = _activeLeaf;
+        var oldActive = target ?? _activeLeaf;
         var wasRoot = ReferenceEquals(_root, oldActive);
         var newTerminal = CreateTerminal(snapshot);
         var newLeaf = new LeafPane { Tag = newTerminal };

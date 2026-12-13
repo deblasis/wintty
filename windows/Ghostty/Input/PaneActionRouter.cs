@@ -422,6 +422,28 @@ internal sealed class PaneActionRouter
     }
 
     /// <summary>
+    /// The split chords' dispatch with the pane to divide named: the seam's
+    /// <c>leaf = N</c> op resolves N against the live tree and needs THAT
+    /// leaf divided, not whichever pane last took focus: between the
+    /// caller's decision and the splice, a later focus write moves the
+    /// active slot. Same active-tab host lookup and the same action
+    /// mapping as <see cref="Invoke"/>, so a seam split cannot drift from
+    /// the real action.
+    /// </summary>
+    internal void Split(PaneAction action, LeafPane target)
+    {
+        var concrete = (PaneHost)_tabs.ActiveTab.PaneHost;
+        switch (action)
+        {
+            case PaneAction.SplitVertical:   concrete.Split(PaneOrientation.Vertical, target); break;
+            case PaneAction.SplitHorizontal: concrete.Split(PaneOrientation.Horizontal, target); break;
+            default:
+                throw new ArgumentOutOfRangeException(
+                    nameof(action), action, "not a split action");
+        }
+    }
+
+    /// <summary>
     /// Public dispatch entry used by non-keyboard triggers (context
     /// menu, title-bar button). Reuses the same event path so
     /// MainWindow has a single handler for every toggle source.
