@@ -722,6 +722,14 @@ pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !voi
         const color = config.cursor_color orelse break :cursor null;
         break :cursor color.toTerminalRGB() orelse break :cursor null;
     };
+    // And the three OSC 5, 17 and 19 report, from the same function init
+    // derives them with. Without this a reload, an OS light/dark flip on a
+    // default install, left the terminal reporting the previous theme's
+    // selection colour while the renderer drew the new one.
+    applyReplyColors(config, &self.terminal.colors);
+    // Cells on screen are drawn with these, so the new ones are owed a
+    // frame for the same reason a program's set is.
+    self.terminal.flags.dirty.reply_colors = true;
 
     // Set the image limits
     self.terminal.setKittyGraphicsSizeLimit(self.alloc, config.image_storage_limit);
@@ -1161,6 +1169,12 @@ fn wakeIfDormantLocked(self: *Termio) bool {
     // transparent to visibility and focus bookkeeping.
     self.terminal.flags.visible = snapshot.visible;
     self.terminal.flags.focused = snapshot.focused;
+    // Nor the three colours OSC 5, 17 and 19 report: they come from the
+    // configuration, which outlives the snapshot, so they are re-derived
+    // rather than serialised. A colour a program had set is not restored;
+    // the reply is then the configured colour, which the renderer draws
+    // with, so nothing is misreported.
+    applyReplyColors(&self.config, &self.terminal.colors);
     self.terminal_stream.resetToGround();
     switch (decoded.continuation) {
         .ground => {},
