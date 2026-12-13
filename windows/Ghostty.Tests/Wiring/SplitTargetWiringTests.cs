@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Xunit;
@@ -171,19 +172,87 @@ public class SplitTargetWiringTests
     }
 
     /// <summary>
+    /// A named leaf that is no longer in the tree is refused, and the
+    /// refusal costs nothing: it runs right after the settle that can
+    /// complete a soft close, and before the undo capture, so a refused
+    /// split pushes no phantom undo entry and clears no redo stack, and
+    /// never reaches the splice.
+    /// </summary>
+    [Fact]
+    public void ANamedLeafThatIsGone_IsRefusedBeforeAnythingIsRecordedOrSpliced()
+    {
+        var core = Overload("Panes.PaneHost.cs", "Split", "PaneOrientation", "ProfileSnapshot?", "LeafPane?");
+        var body = core.Body!.Statements;
+
+        // Exactly one refusal, and it is this one: a named target that is
+        // neither the root nor a member of the tree.
+        var throws = core.Body.DescendantNodes().OfType<ThrowStatementSyntax>().ToList();
+        var refusal = Assert.Single(
+            throws,
+            t => t.Expression is ObjectCreationExpressionSyntax created
+                 && created.Type.ToString() == "InvalidOperationException");
+        var guard = Assert.IsType<IfStatementSyntax>(refusal.Ancestors().OfType<StatementSyntax>().First());
+        // Compared without whitespace: the condition is written across
+        // lines, and what matters is its three terms and their order.
+        static string Squash(string text) => Regex.Replace(text, @"\s+", "");
+        Assert.Equal(
+            Squash("target is not null && !ReferenceEquals(_root, target) && PaneTree.FindParent(_root, target) is null"),
+            Squash(guard.Condition.ToString()));
+
+        // Before the splice, so a leaf that is gone can never be taken for
+        // the root.
+        var splice = body
+            .SelectMany(s => s.DescendantNodesAndSelf().OfType<AssignmentExpressionSyntax>())
+            .Single(a => a.Left.ToString() == "_root"
+                         && a.Right is InvocationExpressionSyntax call
+                         && call.CalleeText() == "PaneTree.Split");
+        Assert.True(
+            guard.SpanStart < splice.SpanStart,
+            "the refusal must come before the PaneTree.Split splice");
+
+        // And before anything this split would leave behind: the fade
+        // settle may complete a soft close (that is what can remove the
+        // target), so the refusal follows it and precedes the rest.
+        var settle = body.SelectMany(s => s.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>())
+            .Single(i => i.CalleeText() == "SettlePaneFades");
+        var capture = body.SelectMany(s => s.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>())
+            .Single(i => i.CalleeText() == "CaptureForUndo");
+        Assert.True(
+            settle.SpanStart < guard.SpanStart,
+            "the refusal must follow the fade settle: that settle can complete a soft close and remove the target");
+        Assert.True(
+            guard.SpanStart < capture.SpanStart,
+            "the refusal must precede the undo capture: a refused split must push no phantom undo entry");
+    }
+
+    /// <summary>
     /// The router's targeted entry resolves the same active tab's host the
     /// chords do -- so a seam split cannot drift from the real action --
-    /// and hands it the named leaf for either orientation.
+    /// and hands it the named leaf with the orientation its own action
+    /// names, case by case.
     /// </summary>
     [Fact]
     public void TheTargetedRouterDispatch_HandsTheNamedLeafToTheHost()
     {
         var router = Overload("Input.PaneActionRouter.cs", "Split", "PaneAction", "LeafPane");
-        var calls = router.Body!.CallsEndingWith(".Split")
-            .Where(c => c.ArgumentList.Arguments.Count == 2)
-            .ToList();
-        Assert.Equal(2, calls.Count);
-        Assert.All(calls, c => Assert.Equal("target", c.Arg(1)));
+        var cases = router.Body!.DescendantNodes().OfType<SwitchSectionSyntax>().ToList();
+        Assert.Equal(3, cases.Count);
+
+        // Each split case, by the action it handles: its one call passes
+        // that action's orientation and the named leaf.
+        foreach (var (action, orientation) in new[]
+                 {
+                     ("PaneAction.SplitVertical", "PaneOrientation.Vertical"),
+                     ("PaneAction.SplitHorizontal", "PaneOrientation.Horizontal"),
+                 })
+        {
+            var section = Assert.Single(
+                cases,
+                c => c.Labels.Any(l => l.ToString() == "case " + action + ":"));
+            var call = Assert.Single(section.CallsEndingWith(".Split"));
+            Assert.Equal(orientation, call.Arg(0));
+            Assert.Equal("target", call.Arg(1));
+        }
     }
 
     /// <summary>

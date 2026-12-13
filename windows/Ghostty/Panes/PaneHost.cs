@@ -911,6 +911,21 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
         // cut it was holding runs -- before this split reads the tree.
         SettlePaneFades();
 
+        // A named leaf is resolved against the tree this call found, and
+        // this is the first point where that tree is final: the settle
+        // above can complete a pending soft close, and a caller outside
+        // this class holds the reference across turns. PaneTree.Split
+        // cannot find a leaf that is gone and takes it for the root,
+        // replacing the whole tree with the pair, so refuse instead of
+        // splicing a pane that is no longer here. Refused here, before
+        // the undo capture and the unzoom, the split leaves nothing
+        // behind: no phantom undo entry, no cleared redo stack.
+        if (target is not null
+            && !ReferenceEquals(_root, target)
+            && PaneTree.FindParent(_root, target) is null)
+            throw new InvalidOperationException(
+                "the pane named to split is no longer in this tab's tree");
+
         // Capture BEFORE the implicit unzoom below so undo restores the
         // pre-split zoom state too.
         CaptureForUndo(Core.Panes.PaneOpKind.Split);
@@ -924,20 +939,6 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
         }
 
         var oldActive = target ?? _activeLeaf;
-
-        // A named leaf is resolved against the tree this call found. The
-        // settles above can run a pending soft close (and the focus move it
-        // makes), and a caller outside this class holds the reference
-        // across turns, so "still a leaf" is a question, not a given.
-        // PaneTree.Split cannot find a leaf that is gone and takes it for
-        // the root, replacing the whole tree with the pair; refuse instead
-        // of splicing a pane that is no longer here.
-        if (target is not null
-            && !ReferenceEquals(_root, target)
-            && PaneTree.FindParent(_root, target) is null)
-            throw new InvalidOperationException(
-                "the pane named to split is no longer in this tab's tree");
-
         var wasRoot = ReferenceEquals(_root, oldActive);
         var newTerminal = CreateTerminal(snapshot);
         var newLeaf = new LeafPane { Tag = newTerminal };
