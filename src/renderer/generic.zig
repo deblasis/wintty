@@ -3944,10 +3944,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         inline .@"cell-foreground",
                         .@"cell-background",
                         => |_, tag| {
-                            const fg_style = cursor_style.fg(.{
+                            const fg_style = cellForeground(.{
+                                .style = cursor_style,
+                                .override = state.colors.bold,
+                                .configured = self.config.bold_color,
                                 .default = state.colors.foreground,
                                 .palette = &state.colors.palette,
-                                .bold = self.config.bold_color,
                             });
                             const bg_style = cursor_style.bg(
                                 &state.cursor.cell,
@@ -4005,10 +4007,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                             break :blk txt.color.toTerminalRGB();
                         }
 
-                        const fg_style = cursor_style.fg(.{
+                        const fg_style = cellForeground(.{
+                            .style = cursor_style,
+                            .override = state.colors.bold,
+                            .configured = self.config.bold_color,
                             .default = state.colors.foreground,
                             .palette = &state.colors.palette,
-                            .bold = self.config.bold_color,
                         });
                         const bg_style = cursor_style.bg(
                             &state.cursor.cell,
@@ -4263,24 +4267,36 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     cell,
                     &state.colors.palette,
                 );
-                const fg_style = style.fg(.{
+                const fg_style = cellForeground(.{
+                    .style = style,
+                    .override = state.colors.bold,
+                    .configured = self.config.bold_color,
                     .default = state.colors.foreground,
                     .palette = &state.colors.palette,
-                    .bold = self.config.bold_color,
+                });
+
+                // The background a cell without one of its own is drawn
+                // on: its style's, else the terminal's. Needed by the
+                // selection below and by the foreground after it.
+                const final_bg = bg_style orelse state.colors.background;
+                const selection_colors = selectionColors(.{
+                    .override_background = state.colors.highlight_background,
+                    .override_foreground = state.colors.highlight_foreground,
+                    .configured_background = self.config.selection_background,
+                    .configured_foreground = self.config.selection_foreground,
+                    .inverse = style.flags.inverse,
+                    .fg_style = fg_style,
+                    .bg_style = bg_style,
+                    .final_bg = final_bg,
+                    .default_fg = state.colors.foreground,
+                    .default_bg = state.colors.background,
                 });
 
                 // The final background color for the cell.
                 const bg = switch (selected) {
-                    // If we have an explicit selection background color
-                    // specified in the config, use that.
-                    //
-                    // If no configuration, then our selection background
-                    // is our foreground color.
-                    .selection => if (self.config.selection_background) |v| switch (v) {
-                        .color => |color| color.toTerminalRGB(),
-                        .@"cell-foreground" => if (style.flags.inverse) bg_style else fg_style,
-                        .@"cell-background" => if (style.flags.inverse) fg_style else bg_style,
-                    } else state.colors.foreground,
+                    // A selection's colours are `selectionColors`' to
+                    // decide; they are the same ones OSC 17 and 19 report.
+                    .selection => selection_colors.background,
 
                     .search => switch (self.config.search_background) {
                         .color => |color| color.toTerminalRGB(),
@@ -4311,20 +4327,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
 
                 const fg = fg: {
-                    // Our happy-path non-selection background color
-                    // is our style or our configured defaults.
-                    const final_bg = bg_style orelse state.colors.background;
-
                     // Whether we need to use the bg color as our fg color:
                     // - Cell is selected, inverted, and set to cell-foreground
                     // - Cell is selected, not inverted, and set to cell-background
                     // - Cell is inverted and not selected
                     break :fg switch (selected) {
-                        .selection => if (self.config.selection_foreground) |v| switch (v) {
-                            .color => |color| color.toTerminalRGB(),
-                            .@"cell-foreground" => if (style.flags.inverse) final_bg else fg_style,
-                            .@"cell-background" => if (style.flags.inverse) fg_style else final_bg,
-                        } else state.colors.background,
+                        .selection => selection_colors.foreground,
 
                         .search => switch (self.config.search_foreground) {
                             .color => |color| color.toTerminalRGB(),
@@ -5181,6 +5189,127 @@ fn customShaderUsable(
     if (!has_state) return false;
     if (post_pipeline_count == 0) return false;
     return resources_valid;
+}
+
+/// What a selected cell is drawn with.
+///
+/// The decision is a pure function of these inputs so that it can be
+/// tested without a GPU, a font grid or a render thread. `rebuildRow`
+/// used to inline it, which left it reachable by nothing.
+///
+/// The two values it returns are also what OSC 17 and OSC 19 report: the
+/// app initialises the terminal's highlight colours from the same
+/// configuration and the same fallback, so a reply and a drawing are one
+/// value. A colour a program set with OSC 17/19 wins over everything.
+const SelectionTerms = struct {
+    /// A colour a program set with OSC 17 / OSC 19, if any.
+    override_background: ?terminal.color.RGB = null,
+    override_foreground: ?terminal.color.RGB = null,
+
+    /// `selection-background` / `selection-foreground` from the config.
+    configured_background: ?configpkg.Config.TerminalColor = null,
+    configured_foreground: ?configpkg.Config.TerminalColor = null,
+
+    /// Whether the cell's own style is inverse, which swaps its colours.
+    inverse: bool = false,
+
+    /// The cell's own colours, before any selection is applied.
+    fg_style: terminal.color.RGB,
+    /// The cell's own background. Null when it has none and is drawn on
+    /// the terminal's.
+    bg_style: ?terminal.color.RGB,
+    /// `bg_style`, or the terminal's background when it is null.
+    final_bg: terminal.color.RGB,
+    /// The terminal's default foreground and background, which are what
+    /// an unconfigured selection falls back to.
+    default_fg: terminal.color.RGB,
+    default_bg: terminal.color.RGB,
+
+    const Colors = struct {
+        background: ?terminal.color.RGB,
+        foreground: terminal.color.RGB,
+    };
+};
+
+/// Resolve a selected cell's two colours. See `SelectionTerms`.
+///
+/// Unconfigured, the selection background is the foreground and the
+/// selection foreground is the background: a selection is an inversion.
+/// The two are NOT interchangeable, and swapping them reports a
+/// highlight colour the terminal does not draw with.
+fn selectionColors(terms: SelectionTerms) SelectionTerms.Colors {
+    const inverse = terms.inverse;
+
+    const background: ?terminal.color.RGB = if (terms.override_background) |c|
+        c
+    else if (terms.configured_background) |v| switch (v) {
+        .color => |color| color.toTerminalRGB(),
+        .@"cell-foreground" => if (inverse) terms.bg_style else terms.fg_style,
+        .@"cell-background" => if (inverse) terms.fg_style else terms.bg_style,
+    } else terms.default_fg;
+
+    const foreground: terminal.color.RGB = if (terms.override_foreground) |c|
+        c
+    else if (terms.configured_foreground) |v| switch (v) {
+        .color => |color| color.toTerminalRGB(),
+        .@"cell-foreground" => if (inverse) terms.final_bg else terms.fg_style,
+        .@"cell-background" => if (inverse) terms.fg_style else terms.final_bg,
+    } else terms.default_bg;
+
+    return .{ .background = background, .foreground = foreground };
+}
+
+/// What a cell's text is drawn in.
+const CellForegroundTerms = struct {
+    style: terminal.Style,
+    /// A colour a program set with OSC 5 for bold text, if any.
+    override: ?terminal.color.RGB = null,
+    /// `bold-color` from the config.
+    configured: ?terminal.Style.BoldColor = null,
+    /// The terminal's default foreground.
+    default: terminal.color.RGB,
+    palette: *const terminal.color.Palette,
+};
+
+/// Resolve a cell's text colour.
+///
+/// `Style.fg`'s `bold` option does two things at once, and they must be
+/// kept apart here. For a bold cell with no colour of its own it supplies
+/// the colour; and its mere presence, whichever variant, sends a bold cell
+/// with a palette colour to that colour's bright variant (`bold-is-bright`).
+/// The second is a user setting. So the configured value is passed through
+/// untouched, and a colour a program set is applied afterwards, on its
+/// own, and only where the cell has no colour of its own.
+///
+/// Routing a program's colour through the option instead would switch
+/// `bold-is-bright` on for every coloured bold cell on the surface, for as
+/// long as the program's colour stands, though nobody asked for it.
+fn cellForeground(terms: CellForegroundTerms) terminal.color.RGB {
+    // The pin's drawing, exactly: the configured option and nothing else.
+    const fg = terms.style.fg(.{
+        .default = terms.default,
+        .palette = terms.palette,
+        .bold = terms.configured,
+    });
+
+    const override = terms.override orelse return fg;
+    if (!terms.style.flags.bold) return fg;
+
+    // "No colour of its own" is the CELL's state, not whether the
+    // resolved colour happens to equal the default: with `bold-color`
+    // configured, a default cell resolves to that colour, which is not
+    // the default, and the override used to be dropped here. The pin's
+    // own rule is `Style.fg`'s: `.none` is no colour, an `.rgb` equal to
+    // the default is treated as none, and a palette colour is the cell's
+    // own.
+    const own = switch (terms.style.fg_color.value()) {
+        .none => false,
+        .palette => true,
+        .rgb => |rgb| !rgb.eql(terms.default),
+    };
+    if (own) return fg;
+
+    return override;
 }
 
 /// Why a surface's GPU device will never be rebuilt again.
@@ -6109,4 +6238,389 @@ test "customShaderUsable: empty pipelines lose to every other input" {
             try std.testing.expect(!customShaderUsable(has_state, resources_valid, 0));
         }
     }
+}
+
+test "selection colours: unconfigured, the selection background is the foreground" {
+    // The terminal's own rule when nothing is set: a selected cell is
+    // drawn with the foreground behind it and the background in front,
+    // which is an inversion. These two are what OSC 17 and 19 report for
+    // an unconfigured selection, so the drawing and the reply are one
+    // value.
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const c = selectionColors(.{
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(fg, c.background);
+    try std.testing.expectEqual(bg, c.foreground);
+
+    // And not the other way round, which would report the background as
+    // the selection background.
+    try std.testing.expect(c.background != c.foreground);
+}
+
+test "selection colours: a configured colour wins over the fallback" {
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const sel_bg = solid(0xcf, 0xe0, 0xf5);
+    const sel_fg = solid(0x14, 0x18, 0x28);
+    const c = selectionColors(.{
+        .configured_background = .{ .color = toConfigColor(sel_bg) },
+        .configured_foreground = .{ .color = toConfigColor(sel_fg) },
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(sel_bg, c.background);
+    try std.testing.expectEqual(sel_fg, c.foreground);
+}
+
+test "selection colours: a colour a program set wins over the configuration" {
+    // OSC 17 / OSC 19 are the program's, over whatever the user set.
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const set_bg = solid(0x11, 0x22, 0x33);
+    const set_fg = solid(0x44, 0x55, 0x66);
+    const c = selectionColors(.{
+        .override_background = set_bg,
+        .override_foreground = set_fg,
+        .configured_background = .{ .color = toConfigColor(solid(0xcf, 0xe0, 0xf5)) },
+        .configured_foreground = .{ .color = toConfigColor(solid(0x14, 0x18, 0x28)) },
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(set_bg, c.background);
+    try std.testing.expectEqual(set_fg, c.foreground);
+}
+
+test "selection colours: a cell-background selection is the cell's own, not the fallback" {
+    // A per-cell configuration reads the cell's colours, and follows the
+    // inverse flag: the background of an inverse cell is its foreground.
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const plain = selectionColors(.{
+        .configured_background = .@"cell-background",
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(bg, plain.background);
+
+    const inverse = selectionColors(.{
+        .configured_background = .@"cell-background",
+        .inverse = true,
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(fg, inverse.background);
+}
+
+test "selection colours: a cell with no background of its own keeps the default" {
+    // `Style.bg` is optional: a cell with no background is drawn on the
+    // terminal's. A selection that reads the cell's background then has
+    // nothing to read, and must not unwrap a null.
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const c = selectionColors(.{
+        .configured_background = .@"cell-background",
+        .bg_style = null,
+        .fg_style = fg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(@as(?terminal.color.RGB, null), c.background);
+}
+
+test "selection colours: cell-foreground on the background side follows the inverse flag" {
+    // `selection-invert-fg-bg` sets exactly this: selection-background =
+    // cell-foreground, selection-foreground = cell-background. On a plain
+    // cell the background is the cell's foreground; on an inverse cell it
+    // is the cell's background.
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const plain = selectionColors(.{
+        .configured_background = .@"cell-foreground",
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(@as(?terminal.color.RGB, fg), plain.background);
+
+    const inverse = selectionColors(.{
+        .configured_background = .@"cell-foreground",
+        .inverse = true,
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(@as(?terminal.color.RGB, bg), inverse.background);
+}
+
+test "selection colours: per-cell on the foreground side reads final_bg, not bg_style" {
+    // The foreground side is the only place `final_bg` is read. On a plain
+    // cell, cell-background is the cell's background; on an inverse cell
+    // it is the cell's foreground. A cell with no background of its own
+    // falls to the terminal's, which is `final_bg`.
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const plain = selectionColors(.{
+        .configured_foreground = .@"cell-background",
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(bg, plain.foreground);
+
+    const inverse = selectionColors(.{
+        .configured_foreground = .@"cell-background",
+        .inverse = true,
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(fg, inverse.foreground);
+
+    const no_bg = selectionColors(.{
+        .configured_foreground = .@"cell-background",
+        .fg_style = fg,
+        .bg_style = null,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(bg, no_bg.foreground);
+}
+
+test "selection colours: cell-foreground on the foreground side follows the inverse flag" {
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const plain = selectionColors(.{
+        .configured_foreground = .@"cell-foreground",
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(fg, plain.foreground);
+
+    // Inverse: the foreground of the drawn cell is its own background.
+    const inverse = selectionColors(.{
+        .configured_foreground = .@"cell-foreground",
+        .inverse = true,
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(bg, inverse.foreground);
+}
+
+test "selection colours: one override alone leaves the other side to the configuration" {
+    // A program can send OSC 17 without OSC 19. The side it did not set
+    // must still read the configuration, not the override.
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const set_bg = solid(0x11, 0x22, 0x33);
+    const sel_fg = solid(0x44, 0x55, 0x66);
+    const c = selectionColors(.{
+        .override_background = set_bg,
+        .configured_foreground = .{ .color = toConfigColor(sel_fg) },
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(@as(?terminal.color.RGB, set_bg), c.background);
+    try std.testing.expectEqual(sel_fg, c.foreground);
+}
+
+test "selection colours: an override beats a configured cell-* value too" {
+    // The override is the program's, and it wins over every configured
+    // variant, not only over a configured colour.
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const set_bg = solid(0x11, 0x22, 0x33);
+    const c = selectionColors(.{
+        .override_background = set_bg,
+        .configured_background = .@"cell-foreground",
+        .fg_style = fg,
+        .bg_style = bg,
+        .final_bg = bg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(@as(?terminal.color.RGB, set_bg), c.background);
+}
+
+test "selection colours: unconfigured with an inverse cell does not follow the flag" {
+    // The fallback is the terminal's foreground and background, not the
+    // cell's: a selected inverse cell with nothing configured is still
+    // foreground-on-background. Following the inverse flag here would
+    // report a colour the terminal does not use for the role.
+    const fg = solid(0x0d, 0x0e, 0x0f);
+    const bg = solid(0x0a, 0x0b, 0x0c);
+    const c = selectionColors(.{
+        .inverse = true,
+        .fg_style = bg,
+        .bg_style = fg,
+        .final_bg = fg,
+        .default_fg = fg,
+        .default_bg = bg,
+    });
+    try std.testing.expectEqual(@as(?terminal.color.RGB, fg), c.background);
+    try std.testing.expectEqual(bg, c.foreground);
+}
+
+test "bold colour: a colour a program set leaves a coloured bold cell its own" {
+    // `SGR 1;31`: bold, and red. A program's OSC 5 colour replaces the
+    // foreground only where the cell has none of its own. It must not turn
+    // a red cell bright red, which is `bold-is-bright`, a different setting
+    // that neither the user nor the program asked for.
+    const palette = terminal.color.default;
+    const override = solid(0x11, 0x22, 0x33);
+    const style: terminal.Style = .{ .fg_color = .palette(1), .flags = .{ .bold = true } };
+    const c = cellForeground(.{
+        .style = style,
+        .override = override,
+        .configured = null,
+        .default = solid(0x0d, 0x0e, 0x0f),
+        .palette = &palette,
+    });
+    try std.testing.expectEqual(palette[1], c);
+    try std.testing.expect(!c.eql(palette[9]));
+}
+
+test "bold colour: a colour a program set colours a bold cell with no colour of its own" {
+    const palette = terminal.color.default;
+    const override = solid(0x11, 0x22, 0x33);
+    const plain_fg = solid(0x0d, 0x0e, 0x0f);
+    const style: terminal.Style = .{ .flags = .{ .bold = true } };
+    const c = cellForeground(.{
+        .style = style,
+        .override = override,
+        .configured = null,
+        .default = plain_fg,
+        .palette = &palette,
+    });
+    try std.testing.expectEqual(override, c);
+}
+
+test "bold colour: a bold cell with no colour of its own keeps the foreground when nothing is set" {
+    // The shipped configuration: no `bold-color`, no program set. The pin's
+    // drawing, unchanged.
+    const palette = terminal.color.default;
+    const plain_fg = solid(0x0d, 0x0e, 0x0f);
+    const style: terminal.Style = .{ .flags = .{ .bold = true } };
+    const c = cellForeground(.{
+        .style = style,
+        .override = null,
+        .configured = null,
+        .default = plain_fg,
+        .palette = &palette,
+    });
+    try std.testing.expectEqual(plain_fg, c);
+}
+
+test "bold colour: a colour a program set does not touch a cell that is not bold" {
+    const palette = terminal.color.default;
+    const plain_fg = solid(0x0d, 0x0e, 0x0f);
+    const style: terminal.Style = .{};
+    const c = cellForeground(.{
+        .style = style,
+        .override = solid(0x11, 0x22, 0x33),
+        .configured = null,
+        .default = plain_fg,
+        .palette = &palette,
+    });
+    try std.testing.expectEqual(plain_fg, c);
+}
+
+test "bold colour: a program's set does not switch on bold-is-bright" {
+    // The regression this seam exists for. With `bold-color` unset the pin
+    // draws every palette colour as itself, bold or not. Routing a program's
+    // colour through the configured-bold option made that option non-null
+    // and turned `SGR 1;31` into bright red for the life of the surface.
+    const palette = terminal.color.default;
+    const style: terminal.Style = .{ .fg_color = .palette(1), .flags = .{ .bold = true } };
+    const terms = CellForegroundTerms{
+        .style = style,
+        .override = null,
+        .configured = null,
+        .default = solid(0x0d, 0x0e, 0x0f),
+        .palette = &palette,
+    };
+    const before = cellForeground(terms);
+    var after_terms = terms;
+    after_terms.override = solid(0x11, 0x22, 0x33);
+    const after = cellForeground(after_terms);
+    try std.testing.expectEqual(before, after);
+    try std.testing.expectEqual(palette[1], after);
+}
+
+test "bold colour: a configured bold colour does not swallow a program's set" {
+    // With `bold-color = #cc6666`, a bold cell with no colour of its own
+    // resolves to the configured colour. The reply still reports the
+    // program's OSC 5;0 set (`colors.bold.get()` is the override), and the
+    // drawing must agree: "no colour of its own" is the CELL's state, not
+    // whether the resolved colour happens to equal the default. Drawing it
+    // with the configured colour here would contradict the reply.
+    const palette = terminal.color.default;
+    const override = solid(0x11, 0x22, 0x33);
+    const configured = solid(0xcc, 0x66, 0x66);
+    const style: terminal.Style = .{ .flags = .{ .bold = true } };
+    const c = cellForeground(.{
+        .style = style,
+        .override = override,
+        .configured = .{ .color = configured },
+        .default = solid(0x0d, 0x0e, 0x0f),
+        .palette = &palette,
+    });
+    try std.testing.expectEqual(override, c);
+
+    // A cell with a palette colour does NOT take the override, and the
+    // pin's `Style.fg` sends it to its bright variant whenever a bold
+    // colour is configured at all (bold-is-bright, a user setting). So
+    // the override is for default-coloured cells only.
+    const coloured: terminal.Style = .{ .fg_color = .palette(1), .flags = .{ .bold = true } };
+    try std.testing.expectEqual(palette[9], cellForeground(.{
+        .style = coloured,
+        .override = override,
+        .configured = .{ .color = configured },
+        .default = solid(0x0d, 0x0e, 0x0f),
+        .palette = &palette,
+    }));
+}
+
+fn solid(r: u8, g: u8, b: u8) terminal.color.RGB {
+    return .{ .r = r, .g = g, .b = b };
+}
+
+fn toConfigColor(c: terminal.color.RGB) configpkg.Config.Color {
+    return .{ .r = c.r, .g = c.g, .b = c.b };
 }
