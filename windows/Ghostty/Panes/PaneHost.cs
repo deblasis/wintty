@@ -878,6 +878,34 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
     /// non-null) is stored on the new <see cref="LeafPane"/>.
     /// </summary>
     public void Split(PaneOrientation orientation, ProfileSnapshot? snapshot)
+        => Split(orientation, snapshot, target: null);
+
+    /// <summary>
+    /// Split <paramref name="target"/>: the pane the caller NAMED, never
+    /// whichever leaf happens to hold the active slot when this runs. A
+    /// caller that names a leaf means that leaf even if a focus write
+    /// lands between its decision and this call -- the splice's own
+    /// deferred focus, a daemon attach completing, a creation-time
+    /// AutoFocus. That window is deblasis/wintty-release#3521: a split
+    /// asked for leaf N divided another leaf because the target was read
+    /// from the active slot. The newborn inherits the divided pane's
+    /// profile snapshot and becomes the active leaf, as it does for the
+    /// chord.
+    /// </summary>
+    internal void Split(PaneOrientation orientation, LeafPane target)
+        => Split(
+            orientation,
+            Ghostty.Core.Profiles.PaneCommandPolicy.Inherit(
+                target.Snapshot, () => App.ImplicitDefaultSnapshot()),
+            target);
+
+    /// <summary>
+    /// The one split body. <paramref name="target"/> is the leaf to divide
+    /// -- the caller's own answer to "which pane" -- or null for the
+    /// chord's form, which divides the active leaf as of the tree this call
+    /// operates on (read below, after the settles that can move it).
+    /// </summary>
+    private void Split(PaneOrientation orientation, ProfileSnapshot? snapshot, LeafPane? target)
     {
         // No fade outlives a tree operation: a fade standing (a split's
         // fade-in, a soft close's fade-away) is settled -- and the soft
@@ -896,7 +924,21 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
             Rebuild();
         }
 
-        var oldActive = _activeLeaf;
+        var oldActive = target ?? _activeLeaf;
+
+        // A named leaf is resolved against the tree this call found. The
+        // settles above can run a pending soft close (and the focus move it
+        // makes), and a caller outside this class holds the reference
+        // across turns, so "still a leaf" is a question, not a given.
+        // PaneTree.Split cannot find a leaf that is gone and takes it for
+        // the root, replacing the whole tree with the pair; refuse instead
+        // of splicing a pane that is no longer here.
+        if (target is not null
+            && !ReferenceEquals(_root, target)
+            && PaneTree.FindParent(_root, target) is null)
+            throw new InvalidOperationException(
+                "the pane named to split is no longer in this tab's tree");
+
         var wasRoot = ReferenceEquals(_root, oldActive);
         var newTerminal = CreateTerminal(snapshot);
         var newLeaf = new LeafPane { Tag = newTerminal };

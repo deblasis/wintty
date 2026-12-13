@@ -143,7 +143,7 @@ public class LifecycleHookWiringTests
     [Fact]
     public void Split_ReportsChangingBeforeTheTreeSplit_AndChangedAfterTheVisualCommit()
     {
-        var split = Method("Panes.PaneHost.cs", "Split", 2);
+        var split = Method("Panes.PaneHost.cs", "Split", 3);
 
         var changing = Hook(split.Body!, Changing, "Split");
         var changed = Hook(split.Body, Changed, "Split");
