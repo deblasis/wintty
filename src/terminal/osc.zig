@@ -67,6 +67,23 @@ pub const AppReport = struct {
     }
 };
 
+/// OSC 701: rxvt-unicode's locale query. The parser only records that it
+/// was asked; the surface answers with the locale it runs under.
+pub const Locale = struct {
+    terminator: Terminator = .st,
+
+    /// The same payload across the C ABI. The stream action that carries
+    /// this is an `extern union` under the C target, which can hold only
+    /// extern-compatible types.
+    pub const C = extern struct {
+        terminator: Terminator.C,
+    };
+
+    pub fn cval(self: Locale) C {
+        return .{ .terminator = self.terminator.cval() };
+    }
+};
+
 /// An OSC 1337 Capabilities query, with the terminator the request used.
 ///
 /// The reply ends the way the request did: a program that ends with ST
@@ -91,6 +108,7 @@ pub const Iterm2ReportCapabilities = struct {
 /// The parser that recognises these queries and the encoder that writes
 /// their replies. Pub for the surface, which encodes the reply.
 pub const app_report = parsers.app_report;
+pub const locale = parsers.locale;
 
 const log = std.log.scoped(.osc);
 
@@ -294,6 +312,9 @@ pub const Command = union(Key) {
     /// only names which one was asked for; the surface answers it.
     app_report: AppReport,
 
+    /// rxvt-unicode's locale query (OSC 701). The surface answers it.
+    locale: Locale,
+
     pub const SemanticPrompt = parsers.semantic_prompt.Command;
     pub const HierarchicalContext = parsers.hierarchical_context.Command;
 
@@ -469,6 +490,7 @@ pub const Command = union(Key) {
             "program_status",
             "iterm2_report_capabilities",
             "app_report",
+            "locale",
         },
     );
 
@@ -482,6 +504,7 @@ pub const Command = union(Key) {
         assert(@intFromEnum(Key.program_status) == 32);
         assert(@intFromEnum(Key.iterm2_report_capabilities) == 33);
         assert(@intFromEnum(Key.app_report) == 34);
+        assert(@intFromEnum(Key.locale) == 35);
     }
 
     /// An OSC sequence whose number this parser does not implement. For
@@ -732,6 +755,7 @@ pub const Parser = struct {
         @"7501",
         @"77",
         @"70",
+        @"701",
         @"702",
         @"776",
         @"7770",
@@ -826,6 +850,7 @@ pub const Parser = struct {
             .iterm2_report_cell_size,
             .iterm2_report_capabilities,
             .app_report,
+            .locale,
             .prompt_report,
             .unknown,
             .program_status,
@@ -1415,7 +1440,15 @@ pub const Parser = struct {
             },
 
             .@"70" => switch (c) {
+                '1' => self.state = .@"701",
                 '2' => self.state = .@"702",
+                else => self.unknownOrInvalid(c),
+            },
+
+            // The body is `;?` or a locale at most, so the fixed buffer
+            // is the bound.
+            .@"701" => switch (c) {
+                ';' => self.captureTrailing(.fixed),
                 else => self.unknownOrInvalid(c),
             },
 
@@ -1687,6 +1720,7 @@ pub const Parser = struct {
             .@"777" => parsers.rxvt_extension.parse(self, terminator_ch),
 
             .@"7777" => parsers.prompt_report.parse(self, terminator_ch),
+            .@"701" => parsers.locale.parse(self, terminator_ch),
 
             .@"1337" => parsers.iterm2.parse(self, terminator_ch),
             .@"702" => parsers.app_report.parse(self, .version, terminator_ch),

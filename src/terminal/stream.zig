@@ -180,6 +180,8 @@ pub const Action = union(Key) {
     pop_colors: u16,
     /// XTREPORTCOLORS (CSI # R): answer with the palette stack's numbers.
     report_colors: void,
+    /// rxvt-unicode's locale query (OSC 701). The surface answers it.
+    locale: osc.Locale,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -300,6 +302,7 @@ pub const Action = union(Key) {
             "push_colors",
             "pop_colors",
             "report_colors",
+            "locale",
         },
     );
 
@@ -316,6 +319,7 @@ pub const Action = union(Key) {
         assert(@intFromEnum(Key.push_colors) == 113);
         assert(@intFromEnum(Key.pop_colors) == 114);
         assert(@intFromEnum(Key.report_colors) == 115);
+        assert(@intFromEnum(Key.locale) == 116);
     }
 
     /// C ABI functions.
@@ -3217,6 +3221,10 @@ pub fn Stream(comptime H: type) type {
 
                 .app_report => |kind| {
                     self.handler.vt(.app_report, kind);
+                },
+
+                .locale => |query| {
+                    self.handler.vt(.locale, query);
                 },
 
                 .prompt_report => |v| {

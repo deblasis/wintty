@@ -1,6 +1,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_config = @import("../build_config.zig");
+const windows = @import("windows.zig");
+
+/// Longest locale name the platform may hand back (Windows'
+/// `LOCALE_NAME_MAX_LENGTH`).
+pub const max_locale_bytes: usize = 85;
 
 const log = std.log.scoped(.i18n);
 
@@ -185,4 +190,43 @@ test "_ returns msgid at comptime" {
 
     const msgid = comptime @"_"("Ghostty");
     try testing.expectEqualStrings("Ghostty", std.mem.span(msgid));
+}
+
+/// The locale this process runs under, as a name a program can read
+/// (e.g. "en-US" or "en_US.UTF-8"), written to `buf` and returned.
+/// Returns null when the platform has none to report, so a caller can
+/// answer with silence rather than an invented name.
+pub fn getLocale(buf: []u8) ?[]const u8 {
+    if (comptime builtin.os.tag == .windows) {
+        // The user's UI locale, wide, NUL-terminated. The length the
+        // call returns includes the terminator.
+        var wide: [max_locale_bytes]u16 = undefined;
+        const n = windows.exp.kernel32.GetUserDefaultLocaleName(
+            &wide,
+            @intCast(wide.len),
+        );
+        if (n <= 0) return null;
+        const len = std.unicode.utf16LeToUtf8(buf, wide[0..@intCast(n - 1)]) catch return null;
+        return buf[0..len];
+    }
+
+    // POSIX: the environment is where the process's locale comes from,
+    // in the order POSIX gives it. "C" and "POSIX" name no locale a
+    // program asked for, so they are not reported.
+    for ([_][]const u8{ "LC_ALL", "LC_CTYPE", "LANG" }) |name| {
+        const value = std.posix.getenv(name) orelse continue;
+        if (value.len == 0) continue;
+        if (std.mem.eql(u8, value, "C") or std.mem.eql(u8, value, "POSIX")) continue;
+        return value;
+    }
+    return null;
+}
+
+test "getLocale returns a name that can be framed as OSC 701" {
+    const testing = std.testing;
+    var buf: [max_locale_bytes]u8 = undefined;
+    if (getLocale(&buf)) |locale| {
+        try testing.expect(locale.len > 0);
+        try testing.expect(locale.len <= buf.len);
+    }
 }

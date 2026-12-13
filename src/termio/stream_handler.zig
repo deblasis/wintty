@@ -129,6 +129,11 @@ pub const StreamHandler = struct {
     /// distro/install_root string (freed in deinit).
     osc7: ?internal_os.windows_shell.Osc7Context = null,
 
+    /// The locale this process runs under, as OSC 701 reports it. Filled
+    /// once at construction; empty when the platform has none.
+    locale: [internal_os.i18n.max_locale_bytes]u8 = @splat(0),
+    locale_len: u8 = 0,
+
     /// The color reporting format for OSC requests.
     osc_color_report_format: configpkg.Config.OSCColorReportFormat,
 
@@ -382,6 +387,31 @@ pub const StreamHandler = struct {
             &self.terminal.colors,
         );
         self.terminal.flags.dirty.reply_colors = true;
+    }
+
+    /// Set the locale OSC 701 reports. The handler owns its copy, so a
+    /// caller's buffer need not outlive this call.
+    pub fn setLocale(self: *StreamHandler, value: []const u8) void {
+        const n = @min(value.len, self.locale.len);
+        @memcpy(self.locale[0..n], value[0..n]);
+        self.locale_len = @intCast(n);
+    }
+
+    /// The locale this handler reports.
+    pub fn localeName(self: *const StreamHandler) []const u8 {
+        return self.locale[0..self.locale_len];
+    }
+
+    /// Answer OSC 701 with the locale this process runs under, ended the
+    /// way the request was. A platform with no locale gets silence
+    /// rather than an invented name.
+    fn answerLocale(self: *StreamHandler, query: terminal.osc.Locale) !void {
+        const locale = self.localeName();
+        if (locale.len == 0) return;
+        var buf: [128]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        terminal.osc.locale.encode(&writer, locale, query.terminator) catch return;
+        self.messageWriter(try termio.Message.writeReq(self.alloc, writer.buffered()));
     }
 
     /// Send a surface message on behalf of the child's output.
@@ -698,6 +728,7 @@ pub const StreamHandler = struct {
             .iterm2_report_capabilities => try self.iterm2ReportCapabilities(value),
             .kitty_desktop_notification => try self.kittyDesktopNotification(value),
             .app_report => self.surfaceMessageWriter(.{ .app_report = value }),
+            .locale => try self.answerLocale(value),
             .title_push,
             .title_pop,
             .kitty_dnd,
@@ -3177,6 +3208,38 @@ test "osc7Host requires a host" {
     const uri = try internal_os.uri.parse("file:///tmp", .{});
     var buf: [std.Io.net.HostName.max_len]u8 = undefined;
     try testing.expectError(error.UriMissingHost, osc7Host(uri, &buf));
+}
+
+test "OSC 701: the apprt answers with the locale it runs under" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    th.handler.setLocale("en-US");
+    th.feedAlloc("\x1b]701;?\x07");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]701;en-US\x07", answered.items);
+}
+
+test "OSC 701: a platform with no locale answers nothing" {
+    // Silence, not an invented name: the query asks which locale the
+    // terminal runs under.
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    th.handler.setLocale("");
+    th.feedAlloc("\x1b]701;?\x07");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), answered.items.len);
 }
 
 test "XTREPORTCOLORS: the apprt answers with the palette stack's numbers" {

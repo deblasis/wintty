@@ -417,7 +417,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
 
     // Create our stream handler. This points to memory in self so it
     // isn't safe to use until self.* is set.
-    const handler: StreamHandler = .{
+    var handler: StreamHandler = .{
         .alloc = alloc,
         .osc7 = osc7,
         .termio_mailbox = &self.mailbox,
@@ -435,6 +435,13 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .enquiry_response = opts.config.enquiry_response,
         .xt_checksum_report = opts.config.xt_checksum_report,
     };
+
+    // The locale OSC 701 reports, read once: it does not change under a
+    // running process, and the handler owns its copy.
+    {
+        var locale_buf: [internal_os.i18n.max_locale_bytes]u8 = undefined;
+        handler.setLocale(internal_os.i18n.getLocale(&locale_buf) orelse "");
+    }
 
     const thread_enter_state = try ThreadEnterState.create(
         alloc,

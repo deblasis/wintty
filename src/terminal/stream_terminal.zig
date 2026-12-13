@@ -862,6 +862,7 @@ pub const Handler = struct {
             .iterm2_report_capabilities,
             .kitty_desktop_notification,
             .app_report,
+            .locale,
             => {},
         }
     }

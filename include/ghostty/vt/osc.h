@@ -128,6 +128,13 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * the caller fed the parser.
    */
   GHOSTTY_OSC_COMMAND_APP_REPORT = 34,
+
+  /**
+   * The rxvt-unicode locale query (OSC 701). The terminal answers with
+   * the locale it runs under; the application supplies it.
+   */
+  GHOSTTY_OSC_COMMAND_LOCALE = 35,
+
   GHOSTTY_OSC_COMMAND_TYPE_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyOscCommandType;
 
