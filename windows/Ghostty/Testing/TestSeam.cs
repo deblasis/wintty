@@ -764,22 +764,12 @@ internal static class TestSeam
                 // newborn found by reference and still read plausible.
                 var target = ArgInt(args, "leaf", -1);
                 var leavesBefore = host.TestSeamLeaves;
-                Ghostty.Core.Panes.LeafPane? targetLeaf = null;
-                if (target >= 0)
-                {
-                    if (target >= leavesBefore.Count)
-                        return Error(op, $"the active tab has no leaf at index {target}");
-                    targetLeaf = leavesBefore[target];
-                }
-                // Which leaf this split divides, read off the live tree
-                // before the dispatch: the index the driver named, resolved
-                // against that same list, or the active leaf's index for the
-                // chord's own untargeted form. The splice keeps the divided
-                // leaf at its leaf-order position, so this is where it sits
-                // after the split too, and it is the field that tells a
-                // driver "landed where asked" from "landed on the focused
-                // pane" -- the newborn's own index cannot.
-                var splitAt = targetLeaf is null ? host.TestSeamActiveLeafIndex : target;
+                var targetLeaf = Ghostty.Core.Panes.PaneTree.LeafAt(leavesBefore, target);
+                // A negative target is "no leaf named" -- the chord's own
+                // untargeted form -- not a bad index. Only an index the
+                // driver actually wrote is bounds-checked.
+                if (target >= 0 && targetLeaf is null)
+                    return Error(op, $"the active tab has no leaf at index {target}");
                 var action = horizontal
                     ? Ghostty.Core.Input.PaneAction.SplitHorizontal
                     : Ghostty.Core.Input.PaneAction.SplitVertical;
@@ -787,6 +777,23 @@ internal static class TestSeam
                     window.TestSeamRouter.Invoke(action);
                 else
                     window.TestSeamRouter.Split(action, targetLeaf);
+                // Which leaf this split divided, read off the tree the
+                // dispatch left behind: the newborn's sibling, by
+                // reference. Never an index taken before the dispatch --
+                // that is the request echoed back for the targeted form,
+                // and for either form it names a leaf that moved whenever
+                // the settle at the head of the split completed a soft
+                // close (removing one leaf and shifting every index after
+                // it by one).
+                var leavesAfter = host.TestSeamLeaves;
+                var newborn = leavesAfter.FirstOrDefault(
+                    l => !leavesBefore.Contains(l));
+                if (newborn is null)
+                    return Error(op, "the split added no leaf");
+                var divided = Ghostty.Core.Panes.PaneTree.DividedLeafOf(host.RootNode, newborn);
+                if (divided is null)
+                    return Error(op, "the split added a leaf but divided no leaf");
+                var splitAt = leavesAfter.IndexOf(divided);
                 // Split defers its focus and the border reposition by a
                 // dispatcher turn (the new leaf has no measured size yet),
                 // so the ack owes the driver that turn.
@@ -795,13 +802,9 @@ internal static class TestSeam
                 // splice removed the previously focused terminal, and the
                 // focus restoration that follows can hand ActiveLeaf to an
                 // older pane after the newborn's turn already ran. So the
-                // ack holds it itself: find the newborn by reference,
-                // re-assert it bounded, and say so honestly if it will not
+                // ack holds the newborn -- found by reference above --
+                // re-asserted bounded, and says so honestly if it will not
                 // stick instead of acking a lie.
-                var newborn = host.TestSeamLeaves.FirstOrDefault(
-                    l => !leavesBefore.Contains(l));
-                if (newborn is null)
-                    return Error(op, "the split added no leaf");
                 if (!await HoldActiveAsync(host, newborn, window.DispatcherQueue))
                     return Error(op,
                         "the split's new pane did not hold focus across drained turns");

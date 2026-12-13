@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Xunit;
 
@@ -30,23 +31,55 @@ namespace Ghostty.Tests.Wiring;
 /// its source. These are wiring guards in this suite's established sense:
 /// they prove the call sites are still shaped the way the fix left them --
 /// the named leaf is the one handed to <c>PaneTree.Split</c>, the seam's
-/// op hands the leaf it resolved, and the reply says which leaf it
-/// divided. Whether a live window then lands the split is only observable
-/// against a running app; that proof is owed on the desktop lane.
+/// op hands the leaf it resolved, and the reply names the leaf that was
+/// divided by its index in the post-split tree. Whether a live window then
+/// lands the split is only observable against a running app; that proof is
+/// owed on the desktop lane.
 /// </summary>
 public class SplitTargetWiringTests
 {
     private static MethodDeclarationSyntax Method(string file, string name, int paramCount)
+        => ShellSource.Load(file).Method(name, paramCount);
+
+    /// <summary>
+    /// The divided leaf is the named target when there is one and the
+    /// active leaf otherwise. Two spellings say exactly that -- a
+    /// coalesce, or a null test on <c>target</c> choosing between the two
+    /// -- so pin the answer, not the syntax: a rewrite that keeps the
+    /// meaning must not red, and one that flips it must.
+    /// </summary>
+    private static void AssertDividesTheTargetOrTheActiveLeaf(ExpressionSyntax expression)
     {
-        var found = ShellSource.Load(file).Root.DescendantNodes()
-            .OfType<MethodDeclarationSyntax>()
-            .Where(m => m.Identifier.ValueText == name
-                        && m.ParameterList.Parameters.Count == paramCount)
-            .ToList();
-        Assert.True(
-            found.Count == 1,
-            $"expected one {paramCount}-parameter '{name}' in {file}, found {found.Count}");
-        return found[0];
+        static string Squash(string text) => Regex.Replace(text, @"\s+", "");
+        switch (expression)
+        {
+            case BinaryExpressionSyntax coalesce when coalesce.IsKind(SyntaxKind.CoalesceExpression):
+                Assert.Equal("target", coalesce.Left.ToString());
+                Assert.Equal("_activeLeaf", coalesce.Right.ToString());
+                return;
+            case ConditionalExpressionSyntax conditional:
+                var test = Squash(conditional.Condition.ToString());
+                bool? targetIsNull = test switch
+                {
+                    "targetisnull" or "target==null" => true,
+                    "targetisnotnull" or "target!=null" => false,
+                    _ => null,
+                };
+                Assert.True(
+                    targetIsNull is not null,
+                    $"expected the divided leaf to be chosen by a null test on 'target', found '{conditional.Condition}'");
+                Assert.Equal(
+                    "_activeLeaf",
+                    (targetIsNull!.Value ? conditional.WhenTrue : conditional.WhenFalse).ToString());
+                Assert.Equal(
+                    "target",
+                    (targetIsNull.Value ? conditional.WhenFalse : conditional.WhenTrue).ToString());
+                return;
+            default:
+                Assert.Fail(
+                    $"expected the divided leaf to be the named target or the active leaf, found '{expression}'");
+                return;
+        }
     }
 
     /// <summary>The one method called <paramref name="name"/> whose
@@ -104,9 +137,13 @@ public class SplitTargetWiringTests
         var oldActive = core.Body.DescendantNodes().OfType<VariableDeclaratorSyntax>()
             .Single(v => v.Identifier.ValueText == "oldActive");
         Assert.Equal(divided, oldActive.Identifier.ValueText);
-        Assert.Equal(
-            "target ?? _activeLeaf",
-            oldActive.Initializer!.Value.ToString());
+        AssertDividesTheTargetOrTheActiveLeaf(oldActive.Initializer!.Value);
+
+        // The declarator is the only write: a later re-binding of either
+        // name would move the split past the checks above without
+        // touching them.
+        Assert.Empty(core.Body!.AssignsTo("oldActive"));
+        Assert.Empty(core.Body.AssignsTo("target"));
     }
 
     /// <summary>
@@ -120,27 +157,52 @@ public class SplitTargetWiringTests
     public void TheSeamSplitOp_HandsTheLeafItWasAskedFor_ToTheSplit()
     {
         var op = TheSplitOp();
-        var text = op.ToString();
-        // Still bounds-checked against the live tree, with the refusal the
-        // driver already reads.
-        Assert.Contains("host.TestSeamLeaves", text, StringComparison.Ordinal);
-        Assert.Contains("no leaf at index", text, StringComparison.Ordinal);
 
-        var dispatch = op.CallsEndingWith(".Split");
-        Assert.True(
-            dispatch.Count == 1,
-            $"expected the split op to dispatch exactly one targeted split, found {dispatch.Count}");
-        Assert.Equal(2, dispatch[0].ArgumentList.Arguments.Count);
-        Assert.Equal("targetLeaf", dispatch[0].Arg(1));
+        // The request -> leaf derivation: the index the driver wrote,
+        // resolved through the one helper that owns the accepted range
+        // against the list read at the call. A hand-rolled
+        // `leavesBefore[0]`, an off-by-one or a widened comparison would
+        // divide a leaf nobody asked for and still read plausible.
+        var leavesBefore = Assert.Single(
+            op.DescendantNodes().OfType<VariableDeclaratorSyntax>(),
+            v => v.Identifier.ValueText == "leavesBefore");
+        Assert.Equal("host.TestSeamLeaves", leavesBefore.Initializer!.Value.ToString());
+        var targetLeaf = Assert.Single(
+            op.DescendantNodes().OfType<VariableDeclaratorSyntax>(),
+            v => v.Identifier.ValueText == "targetLeaf");
+        var resolve = targetLeaf.Initializer!.Value.AssertCallTo("PaneTree.LeafAt");
+        Assert.Equal("leavesBefore", resolve.Arg(0));
+        Assert.Equal("target", resolve.Arg(1));
+
+        // The refusal the driver reads covers a named index only: a
+        // negative target is "no leaf named" (the untargeted form), so
+        // both terms of this condition are load-bearing.
+        var refusal = Assert.Single(
+            op.DescendantNodes().OfType<IfStatementSyntax>(),
+            i => i.ToString().Contains("no leaf at index", StringComparison.Ordinal));
+        var bounds = Assert.IsType<BinaryExpressionSyntax>(refusal.Condition);
+        Assert.Equal(SyntaxKind.LogicalAndExpression, bounds.Kind());
+        Assert.Equal("target >= 0", bounds.Left.ToString());
+        Assert.Equal("targetLeaf is null", bounds.Right.ToString());
+        Assert.Contains("no leaf at index", refusal.Statement.ToString(), StringComparison.Ordinal);
+
+        // Two dispatch forms, one site each: the named leaf goes to the
+        // targeted entry, and only the untargeted form reaches Invoke.
+        var targeted = Assert.Single(op.CallsEndingWith(".Split"));
+        Assert.Equal(2, targeted.ArgumentList.Arguments.Count);
+        Assert.Equal("targetLeaf", targeted.Arg(1));
+        Assert.Single(op.CallsEndingWith(".Invoke"));
 
         Assert.Empty(op.CallsEndingWith("TestSeamMakeActive"));
     }
 
     /// <summary>
-    /// The reply carries <c>splitAt</c>: the index of the leaf that was
-    /// divided, read off the live tree before the dispatch. A driver can
-    /// then tell "landed where asked" from "landed on the focused pane"
-    /// without inferring it from a share oracle several splits later.
+    /// The reply carries <c>splitAt</c>: the index of the leaf the split
+    /// divided, taken from the tree the dispatch left behind. The divided
+    /// leaf is named by reference -- the newborn's sibling -- because an
+    /// index read before the dispatch is the request echoed back for the
+    /// targeted form, and for either form it names a different leaf
+    /// whenever the split's own settle completed a soft close.
     /// </summary>
     [Fact]
     public void TheSeamSplitReply_NamesTheLeafThatWasDivided_AsSplitAt()
@@ -152,23 +214,41 @@ public class SplitTargetWiringTests
         Assert.True(writes.Count == 1, $"expected one splitAt write, found {writes.Count}");
         Assert.Equal("splitAt", writes[0].Arg(1));
 
-        var declaration = op.DescendantNodes().OfType<VariableDeclaratorSyntax>()
-            .SingleOrDefault(v => v.Identifier.ValueText == "splitAt");
-        Assert.NotNull(declaration);
-        var initializer = declaration!.Initializer!.Value.ToString();
-        // "From the live tree", not from the request the driver sent: the
-        // untargeted form's divided leaf is the active one, and its index
-        // is read off the tree.
-        Assert.Contains("TestSeamActiveLeafIndex", initializer, StringComparison.Ordinal);
+        // By reference: the newborn's sibling under the split node the
+        // dispatch created. Not the request, and not the newborn.
+        var divided = Assert.Single(
+            op.DescendantNodes().OfType<VariableDeclaratorSyntax>(),
+            v => v.Identifier.ValueText == "divided");
+        var sibling = divided.Initializer!.Value.AssertCallTo("PaneTree.DividedLeafOf");
+        Assert.Equal("host.RootNode", sibling.Arg(0));
+        Assert.Equal("newborn", sibling.Arg(1));
 
+        // The index comes from the post-split leaf list, by identity.
+        var declaration = Assert.Single(
+            op.DescendantNodes().OfType<VariableDeclaratorSyntax>(),
+            v => v.Identifier.ValueText == "splitAt");
+        var index = declaration.Initializer!.Value.AssertCallTo("leavesAfter.IndexOf");
+        Assert.Equal("divided", index.Arg(0));
+        Assert.DoesNotContain("target", index.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("TestSeamActiveLeafIndex", index.ToString(), StringComparison.Ordinal);
+
+        // Both reads land after the dispatch, and before the ack drains a
+        // turn: the leaf exists only once the splice has run, and the
+        // index only describes the tree that split left.
         var dispatch = op.CallsEndingWith(".Split")
             .Concat(op.CallsEndingWith(".Invoke"))
             .OrderBy(c => c.SpanStart)
             .ToList();
         Assert.NotEmpty(dispatch);
         Assert.True(
-            declaration.SpanStart < dispatch[0].SpanStart,
-            "splitAt is read after the split was dispatched; the divided leaf is the one resolved before it");
+            dispatch[0].SpanStart < divided.SpanStart && divided.SpanStart < declaration.SpanStart,
+            "the divided leaf and its index must be read off the tree after the split was dispatched");
+        var drained = Assert.Single(
+            op.DescendantNodes().OfType<AwaitExpressionSyntax>(),
+            a => a.Expression.ToString().Contains("WaitForLowPriorityAsync", StringComparison.Ordinal));
+        Assert.True(
+            declaration.SpanStart < drained.SpanStart,
+            "splitAt must be fixed before the ack drains a dispatcher turn");
     }
 
     /// <summary>
@@ -192,6 +272,10 @@ public class SplitTargetWiringTests
             t => t.Expression is ObjectCreationExpressionSyntax created
                  && created.Type.ToString() == "InvalidOperationException");
         var guard = Assert.IsType<IfStatementSyntax>(refusal.Ancestors().OfType<StatementSyntax>().First());
+        // The throw is what the guard DOES when the condition holds, never
+        // its alternative: `if (cond) { } else throw` refuses exactly the
+        // opposite leaf set.
+        Assert.Contains(refusal, guard.Statement.DescendantNodesAndSelf());
         // Compared without whitespace: the condition is written across
         // lines, and what matters is its three terms and their order.
         static string Squash(string text) => Regex.Replace(text, @"\s+", "");
@@ -235,11 +319,19 @@ public class SplitTargetWiringTests
     public void TheTargetedRouterDispatch_HandsTheNamedLeafToTheHost()
     {
         var router = Overload("Input.PaneActionRouter.cs", "Split", "PaneAction", "LeafPane");
-        var cases = router.Body!.DescendantNodes().OfType<SwitchSectionSyntax>().ToList();
-        Assert.Equal(3, cases.Count);
+
+        // The same host the untargeted dispatch resolves: the tab that is
+        // active when the split runs, not a cached one from an earlier
+        // turn.
+        var host = Assert.Single(
+            router.Body!.DescendantNodes().OfType<VariableDeclaratorSyntax>(),
+            v => v.Identifier.ValueText == "concrete");
+        Assert.Equal("(PaneHost)_tabs.ActiveTab.PaneHost", host.Initializer!.Value.ToString());
 
         // Each split case, by the action it handles: its one call passes
-        // that action's orientation and the named leaf.
+        // that action's orientation and the named leaf. The other arms
+        // (the refusal) are not this guard's subject.
+        var cases = router.Body.DescendantNodes().OfType<SwitchSectionSyntax>().ToList();
         foreach (var (action, orientation) in new[]
                  {
                      ("PaneAction.SplitVertical", "PaneOrientation.Vertical"),
@@ -256,10 +348,46 @@ public class SplitTargetWiringTests
     }
 
     /// <summary>
+    /// The targeted split inherits the DIVIDED leaf's profile snapshot, so
+    /// a named split of a pwsh pane spawns pwsh rather than the default
+    /// shell. Nulling it, or reading the active leaf's instead, keeps every
+    /// surface test green while changing which shell the pane runs.
+    /// </summary>
+    [Fact]
+    public void TheTargetedSplit_InheritsTheDividedLeafsProfileSnapshot()
+    {
+        var targeted = Overload("Panes.PaneHost.cs", "Split", "PaneOrientation", "LeafPane");
+        var delegation = Assert.Single(
+            targeted.Calls("Split"), c => c.ArgumentList.Arguments.Count == 3);
+        var inherited = delegation.ArgExpression(1).AssertCallTo("PaneCommandPolicy.Inherit");
+        Assert.Equal("target.Snapshot", inherited.Arg(0));
+        Assert.Equal("target", delegation.Arg(2));
+    }
+
+    /// <summary>
+    /// The chord's snapshot form names no pane, and must keep doing so. A
+    /// leaf read at that line is the leaf that was active before the
+    /// settle at the head of the split; inside a soft close's fade that is
+    /// the leaf the settle is about to remove, and the vanished-target
+    /// guard would throw on a UI event path. Null defers the read to the
+    /// split, after the settle.
+    /// </summary>
+    [Fact]
+    public void TheChordsSnapshotSplit_LeavesTheTargetToTheSplit()
+    {
+        var chord = Overload("Panes.PaneHost.cs", "Split", "PaneOrientation", "ProfileSnapshot?");
+        var delegation = Assert.Single(chord.Calls("Split"));
+        Assert.Equal(3, delegation.ArgumentList.Arguments.Count);
+        Assert.Equal("target: null", delegation.Arg(2));
+    }
+
+    /// <summary>
     /// Pinned, not new: a key press names no pane, so the chord's dispatch
-    /// hands the host the orientation alone and the host divides the active
-    /// leaf -- the pane the highlight is drawn around. That is what a key
-    /// press means, and this change deliberately leaves it alone.
+    /// hands the host the orientation alone and the host divides whatever
+    /// leaf holds the active slot when the split runs -- not the leaf that
+    /// was active when the key was pressed, because the host hops the
+    /// action to the UI thread before it reaches the router. That is what
+    /// a key press means, and this change deliberately leaves it alone.
     /// </summary>
     [Fact]
     public void TheChordDispatch_StillNamesNoPane()

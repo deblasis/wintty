@@ -413,13 +413,13 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
             : 0u;
 
     /// <summary>
-    /// <summary>
     /// The tree's leaves as live references, in <see cref="PaneTree.Leaves"/>
-    /// order. Seam-only: the split ack diffs this list around a split to
-    /// identify the newborn by reference, then holds the contract that the
-    /// newborn is active before the ack returns.
+    /// order and indexable by that order. Seam-only: the split ack diffs
+    /// this list around a split to identify the newborn by reference, then
+    /// names the divided leaf by its index in the post-split list and holds
+    /// the contract that the newborn is active before the ack returns.
     /// </summary>
-    internal IReadOnlyList<LeafPane> TestSeamLeaves
+    internal List<LeafPane> TestSeamLeaves
         => PaneTree.Leaves(_root).ToList();
 
     /// <summary>
@@ -876,6 +876,19 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
     /// Split the active leaf with the given orientation. The new leaf
     /// becomes the active leaf. <paramref name="snapshot"/> (when
     /// non-null) is stored on the new <see cref="LeafPane"/>.
+    ///
+    /// <c>target: null</c> is the point, not a default. The chord, New Pane
+    /// and the seam's untargeted form name no pane, and their dispatch is
+    /// asynchronous -- a keybind reaches the router through the host's
+    /// dispatcher turn (<c>GhosttyHost.DispatchPaneAction</c>), a palette
+    /// command through one of its own -- so no caller here can know which
+    /// leaf will be active when the action runs. Reading <c>_activeLeaf</c>
+    /// at this line and naming it would answer with the leaf active NOW,
+    /// and during a soft close's fade that is the leaf the settle at the
+    /// head of the split is about to remove; the vanished-target guard
+    /// would then throw on a UI event path. Null defers the read to the
+    /// split, after that settle: the chord divides whatever is active when
+    /// it runs.
     /// </summary>
     public void Split(PaneOrientation orientation, ProfileSnapshot? snapshot)
         => Split(orientation, snapshot, target: null);

@@ -296,6 +296,24 @@ internal sealed class ShellSource
         return found[0];
     }
 
+    /// <summary>
+    /// The one method with this name and parameter count -- how an
+    /// overload set is addressed when the name alone is shared. The count
+    /// is part of the failure message: an overload added beside it reads
+    /// as the same name, and the count is the fact that changed.
+    /// </summary>
+    public MethodDeclarationSyntax Method(string name, int paramCount)
+    {
+        var found = _root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+            .Where(m => m.Identifier.ValueText == name
+                        && m.ParameterList.Parameters.Count == paramCount)
+            .ToList();
+        Assert.True(
+            found.Count == 1,
+            $"expected one {paramCount}-parameter method named '{name}', found {found.Count}");
+        return found[0];
+    }
+
     /// <summary>The one field with this name in the file.</summary>
     public (VariableDeclaratorSyntax Variable, FieldDeclarationSyntax Field) Field(string name)
     {

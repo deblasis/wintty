@@ -29,13 +29,11 @@ public class PaneFadeWiringTests
 
     /// <summary>
     /// The split that owns the body: the one carrying the tree splice and
-    /// the fade site. The two entry forms beside it only delegate -- the
-    /// chord's (orientation, snapshot) and the seam's (orientation, leaf).
+    /// the fade site. The three entry forms beside it only delegate -- the
+    /// chord's orientation-only and snapshot forms, and the seam's
+    /// (orientation, leaf).
     /// </summary>
-    private static MethodDeclarationSyntax SplitOverload() =>
-        Host().Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
-            .Single(m => m.Identifier.ValueText == "Split"
-                         && m.ParameterList.Parameters.Count == 3);
+    private static MethodDeclarationSyntax SplitOverload() => Host().Method("Split", 3);
 
     private static MethodDeclarationSyntax CloseOverload() =>
         Host().Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
