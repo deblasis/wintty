@@ -1319,6 +1319,20 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             self.writePtyInput(writer.buffered());
         },
 
+        .font_window_size => |query| {
+            // mintty's OSC 7777 answers with the font size in points,
+            // the same value OSC 7770 reports, ended the way the request
+            // was.
+            var buf: [32]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&buf);
+            try terminal.osc.font_window.encode(
+                &writer,
+                self.font_size.points,
+                query.terminator,
+            );
+            self.writePtyInput(writer.buffered());
+        },
+
         .resize_window => |size| try self.resizeWindow(size),
 
         .color_change => |change| color_change: {

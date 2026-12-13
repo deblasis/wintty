@@ -84,6 +84,22 @@ pub const Locale = struct {
     }
 };
 
+/// OSC 7777: mintty's font and window size query. The number is also
+/// this build's private prompt report, so only the body `?` reaches this
+/// command; the surface answers with the font size.
+pub const FontWindowSize = struct {
+    terminator: Terminator = .st,
+
+    /// The same payload across the C ABI; see `Locale.C`.
+    pub const C = extern struct {
+        terminator: Terminator.C,
+    };
+
+    pub fn cval(self: FontWindowSize) C {
+        return .{ .terminator = self.terminator.cval() };
+    }
+};
+
 /// An OSC 1337 Capabilities query, with the terminator the request used.
 ///
 /// The reply ends the way the request did: a program that ends with ST
@@ -109,6 +125,7 @@ pub const Iterm2ReportCapabilities = struct {
 /// their replies. Pub for the surface, which encodes the reply.
 pub const app_report = parsers.app_report;
 pub const locale = parsers.locale;
+pub const font_window = parsers.font_window;
 
 const log = std.log.scoped(.osc);
 
@@ -315,6 +332,10 @@ pub const Command = union(Key) {
     /// rxvt-unicode's locale query (OSC 701). The surface answers it.
     locale: Locale,
 
+    /// mintty's font and window size query (OSC 7777). The surface
+    /// answers it.
+    font_window_size: FontWindowSize,
+
     pub const SemanticPrompt = parsers.semantic_prompt.Command;
     pub const HierarchicalContext = parsers.hierarchical_context.Command;
 
@@ -491,6 +512,7 @@ pub const Command = union(Key) {
             "iterm2_report_capabilities",
             "app_report",
             "locale",
+            "font_window_size",
         },
     );
 
@@ -505,6 +527,7 @@ pub const Command = union(Key) {
         assert(@intFromEnum(Key.iterm2_report_capabilities) == 33);
         assert(@intFromEnum(Key.app_report) == 34);
         assert(@intFromEnum(Key.locale) == 35);
+        assert(@intFromEnum(Key.font_window_size) == 36);
     }
 
     /// An OSC sequence whose number this parser does not implement. For
@@ -851,6 +874,7 @@ pub const Parser = struct {
             .iterm2_report_capabilities,
             .app_report,
             .locale,
+            .font_window_size,
             .prompt_report,
             .unknown,
             .program_status,
@@ -1719,7 +1743,17 @@ pub const Parser = struct {
 
             .@"777" => parsers.rxvt_extension.parse(self, terminator_ch),
 
-            .@"7777" => parsers.prompt_report.parse(self, terminator_ch),
+            // The number is mintty's font/window query when the body is
+            // `?`, and this build's private prompt report for any other
+            // body (a letter kind followed by hex).
+            .@"7777" => if (self.capture) |*cap|
+                if (std.mem.eql(u8, cap.trailing(), "?"))
+                    parsers.font_window.parse(self, terminator_ch)
+                else
+                    parsers.prompt_report.parse(self, terminator_ch)
+            else
+                parsers.prompt_report.parse(self, terminator_ch),
+
             .@"701" => parsers.locale.parse(self, terminator_ch),
 
             .@"1337" => parsers.iterm2.parse(self, terminator_ch),

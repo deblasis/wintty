@@ -729,6 +729,7 @@ pub const StreamHandler = struct {
             .kitty_desktop_notification => try self.kittyDesktopNotification(value),
             .app_report => self.surfaceMessageWriter(.{ .app_report = value }),
             .locale => try self.answerLocale(value),
+            .font_window_size => self.surfaceMessageWriter(.{ .font_window_size = value }),
             .title_push,
             .title_pop,
             .kitty_dnd,
@@ -3240,6 +3241,25 @@ test "OSC 701: a platform with no locale answers nothing" {
     defer answered.deinit(testing.allocator);
     try th.ptyWrites(&answered, testing.allocator);
     try testing.expectEqual(@as(usize, 0), answered.items.len);
+}
+
+test "OSC 7777: the query reaches the surface with the request's terminator" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    th.feedAlloc("\x1b]7777;?\x1b\\");
+
+    var seen: ?terminal.osc.Terminator = null;
+    while (th.app_mailbox.pop(global.io())) |msg| switch (msg) {
+        .surface_message => |sm| switch (sm.message) {
+            .font_window_size => |query| seen = query.terminator,
+            else => {},
+        },
+        else => {},
+    };
+    try testing.expectEqual(terminal.osc.Terminator.st, seen.?);
 }
 
 test "XTREPORTCOLORS: the apprt answers with the palette stack's numbers" {

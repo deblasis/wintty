@@ -231,6 +231,10 @@ pub const Message = union(enum) {
     /// through the pty, the way `report_title` is answered.
     app_report: terminal.osc.AppReport,
 
+    /// A program asked mintty's font and window size query (OSC 7777).
+    /// The surface answers it through the pty, the same way.
+    font_window_size: terminal.osc.FontWindowSize,
+
     /// Release anything the message owns. A mailbox push calls this when
     /// it has to give the message up, so a variant that starts owning
     /// memory has to free it here or it leaks on that path.
@@ -291,6 +295,7 @@ pub const Message = union(enum) {
             .search_selected,
             .redraw,
             .app_report,
+            .font_window_size,
             => {},
         }
     }
@@ -359,6 +364,7 @@ pub const Message = union(enum) {
             .redraw,
             .resize_window,
             .app_report,
+            .font_window_size,
             => true,
         };
     }
@@ -660,8 +666,11 @@ test "surface message variants are all accounted for by the push give-up path" {
     // `deinit` has to release when a full mailbox gives the message up?
     // Make that decision, then bump this count. Without the guard a new
     // owning variant compiles and leaks silently on every drop.
+    //
+    // `.font_window_size` owns nothing: it carries a terminator and
+    // reaches the surface, which answers it. It is in both no-op arms.
     const fields = comptime meta_compat.unionFields(Message);
-    try std.testing.expectEqual(@as(usize, 32), fields.len);
+    try std.testing.expectEqual(@as(usize, 33), fields.len);
 }
 
 test "the child-exit notice and a failed restart are messages push may not carry" {

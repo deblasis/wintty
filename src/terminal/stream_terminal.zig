@@ -863,6 +863,7 @@ pub const Handler = struct {
             .kitty_desktop_notification,
             .app_report,
             .locale,
+            .font_window_size,
             => {},
         }
     }

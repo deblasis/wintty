@@ -135,6 +135,13 @@ typedef enum GHOSTTY_ENUM_TYPED {
    */
   GHOSTTY_OSC_COMMAND_LOCALE = 35,
 
+  /**
+   * The mintty font and window size query (OSC 7777). The terminal
+   * answers with the font size in points; the application supplies it.
+   * The number is also this build's private prompt report, so only the
+   * body `?` is this query.
+   */
+  GHOSTTY_OSC_COMMAND_FONT_WINDOW_SIZE = 36,
   GHOSTTY_OSC_COMMAND_TYPE_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyOscCommandType;
 

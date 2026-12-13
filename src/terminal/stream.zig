@@ -182,6 +182,9 @@ pub const Action = union(Key) {
     report_colors: void,
     /// rxvt-unicode's locale query (OSC 701). The surface answers it.
     locale: osc.Locale,
+    /// mintty's font and window size query (OSC 7777). The surface
+    /// answers it.
+    font_window_size: osc.FontWindowSize,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -303,6 +306,7 @@ pub const Action = union(Key) {
             "pop_colors",
             "report_colors",
             "locale",
+            "font_window_size",
         },
     );
 
@@ -320,6 +324,7 @@ pub const Action = union(Key) {
         assert(@intFromEnum(Key.pop_colors) == 114);
         assert(@intFromEnum(Key.report_colors) == 115);
         assert(@intFromEnum(Key.locale) == 116);
+        assert(@intFromEnum(Key.font_window_size) == 117);
     }
 
     /// C ABI functions.
@@ -3225,6 +3230,10 @@ pub fn Stream(comptime H: type) type {
 
                 .locale => |query| {
                     self.handler.vt(.locale, query);
+                },
+
+                .font_window_size => |query| {
+                    self.handler.vt(.font_window_size, query);
                 },
 
                 .prompt_report => |v| {
