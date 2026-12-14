@@ -117,6 +117,10 @@ flags: packed struct {
     // this to false and we act in mode 1 by default.
     modify_other_keys_2: bool = false,
 
+    // This is set via ESC[>4;3m: mode 2's reports plus the unmodified keys.
+    // Any other modify key mode sets it to false with the flag above.
+    modify_other_keys_3: bool = false,
+
     /// The mouse event mode and format. These are set to the last
     /// set mode in modes. You can't get the right event/format to use
     /// based on modes alone because modes don't show you what order
@@ -6232,6 +6236,7 @@ pub fn softReset(self: *Terminal) void {
 
     self.status_display = .main;
     self.flags.modify_other_keys_2 = false;
+    self.flags.modify_other_keys_3 = false;
     self.flags.xt_checksum = self.default_xt_checksum;
     self.setCursorStyle(.default);
 

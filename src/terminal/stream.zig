@@ -2478,13 +2478,18 @@ pub fn Stream(comptime H: type) type {
                                         .cursor_keys => {},
                                         .function_keys => {},
 
-                                        // We only support the numeric form.
+                                        // We only support the numeric form. Parameter 2 is
+                                        // "other keys, numeric"; 3 is the same with every key
+                                        // reported, modifiers or not (xterm's mode 3). Before
+                                        // this, 3 fell to the default and the mode was lost.
                                         .other_keys_none => switch (input.params[1]) {
                                             2 => format = .other_keys_numeric,
+                                            3 => format = .other_keys_all,
                                             else => {},
                                         },
                                         .other_keys_numeric_except => {},
                                         .other_keys_numeric => {},
+                                        .other_keys_all => {},
                                     }
                                 }
 
