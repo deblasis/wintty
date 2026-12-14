@@ -8562,3 +8562,28 @@ test "OSC 30001 with a payload is not the stack push" {
     s.nextSlice("\x1b]30101\x1b\\");
     try testing.expectEqual(@as(u8, 0xaa), t.colors.foreground.get().?.r);
 }
+
+test "CSI > 4 sets modifyOtherKeys mode 2 and mode 3 from the bytes" {
+    // The parser-to-flag path for both modes, driven by the real sequences. Mode 3 is the one
+    // the terminfo suite asks for; before it had an arm, CSI > 4;3 fell to the default and the
+    // mode was lost, so a plain key kept typing its character.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[>4;2m");
+    try testing.expect(t.flags.modify_other_keys_2);
+    try testing.expect(!t.flags.modify_other_keys_3);
+
+    // Mode 3 replaces mode 2 rather than joining it.
+    s.nextSlice("\x1b[>4;3m");
+    try testing.expect(!t.flags.modify_other_keys_2);
+    try testing.expect(t.flags.modify_other_keys_3);
+
+    // And either mode is cleared the way the others are.
+    s.nextSlice("\x1b[>4m");
+    try testing.expect(!t.flags.modify_other_keys_2);
+    try testing.expect(!t.flags.modify_other_keys_3);
+}
