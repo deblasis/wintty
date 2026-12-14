@@ -1,5 +1,14 @@
 #include "imgui.h"
 
+// dcimgui.h includes <stdint.h>, and it is included inside namespace
+// cimgui below. imgui.h does not include it, so without the line below
+// that is this file's first <stdint.h>: it declares the fixed-width
+// integer types as cimgui::uint64_t and so on, and its include guard then
+// keeps the global ones out of the rest of this file, where later headers
+// use them. Including it here, at global scope, declares them where those
+// headers expect them.
+#include <stdint.h>
+
 // This file contains custom extensions for functionality that isn't
 // properly supported by Dear Bindings yet. Namely:
 // https://github.com/dearimgui/dear_bindings/issues/55
