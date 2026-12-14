@@ -714,7 +714,12 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     /// only path, as it is for keys WinUI 3 strips a scancode from).
     /// Non-extended keys only: the seam cannot know IsExtendedKey.
     /// </summary>
-    internal bool TestSeamKeyDown(Windows.System.VirtualKey key, GhosttyMods mods, GhosttyInputAction action, bool extended = false)
+    internal bool TestSeamKeyDown(
+        Windows.System.VirtualKey key,
+        GhosttyMods mods,
+        GhosttyInputAction action,
+        bool extended = false,
+        uint unshiftedCodepoint = 0)
     {
         // OnKeyDown's first statement: an arm left over from a consumed
         // close elsewhere must not decide this key's character's fate.
@@ -724,7 +729,9 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
             (uint)key,
             MAP_VIRTUAL_KEY_TYPE.MAPVK_VK_TO_VSC);
         if (extended) scancode |= 0xE000;
-        return SendKeyCore(scancode, action, mods);
+        if (_surface.Handle == IntPtr.Zero) return false;
+
+        return NativeMethods.SurfaceKey(_surface, BuildKey(scancode, action, mods, unshiftedCodepoint));
     }
 
     /// <summary>
@@ -780,6 +787,35 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
         if (_surface.Handle == IntPtr.Zero) return false;
         NoteActivity();
         NativeMethods.SurfaceMouseScroll(_surface, 0.0, notches, 0);
+        return true;
+    }
+
+    /// <summary>
+    /// The pointer at the pane's centre, for the test seam: the same libghostty call a real
+    /// PointerMoved reaches, with modifiers passed explicitly (no key is held). No OS input is
+    /// synthesized and nothing is focused. Returns false when the surface is gone.
+    /// </summary>
+    internal bool TestSeamMousePos(double x, double y, GhosttyMods mods)
+    {
+        if (_surface.Handle == IntPtr.Zero || ActualWidth <= 0 || ActualHeight <= 0) return false;
+        NoteActivity();
+        NativeMethods.SurfaceMousePos(
+            _surface,
+            Math.Clamp(x, 1, ActualWidth - 1),
+            Math.Clamp(y, 1, ActualHeight - 1),
+            mods);
+        return true;
+    }
+
+    /// <summary>
+    /// A mouse button transition at the pane's centre, for the test seam: the same position and
+    /// button calls a real pointer event reaches libghostty with, modifiers passed explicitly. No OS
+    /// input is synthesized and nothing is focused. Returns false when the surface is gone.
+    /// </summary>
+    internal bool TestSeamMouseButton(GhosttyMouseState state, GhosttyMouseButton button, GhosttyMods mods)
+    {
+        if (!TestSeamMousePos(ActualWidth / 2, ActualHeight / 2, mods)) return false;
+        NativeMethods.SurfaceMouseButton(_surface, state, button, mods);
         return true;
     }
 
@@ -3275,6 +3311,14 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     /// left to the core's scancode backfill.
     /// </summary>
     private GhosttyInputKey BuildKey(uint scancode, GhosttyInputAction action, GhosttyMods mods)
+        => BuildKey(scancode, action, mods, 0);
+
+    /// <summary>
+    /// The same key with the character the key itself produces. The real path leaves it zero and
+    /// sends the typed text as its own event; the encoder needs the character to decide a
+    /// key report from text per mode (modifyOtherKeys, DECKPAM), so the test seam names it.
+    /// </summary>
+    private GhosttyInputKey BuildKey(uint scancode, GhosttyInputAction action, GhosttyMods mods, uint unshiftedCodepoint)
     {
         return new GhosttyInputKey
         {
@@ -3283,7 +3327,7 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
             ConsumedMods = GhosttyMods.None,
             Keycode = scancode,
             Text = IntPtr.Zero,
-            UnshiftedCodepoint = 0,
+            UnshiftedCodepoint = unshiftedCodepoint,
             Composing = (byte)(_imeForwarder.Composing ? 1 : 0),
         };
     }

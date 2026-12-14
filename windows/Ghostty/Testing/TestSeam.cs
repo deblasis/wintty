@@ -1978,11 +1978,16 @@ internal static class TestSeam
                 if (LeafTerminal(manager, args) is not { } terminal)
                     return Error(op, "no such tab or leaf");
                 var extended = ArgBool(args, "extended", false);
+                // The key's own character, named so the encoder can decide a key report from
+                // text per mode. Zero (absent) is the real path's shape: key event, then text.
+                var unshifted = ArgInt(args, "unshifted", 0);
+                if (unshifted < 0 || unshifted > 0x10FFFF)
+                    return Error(op, "unshifted must be a Unicode codepoint");
                 var handled = op == "host-key"
                     ? terminal.TestSeamKeyDownViaHost(
                         (Windows.System.VirtualKey)vk, mods, action, extended)
                     : terminal.TestSeamKeyDown(
-                        (Windows.System.VirtualKey)vk, mods, action, extended);
+                        (Windows.System.VirtualKey)vk, mods, action, extended, (uint)unshifted);
                 bool? suppressed = null;
                 if (ArgString(args, "char") is { Length: > 0 } ch)
                     suppressed = terminal.TestSeamCharacter(ch[0]);
@@ -2188,6 +2193,60 @@ internal static class TestSeam
                     WriteState(json, window, manager);
                     json.WriteEndObject();
                 });
+            }
+
+            case "mouse-pos":
+            case "mouse":
+            {
+                // The pointer and the buttons, two calls below the framework: the same
+                // ghostty_surface_mouse_pos/mouse_button calls a real pointer event reaches, with
+                // modifiers passed because no key is held. Nothing is focused and no OS input is
+                // synthesized, so a harness can drive these while the user works.
+                if (!_inputAllowed)
+                    return Error(op, $"{op} is off; set {InputEnvVar}=1 to arm it");
+                var index = ArgInt(args, "index", manager.IndexOf(manager.ActiveTab));
+                var tab = TabAt(manager, index);
+                if (tab is null) return Error(op, $"no tab at index {index}");
+                var terminal = tab.PaneHost.ActiveLeaf.Terminal();
+                var mods = Ghostty.Core.Interop.GhosttyMods.None;
+                if (ArgBool(args, "shift", false)) mods |= Ghostty.Core.Interop.GhosttyMods.Shift;
+                if (ArgBool(args, "ctrl", false)) mods |= Ghostty.Core.Interop.GhosttyMods.Ctrl;
+                if (ArgBool(args, "alt", false)) mods |= Ghostty.Core.Interop.GhosttyMods.Alt;
+                if (op == "mouse-pos")
+                {
+                    // The pointer's own coordinates: a drag needs motion between its press and
+                    // release, and two centre moves are one point. -1 means the pane's centre.
+                    var size = terminal.TestSeamPanelSize;
+                    var x = ArgInt(args, "x", -1);
+                    var y = ArgInt(args, "y", -1);
+                    if (!terminal.TestSeamMousePos(
+                            x >= 0 ? x : size.Width / 2,
+                            y >= 0 ? y : size.Height / 2,
+                            mods))
+                        return Error(op, $"tab {index} has no live surface");
+                    return OkWithState(window, manager, op);
+                }
+                var action = ArgString(args, "action");
+                var state = action switch
+                {
+                    "press" => Ghostty.Core.Interop.GhosttyMouseState.Press,
+                    "release" => Ghostty.Core.Interop.GhosttyMouseState.Release,
+                    _ => (Ghostty.Core.Interop.GhosttyMouseState?)null,
+                };
+                if (state is null) return Error(op, "action must be press or release");
+                // The probes number buttons as X11 does (1 left, 2 middle, 3 right); Ghostty's enum
+                // orders them by its own bit history (Right = 2, Middle = 3), so map by name.
+                var button = ArgInt(args, "button", 1) switch
+                {
+                    1 => Ghostty.Core.Interop.GhosttyMouseButton.Left,
+                    2 => Ghostty.Core.Interop.GhosttyMouseButton.Middle,
+                    3 => Ghostty.Core.Interop.GhosttyMouseButton.Right,
+                    _ => (Ghostty.Core.Interop.GhosttyMouseButton?)null,
+                };
+                if (button is null) return Error(op, "button must be 1, 2 or 3");
+                if (!terminal.TestSeamMouseButton(state.Value, button.Value, mods))
+                    return Error(op, $"tab {index} has no live surface");
+                return OkWithState(window, manager, op);
             }
 
             case "scroll":
