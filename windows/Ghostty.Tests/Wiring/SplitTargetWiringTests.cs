@@ -35,6 +35,10 @@ namespace Ghostty.Tests.Wiring;
 /// divided by its index in the post-split tree. Whether a live window then
 /// lands the split is only observable against a running app; that proof is
 /// owed on the desktop lane.
+///
+/// These pins are call-site shape, not dataflow: a second dispatch through
+/// a delegate, or a write through a <c>ref</c> parameter, leaves the pinned
+/// statements exactly as written and reads as no change here.
 /// </summary>
 public class SplitTargetWiringTests
 {
@@ -193,6 +197,20 @@ public class SplitTargetWiringTests
         Assert.Equal("targetLeaf", targeted.Arg(1));
         Assert.Single(op.CallsEndingWith(".Invoke"));
 
+        // The list N is resolved against is read at the call, before the
+        // dispatch. It is also the baseline the reply finds the newborn
+        // against ("in the post-split list, not in this one"), which only
+        // means the leaves that were there before the split if it is read
+        // first.
+        var dispatch = op.CallsEndingWith(".Split")
+            .Concat(op.CallsEndingWith(".Invoke"))
+            .OrderBy(c => c.SpanStart)
+            .ToList();
+        Assert.NotEmpty(dispatch);
+        Assert.True(
+            leavesBefore.SpanStart < dispatch[0].SpanStart,
+            "the pre-split leaf list must be read at the call, before the dispatch");
+
         Assert.Empty(op.CallsEndingWith("TestSeamMakeActive"));
     }
 
@@ -223,6 +241,21 @@ public class SplitTargetWiringTests
         Assert.Equal("host.RootNode", sibling.Arg(0));
         Assert.Equal("newborn", sibling.Arg(1));
 
+        // The newborn is the leaf the split ADDED: the entry of the
+        // post-split list the pre-split list does not hold. Asking that
+        // list for the TARGET's entry instead reads green here -- it
+        // answers the newborn's sibling, and DividedLeafOf is
+        // sibling-symmetric, so `divided` is the newborn and splitAt is
+        // the off-by-one reply this test exists to prevent. The negation
+        // is load-bearing: without it the first OLD leaf becomes the
+        // "newborn" and the reply names that leaf's sibling.
+        var newborn = Assert.Single(
+            op.DescendantNodes().OfType<VariableDeclaratorSyntax>(),
+            v => v.Identifier.ValueText == "newborn");
+        Assert.Equal(
+            "leavesAfter.FirstOrDefault(l=>!leavesBefore.Contains(l))",
+            Regex.Replace(newborn.Initializer!.Value.ToString(), @"\s+", ""));
+
         // The index comes from the post-split leaf list, by identity.
         var declaration = Assert.Single(
             op.DescendantNodes().OfType<VariableDeclaratorSyntax>(),
@@ -240,6 +273,13 @@ public class SplitTargetWiringTests
             .OrderBy(c => c.SpanStart)
             .ToList();
         Assert.NotEmpty(dispatch);
+        var leavesAfter = Assert.Single(
+            op.DescendantNodes().OfType<VariableDeclaratorSyntax>(),
+            v => v.Identifier.ValueText == "leavesAfter");
+        Assert.True(
+            dispatch[0].SpanStart < leavesAfter.SpanStart,
+            "the post-split leaf list must be read after the split was dispatched, or every "
+            + "index in it still describes the tree the settle has already changed");
         Assert.True(
             dispatch[0].SpanStart < divided.SpanStart && divided.SpanStart < declaration.SpanStart,
             "the divided leaf and its index must be read off the tree after the split was dispatched");
