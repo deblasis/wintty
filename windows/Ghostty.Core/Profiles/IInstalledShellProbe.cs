@@ -6,7 +6,7 @@ namespace Ghostty.Core.Profiles;
 
 /// <summary>
 /// One discovery probe per installed-shell type (cmd, pwsh, wsl,
-/// git-bash, azure-cloud-shell). Probes are pure logic + injected
+/// git-bash, msys2, cygwin, azure-cloud-shell). Probes are pure logic + injected
 /// IProcessRunner / IRegistryReader / IFileSystem, so each is a few
 /// hundred LOC and fully unit-testable with canned interface inputs.
 /// </summary>
