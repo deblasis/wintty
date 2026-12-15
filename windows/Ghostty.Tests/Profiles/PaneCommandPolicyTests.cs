@@ -322,4 +322,43 @@ public sealed class PaneCommandPolicyTests
         Assert.False(PaneCommandPolicy.ClosesOnCleanExit(
             PaneCommandPolicy.ImplicitDefault(null, Nu, defaultProfileSet: false)));
     }
+
+    // ---- the argv marker is transport, not part of the command -------------
+
+    [Fact]
+    public void DisplayCommand_RemovesOnlyTheArgvMarker()
+    {
+        // A discovered profile's command may be an argv (its own text starts
+        // with the marker, so the surface runs it directly). Settings shows
+        // the command, and the marker is not part of it.
+        Assert.Equal(
+            @"""C:\Program Files\Vendor\bin\bash.exe"" --login -i",
+            PaneCommandPolicy.DisplayCommand(
+                @"direct:""C:\Program Files\Vendor\bin\bash.exe"" --login -i"));
+
+        // Everything that is not the marker is left as written: a command
+        // that legitimately starts with the word, and a plain shell string.
+        Assert.Equal("directives.txt", PaneCommandPolicy.DisplayCommand("directives.txt"));
+        Assert.Equal("pwsh.exe -NoLogo", PaneCommandPolicy.DisplayCommand("pwsh.exe -NoLogo"));
+        Assert.Equal("", PaneCommandPolicy.DisplayCommand(null));
+    }
+
+    [Theory]
+    [InlineData(true, "tool.exe a b", "direct:tool.exe a b")]
+    [InlineData(true, "direct:tool.exe a b", "direct:tool.exe a b")]
+    [InlineData(false, "direct:tool.exe a b", "direct:tool.exe a b")]
+    [InlineData(false, "tool.exe a b", "tool.exe a b")]
+    public void SurfaceCommand_CarriesTheArgvMarkerExactlyOnce(bool isArgv, string command, string want)
+    {
+        // The second row is `-e direct:tool.exe a b`: the command as typed
+        // already carries the marker. The surface strips exactly one, so a
+        // second would be split as part of argv[0] and the pane would die
+        // on launch trying to run a program named "direct:tool.exe". The
+        // last two rows are the shell path, where the text is not touched.
+        var pane = PaneCommandPolicy.ApplyLaunchCommand(
+            DefaultProfile(), command, isArgv, workingDirectory: null);
+
+        Assert.Equal(isArgv, pane!.CommandIsArgv);
+        Assert.Equal(want, PaneCommandPolicy.SurfaceCommand(pane));
+    }
 }

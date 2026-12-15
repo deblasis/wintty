@@ -135,7 +135,7 @@ internal sealed partial class ProfilesPage : Page
                 if (_cardsByProfileId.TryGetValue(profile.Id, out var card))
                 {
                     card.Header = profile.Name;
-                    card.Description = profile.Command;
+                    card.Description = PaneCommandPolicy.DisplayCommand(profile.Command);
                     if (FindToggle(card) is ToggleSwitch toggle && toggle.IsOn != isHidden)
                         toggle.IsOn = isHidden;
                     if (FindTracksToggle(card) is ToggleSwitch tracks
@@ -218,7 +218,7 @@ internal sealed partial class ProfilesPage : Page
         return new SettingsCard
         {
             Header = profile.Name,
-            Description = profile.Command,
+            Description = PaneCommandPolicy.DisplayCommand(profile.Command),
             Control = panel,
         };
     }

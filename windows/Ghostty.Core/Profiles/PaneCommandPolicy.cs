@@ -196,18 +196,36 @@ public static class PaneCommandPolicy
     /// directly.
     /// </summary>
     /// <remarks>
-    /// The prefix is read in band, so a profile whose command line itself
-    /// begins with <c>direct:</c> is also run as an argv, split by the
-    /// Windows rules, rather than as a shell string. That matches what
-    /// <c>direct:</c> means in the config, and it is the safe direction:
-    /// the command never reaches <c>cmd.exe</c>.
+    /// The prefix is read in band: the surface strips exactly one and
+    /// splits what follows by the Windows rules. An argv whose text already
+    /// begins with it (<c>-e direct:tool.exe</c>, as the user typed it) is
+    /// therefore passed through unchanged, because a second prefix would
+    /// survive the strip and be split as part of argv[0].
     /// </remarks>
     public static string SurfaceCommand(ProfileSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         return snapshot.CommandIsArgv
+                 && !snapshot.ResolvedCommand.StartsWith(SurfaceArgvPrefix, StringComparison.Ordinal)
             ? SurfaceArgvPrefix + snapshot.ResolvedCommand
             : snapshot.ResolvedCommand;
+    }
+
+    /// <summary>
+    /// A command as a person should read it: the in-band argv marker removed,
+    /// because it is how the command travels rather than part of what runs.
+    /// </summary>
+    /// <remarks>
+    /// Display only. Launch paths must hand the string over as
+    /// <see cref="SurfaceCommand"/> built it: without the marker an argv
+    /// holding a cmd.exe metacharacter reaches <c>cmd.exe</c>.
+    /// </remarks>
+    public static string DisplayCommand(string? command)
+    {
+        if (command is null) return "";
+        return command.StartsWith(SurfaceArgvPrefix, StringComparison.Ordinal)
+            ? command[SurfaceArgvPrefix.Length..]
+            : command;
     }
 
     /// <summary>

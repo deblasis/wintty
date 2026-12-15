@@ -92,9 +92,7 @@ public static class NotificationPolicy
         // SurfaceCommand leads an argv with the in-band marker libghostty
         // consumes; the program is the first token of what follows it,
         // not the marker itself.
-        var text = command.StartsWith(PaneCommandPolicy.SurfaceArgvPrefix, StringComparison.Ordinal)
-            ? command[PaneCommandPolicy.SurfaceArgvPrefix.Length..]
-            : command;
+        var text = PaneCommandPolicy.DisplayCommand(command);
 
         var basename = ProfileOrderResolver.CommandBasename(text);
         if (basename is null) return "The shell";
