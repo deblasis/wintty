@@ -12,6 +12,36 @@ public enum RegistryHive
 }
 
 /// <summary>
+/// Which registry view a read targets. On 64-bit Windows, HKLM\SOFTWARE has
+/// two views, 64-bit and 32-bit (WOW6432Node), and a process sees only its
+/// own bitness unless it asks. An installer picks its view by the install's
+/// architecture, so an x86 installer writes an all-users key to HKLM's 32-bit
+/// view, which a 64-bit process does not see by default. A reader that never
+/// asks for that view cannot tell such an install from a missing one.
+///
+/// This is not true of every hive. HKCU\SOFTWARE is shared between the views
+/// (Microsoft, "Shared and Redirected Registry Keys"): a value there is
+/// visible from either, so asking for a view under HKCU is harmless but
+/// redundant. WindowsRegistryReaderTests pins that by measurement.
+///
+/// Named "Bitness", not "View", on purpose: Ghostty.Core does not reference
+/// Microsoft.Win32.Registry, and a type with the same name here would make
+/// every use inside the production reader ambiguous.
+/// </summary>
+public enum RegistryBitness
+{
+    /// <summary>The process's own view: what every probe read before this
+    /// enum existed, and still the default.</summary>
+    Default,
+
+    /// <summary>The 64-bit view, from a process of either bitness.</summary>
+    Bitness64,
+
+    /// <summary>The 32-bit view, from a process of either bitness.</summary>
+    Bitness32,
+}
+
+/// <summary>
 /// Read-only registry access. Probes never write. Production wrapper
 /// uses Microsoft.Win32.Registry; tests use FakeRegistryReader.
 /// </summary>
@@ -19,4 +49,9 @@ public interface IRegistryReader
 {
     string? ReadString(RegistryHive hive, string keyPath, string valueName);
     bool KeyExists(RegistryHive hive, string keyPath);
+
+    /// <summary>
+    /// <see cref="ReadString"/> against a specific registry view.
+    /// </summary>
+    string? ReadString(RegistryHive hive, string keyPath, string valueName, RegistryBitness view);
 }
