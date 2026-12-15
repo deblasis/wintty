@@ -142,6 +142,18 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * body `?` is this query.
    */
   GHOSTTY_OSC_COMMAND_FONT_WINDOW_SIZE = 36,
+  /**
+   * kitty's colour stack push (OSC 30001). No payload: the sequence itself
+   * saves the current dynamic colours and the whole ANSI table.
+   */
+  GHOSTTY_OSC_COMMAND_KITTY_COLOR_STACK_PUSH = 37,
+
+  /**
+   * kitty's colour stack pop (OSC 30101). No payload: restores the most
+   * recently pushed colours. The same stack XTPUSHCOLORS uses.
+   */
+  GHOSTTY_OSC_COMMAND_KITTY_COLOR_STACK_POP = 38,
+
   GHOSTTY_OSC_COMMAND_TYPE_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyOscCommandType;
 
