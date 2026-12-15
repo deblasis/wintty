@@ -877,18 +877,22 @@ internal sealed partial class PaneHost : UserControl, IPaneHost
     /// becomes the active leaf. <paramref name="snapshot"/> (when
     /// non-null) is stored on the new <see cref="LeafPane"/>.
     ///
-    /// <c>target: null</c> is the point, not a default. The chord, New Pane
-    /// and the seam's untargeted form name no pane, and their dispatch is
-    /// asynchronous -- a keybind reaches the router through the host's
-    /// dispatcher turn (<c>GhosttyHost.DispatchPaneAction</c>), a palette
-    /// command through one of its own -- so no caller here can know which
-    /// leaf will be active when the action runs. Reading <c>_activeLeaf</c>
-    /// at this line and naming it would answer with the leaf active NOW,
-    /// and during a soft close's fade that is the leaf the settle at the
-    /// head of the split is about to remove; the vanished-target guard
-    /// would then throw on a UI event path. Null defers the read to the
-    /// split, after that settle: the chord divides whatever is active when
-    /// it runs.
+    /// <c>target: null</c> is the point, not a default. The chord and the
+    /// palette's Split commands name no pane and hop a dispatcher turn -- a
+    /// keybind reaches the router through <c>GhosttyHost.DispatchPaneAction</c>,
+    /// a palette command through a <c>TryEnqueue</c> of its own -- so
+    /// neither can know which leaf will be active when the action runs.
+    /// New Pane does not hop: the new-tab button's click and a palette
+    /// profile row, each with Alt held, reach this overload through
+    /// <c>MainWindow.OpenProfile</c> / <c>OpenDefaultProfile</c> on the
+    /// click or Enter turn itself, where the active leaf can still be the
+    /// one a standing settle is about to remove, so naming it here would be
+    /// just as wrong. And reading <c>_activeLeaf</c> at this line would
+    /// answer with the leaf active NOW; during a soft close's fade that is
+    /// the leaf the settle at the head of the split is about to remove, and
+    /// the vanished-target guard would then throw on a UI event path. Null
+    /// defers the read to the split, after that settle: the split divides
+    /// whatever is active when it runs.
     /// </summary>
     public void Split(PaneOrientation orientation, ProfileSnapshot? snapshot)
         => Split(orientation, snapshot, target: null);
