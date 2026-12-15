@@ -1560,165 +1560,6 @@ pub const Surface = struct {
         }
     }
 
-    /// What becomes of text that arrives while a key is buffered on Windows:
-    /// the way a WM_CHAR follows its WM_KEYDOWN.
-    const AttachOutcome = union(enum) {
-        /// Dispatch this key, the text joined to it. The text points into
-        /// `pending_key_text`, so it lives as long as the dispatch does.
-        dispatch: App.KeyEvent,
-        /// The key was already dispatched and this is its own late
-        /// character: drop it, so the key is not delivered twice.
-        drop_own,
-        /// The text is not the buffered key's: it takes the paste path.
-        paste,
-    };
-
-    /// Join `text` to the key buffered for it, or decide that the text is
-    /// not the key's. `buffer` is the surface's `pending_key_text`: the
-    /// returned text points into it, so it must outlive the dispatch.
-    /// Pure in its inputs, so the sequence can be tested without a Surface.
-    /// Windows only; elsewhere `pending_key` is void and this is never called.
-    fn attachPendingKeyText(pending: PendingKey, text: []const u8, buffer: []u8) AttachOutcome {
-        // A key dispatched without waiting for text can still
-        // produce a character on a host that delivers one after
-        // all. Drop exactly that key's character so it is not
-        // delivered twice; any other text (an IME commit, text a
-        // harness sent) belongs on the text path.
-        if (pending.dispatched) {
-            const own = input.key_encode.windowsKeyOwnText(
-                pending.event.keycode,
-                text,
-            );
-            return if (own) .drop_own else .paste;
-        }
-
-        // Don't attach C0 control characters: WM_CHAR delivers
-        // the raw byte (e.g. 0x03 for Ctrl+C) but the key encoder
-        // wants the printable character. Mirrors GTK — except
-        // plain Ctrl+letter, which is recovered below: the
-        // recovered letter is the layout's own translation for
-        // Latin-alphabet layouts, so the letter it encodes is
-        // authoritative and the encoders then follow the active
-        // layout. A layout whose unshifted key types a non-ASCII
-        // letter keeps the logical-key fallback.
-        const is_c0 = text.len == 1 and (text[0] < 0x20 or text[0] == 0x7f);
-
-        var event = pending.event;
-
-        if (!is_c0) {
-            const copy_len: usize = @min(text.len, buffer.len - 1);
-
-            // Buffer lives outside the optional so the text
-            // survives setting pending_key to null (Zig poisons
-            // optional payloads in debug builds).
-            @memcpy(buffer[0..copy_len], text[0..copy_len]);
-            buffer[copy_len] = 0;
-
-            event.text = buffer[0..copy_len :0];
-
-            // The text is the translation of this key, so the
-            // mods the KeyDown carried to produce it were
-            // consumed, not held as binding modifiers. Windows
-            // reports no consumed-modifier set to read (GTK reads
-            // xkb's, macOS derives one from the translation
-            // modifiers), so it is derived here, where the text
-            // proves it: see windowsConsumedModsForText.
-            event.consumed_mods = input.key_encode.windowsConsumedModsForText(
-                event.mods,
-                event.consumed_mods,
-            );
-        } else if (input.key_encode.windowsCtrlLetter(
-            event.keycode,
-            event.unshifted_codepoint,
-            text,
-            event.mods,
-        )) |letter| {
-            // Buffer lives outside the optional so the text
-            // survives setting pending_key to null, as above.
-            buffer[0] = @intCast(letter);
-            buffer[1] = 0;
-            event.text = buffer[0..1 :0];
-            event.unshifted_codepoint = letter;
-        }
-
-        return .{ .dispatch = event };
-    }
-
-    test "attachPendingKeyText: a plain key's text joins its buffered press" {
-        // The seam's sequence, as the app runs it: the key I pressed with no
-        // text, then "i" as the character it produces.
-        var buffer: [128]u8 = @splat(0);
-        const pending = PendingKey{ .event = .{
-            .action = .press,
-            .mods = .{},
-            .consumed_mods = .{},
-            .keycode = 0x17, // MapVirtualKey's scancode for I on a US layout
-            .text = null,
-            .unshifted_codepoint = 'i',
-            .composing = false,
-        } };
-
-        const outcome = attachPendingKeyText(pending, "i", &buffer);
-        try std.testing.expect(outcome == .dispatch);
-        try std.testing.expectEqualStrings("i", outcome.dispatch.text.?);
-        try std.testing.expectEqual(@as(u21, 'i'), outcome.dispatch.unshifted_codepoint);
-        try std.testing.expectEqual(@as(u8, 0), buffer[1]);
-    }
-
-    test "attachPendingKeyText: a ctrl chord's control byte recovers the letter" {
-        // Ctrl+I arrives as the key I with ctrl held, then the C0 byte 0x09.
-        var buffer: [128]u8 = @splat(0);
-        const pending = PendingKey{ .event = .{
-            .action = .press,
-            .mods = .{ .ctrl = true },
-            .consumed_mods = .{},
-            .keycode = 0x17,
-            .text = null,
-            .unshifted_codepoint = 'i',
-            .composing = false,
-        } };
-
-        const outcome = attachPendingKeyText(pending, "\x09", &buffer);
-        try std.testing.expect(outcome == .dispatch);
-        try std.testing.expectEqualStrings("i", outcome.dispatch.text.?);
-        try std.testing.expectEqual(@as(u21, 'i'), outcome.dispatch.unshifted_codepoint);
-    }
-
-    test "attachPendingKeyText: a control byte that recovers no letter dispatches the key alone" {
-        // The original fall-through: Enter with a carriage return recovers no
-        // letter, so the buffered key is dispatched exactly as it was.
-        var buffer: [128]u8 = @splat(0);
-        const pending = PendingKey{ .event = .{
-            .action = .press,
-            .mods = .{},
-            .consumed_mods = .{},
-            .keycode = 0x1C, // Enter
-            .text = null,
-            .unshifted_codepoint = 0,
-            .composing = false,
-        } };
-
-        const outcome = attachPendingKeyText(pending, "\x0d", &buffer);
-        try std.testing.expect(outcome == .dispatch);
-        try std.testing.expect(outcome.dispatch.text == null);
-    }
-
-    test "attachPendingKeyText: a dispatched key's own late character is dropped, other text is not" {
-        var buffer: [128]u8 = @splat(0);
-        const escape = PendingKey{ .event = .{
-            .action = .press,
-            .mods = .{},
-            .consumed_mods = .{},
-            .keycode = 0x01, // Escape
-            .text = null,
-            .unshifted_codepoint = 0,
-            .composing = false,
-        }, .dispatched = true };
-
-        try std.testing.expect(attachPendingKeyText(escape, "\x1b", &buffer) == .drop_own);
-        try std.testing.expect(attachPendingKeyText(escape, "x", &buffer) == .paste);
-    }
-
     /// Paste explicit text into the surface as if it came from the
     /// clipboard, regardless of the actual clipboard contents. Unlike
     /// textCallback, this honors paste protection: unsafe text routes
@@ -3769,16 +3610,74 @@ pub const CAPI = struct {
         // stays dormant for the next input to retry.
         if (!surface.core_surface.io.wakeIfDormant()) return;
         if (comptime builtin.target.os.tag == .windows) {
-            if (surface.pending_key) |pending| {
-                // The buffered key is spent by this text whatever it decides.
-                surface.pending_key = null;
-                switch (Surface.attachPendingKeyText(pending, ptr[0..len], &surface.pending_key_text)) {
-                    .dispatch => |event| {
-                        _ = surface.dispatchKey(event);
-                        return;
-                    },
-                    .drop_own => return,
-                    .paste => {},
+            if (surface.pending_key) |*pending| {
+                const text = ptr[0..len];
+
+                // A key dispatched without waiting for text can still
+                // produce a character on a host that delivers one after
+                // all. Drop exactly that key's character so it is not
+                // delivered twice; any other text (an IME commit, text a
+                // harness sent) belongs on the text path below.
+                if (pending.dispatched) {
+                    const own = input.key_encode.windowsKeyOwnText(
+                        pending.event.keycode,
+                        text,
+                    );
+                    surface.pending_key = null;
+                    if (own) return;
+                } else {
+                    // Don't attach C0 control characters: WM_CHAR delivers
+                    // the raw byte (e.g. 0x03 for Ctrl+C) but the key encoder
+                    // wants the printable character. Mirrors GTK — except
+                    // plain Ctrl+letter, which is recovered below: the
+                    // recovered letter is the layout's own translation for
+                    // Latin-alphabet layouts, so the letter it encodes is
+                    // authoritative and the encoders then follow the active
+                    // layout. A layout whose unshifted key types a non-ASCII
+                    // letter keeps the logical-key fallback.
+                    const is_c0 = text.len == 1 and (text[0] < 0x20 or text[0] == 0x7f);
+
+                    var event = pending.event;
+
+                    if (!is_c0) {
+                        const copy_len: usize = @min(text.len, surface.pending_key_text.len - 1);
+
+                        // Buffer lives outside the optional so the text
+                        // survives setting pending_key to null (Zig poisons
+                        // optional payloads in debug builds).
+                        @memcpy(surface.pending_key_text[0..copy_len], text[0..copy_len]);
+                        surface.pending_key_text[copy_len] = 0;
+
+                        event.text = surface.pending_key_text[0..copy_len :0];
+
+                        // The text is the translation of this key, so the
+                        // mods the KeyDown carried to produce it were
+                        // consumed, not held as binding modifiers. Windows
+                        // reports no consumed-modifier set to read (GTK reads
+                        // xkb's, macOS derives one from the translation
+                        // modifiers), so it is derived here, where the text
+                        // proves it: see windowsConsumedModsForText.
+                        event.consumed_mods = input.key_encode.windowsConsumedModsForText(
+                            event.mods,
+                            event.consumed_mods,
+                        );
+                    } else if (input.key_encode.windowsCtrlLetter(
+                        event.keycode,
+                        event.unshifted_codepoint,
+                        text,
+                        event.mods,
+                    )) |letter| {
+                        // Buffer lives outside the optional so the text
+                        // survives setting pending_key to null, as above.
+                        surface.pending_key_text[0] = @intCast(letter);
+                        surface.pending_key_text[1] = 0;
+                        event.text = surface.pending_key_text[0..1 :0];
+                        event.unshifted_codepoint = letter;
+                    }
+
+                    surface.pending_key = null;
+                    _ = surface.dispatchKey(event);
+                    return;
                 }
             }
         }
