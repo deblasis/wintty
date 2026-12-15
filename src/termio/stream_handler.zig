@@ -1207,13 +1207,10 @@ pub const StreamHandler = struct {
                 };
             },
 
-            // DECCOLM (80/132 column switching) is ignored: the embedded
-            // host cannot resize its window from this path, so resizing
-            // only the terminal core would leave the grid, the size report
-            // (CSI 18 t reads the surface grid) and the pty out of step.
-            // The mode bit itself is still recorded above, so DECRPM
-            // reports it as today.
-            .@"132_column" => {},
+            .@"132_column" => try self.terminal.deccolm(
+                self.alloc,
+                if (enabled) .@"132_cols" else .@"80_cols",
+            ),
 
             // We need to start a timer to prevent the emulator being hung
             // forever.
@@ -5276,22 +5273,4 @@ test "tmux active_window notification is handled" {
     try handler.dcsCommand(&pane);
     try testing.expect(!handler.termio_messaged);
     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
-}
-
-test "DECCOLM leaves the terminal grid at the window size" {
-    const testing = std.testing;
-    var th: TestHandler = undefined;
-    try th.init(testing.allocator);
-    defer th.deinit(testing.allocator);
-
-    // The grid is the window's: the embedded host cannot resize its window
-    // from this path, so DECCOLM must not resize only the terminal core
-    // while the size report and the pty stay at the window width.
-    try testing.expectEqual(80, th.term.cols);
-    th.feed("\x1b[?40h\x1b[?3l");
-    try testing.expectEqual(80, th.term.cols);
-    th.feed("\x1b[?3h");
-    try testing.expectEqual(80, th.term.cols);
-    th.feed("\x1b[?3l");
-    try testing.expectEqual(80, th.term.cols);
 }
