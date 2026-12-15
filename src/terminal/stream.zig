@@ -2727,6 +2727,16 @@ pub fn Stream(comptime H: type) type {
                             break :decrqm;
                         }
 
+                        // XTPUSHSGR - Push SGR. xterm's alias for CSI Pm # {,
+                        // "used to work around language limitations of C#". The
+                        // parameters name the attributes the matching pop restores.
+                        if (input.intermediates.len == 1 and
+                            input.intermediates[0] == '#')
+                        {
+                            self.handler.vt(.push_sgr, csi.SgrMask.fromPushParams(input.params));
+                            break :decrqm;
+                        }
+
                         const ansi_mode = ansi: {
                             switch (input.intermediates.len) {
                                 1 => if (input.intermediates[0] == '$') break :ansi true,
@@ -2817,7 +2827,11 @@ pub fn Stream(comptime H: type) type {
                             }
                         },
 
+                        // XTPOPSGR - Pop SGR. xterm's alias for CSI # },
+                        // "used to work around language limitations of C#".
+                        '#' => self.handler.vt(.pop_sgr, {}),
                         // XTVERSION
+
                         '>' => self.handler.vt(.xtversion, {}),
                         else => {
                             log.warn(

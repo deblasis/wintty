@@ -8902,3 +8902,29 @@ test "XTPUSHSGR parameters limit what the pop restores" {
     s.nextSlice("\x1b[0m\x1b[1m\x1b[#}");
     try testing.expect(penAttribute(&t, 1));
 }
+
+test "XTPUSHSGR and XTPOPSGR answer xterm's aliases, CSI Pm # p and CSI # q" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // xterm documents CSI Pm # p and CSI # q as aliases for CSI Pm # { and
+    // CSI # }, "used to work around language limitations of C#". They push
+    // and pop the same stack: bold pushed through one form comes back through
+    // the other.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[1#p\x1b[0m");
+    try testing.expect(!penAttribute(&t, 1));
+    s.nextSlice("\x1b[#}");
+    try testing.expect(penAttribute(&t, 1));
+
+    s.nextSlice("\x1b[0m\x1b[3m\x1b[#{\x1b[0m");
+    try testing.expect(!penAttribute(&t, 3));
+    s.nextSlice("\x1b[#q");
+    try testing.expect(penAttribute(&t, 3));
+
+    // The bare aliases, with no parameter, name every attribute.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[3m\x1b[#p\x1b[0m");
+    s.nextSlice("\x1b[#q");
+    try testing.expect(penAttribute(&t, 1) and penAttribute(&t, 3));
+}
