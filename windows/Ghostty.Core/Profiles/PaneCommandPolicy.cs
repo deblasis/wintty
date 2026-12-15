@@ -211,6 +211,23 @@ public static class PaneCommandPolicy
     }
 
     /// <summary>
+    /// A command as a person should read it: the in-band argv marker removed,
+    /// because it is how the command travels rather than part of what runs.
+    /// </summary>
+    /// <remarks>
+    /// Display only. Launch paths must hand the string over as
+    /// <see cref="SurfaceCommand"/> built it: without the marker an argv
+    /// holding a cmd.exe metacharacter reaches <c>cmd.exe</c>.
+    /// </remarks>
+    public static string DisplayCommand(string? command)
+    {
+        if (command is null) return "";
+        return command.StartsWith(SurfaceArgvPrefix, StringComparison.Ordinal)
+            ? command[SurfaceArgvPrefix.Length..]
+            : command;
+    }
+
+    /// <summary>
     /// Whether the pane running <paramref name="snapshot"/> closes when its
     /// command exits 0 (and stays open on any other exit): true for a
     /// one-off launch command (<c>-e</c>, <c>initial-command</c>), as Windows

@@ -170,10 +170,15 @@ public static class ProfileOrderResolver
     internal static string? CommandBasename(string? command)
     {
         if (string.IsNullOrWhiteSpace(command)) return null;
+        // An argv travels behind libghostty's in-band "direct:" marker (a
+        // discovered profile's command, a saved surface's). The marker says
+        // how the command travels; it is not part of argv[0], and leaving it
+        // on makes the first token `direct:"C:\Program` for a quoted path.
+        var text = PaneCommandPolicy.DisplayCommand(command);
         // Strip leading whitespace + outer quotes; take the first token.
         // Tokens after the first are intentionally ignored: the basename
         // of argv[0] is what runs as the foreground process at exec time.
-        var trimmed = command.TrimStart();
+        var trimmed = text.TrimStart();
         string first;
         if (trimmed.StartsWith('"'))
         {

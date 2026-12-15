@@ -154,6 +154,18 @@ public class TabTooltipTests
     }
 
     [Fact]
+    public void TheIconTooltip_NamesTheShell_ForADirectArgvCommand()
+    {
+        // A discovered profile whose command is an argv carries it behind
+        // libghostty's in-band marker. The marker is transport, not
+        // argv[0]: the tooltip must still name Bash above the profile.
+        var tab = new TabModel(new FakePaneHost());
+        tab.AttachProfileSnapshot(Profile(
+            "Vendor", @"direct:""C:\Program Files\Vendor\bin\bash.exe"" --login -i"));
+        Assert.Equal("Bash\nVendor", tab.TabIcon.TooltipText);
+    }
+
+    [Fact]
     public void TheIconTooltip_KeepsTheProfileName_WhenTheCommandIsNotAShell()
     {
         // MSYS2 launches through winpty; the first token names a pty

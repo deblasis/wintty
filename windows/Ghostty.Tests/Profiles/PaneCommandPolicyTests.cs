@@ -322,4 +322,24 @@ public sealed class PaneCommandPolicyTests
         Assert.False(PaneCommandPolicy.ClosesOnCleanExit(
             PaneCommandPolicy.ImplicitDefault(null, Nu, defaultProfileSet: false)));
     }
+
+    // ---- the argv marker is transport, not part of the command -------------
+
+    [Fact]
+    public void DisplayCommand_RemovesOnlyTheArgvMarker()
+    {
+        // A discovered profile's command may be an argv (its own text starts
+        // with the marker, so the surface runs it directly). Settings shows
+        // the command, and the marker is not part of it.
+        Assert.Equal(
+            @"""C:\Program Files\Vendor\bin\bash.exe"" --login -i",
+            PaneCommandPolicy.DisplayCommand(
+                @"direct:""C:\Program Files\Vendor\bin\bash.exe"" --login -i"));
+
+        // Everything that is not the marker is left as written: a command
+        // that legitimately starts with the word, and a plain shell string.
+        Assert.Equal("directives.txt", PaneCommandPolicy.DisplayCommand("directives.txt"));
+        Assert.Equal("pwsh.exe -NoLogo", PaneCommandPolicy.DisplayCommand("pwsh.exe -NoLogo"));
+        Assert.Equal("", PaneCommandPolicy.DisplayCommand(null));
+    }
 }
