@@ -51,4 +51,8 @@ test {
     std.testing.log_level = std.log.Level.err;
     _ = entrypoint;
     _ = @import("quirks_memset.zig");
+    // The key-text attach path (ghostty_surface_text) lives in
+    // apprt/embedded.zig, which the root reaches only as a platform value.
+    // Its tests need naming here, or they never compile in.
+    _ = @import("apprt/embedded.zig");
 }
