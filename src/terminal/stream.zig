@@ -225,6 +225,11 @@ pub const Action = union(Key) {
     /// DECRARA (CSI Pt ; Pl ; Pb ; Pr ; Pm $ t): reverse the attributes
     /// of a rectangle.
     reverse_rectangle_attributes: RectangleAttributes,
+    /// XTPUSHSGR (CSI Pm # {): push the cursor's rendition, limited to the
+    /// attributes the parameters name, onto the SGR stack.
+    push_sgr: csi.SgrMask,
+    /// XTPOPSGR (CSI # }): pop the SGR stack.
+    pop_sgr,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -356,6 +361,8 @@ pub const Action = union(Key) {
             "copy_rectangle",
             "change_rectangle_attributes",
             "reverse_rectangle_attributes",
+            "push_sgr",
+            "pop_sgr",
         },
     );
 
@@ -383,6 +390,8 @@ pub const Action = union(Key) {
         assert(@intFromEnum(Key.copy_rectangle) == 124);
         assert(@intFromEnum(Key.change_rectangle_attributes) == 125);
         assert(@intFromEnum(Key.reverse_rectangle_attributes) == 126);
+        assert(@intFromEnum(Key.push_sgr) == 127);
+        assert(@intFromEnum(Key.pop_sgr) == 128);
     }
 
     /// C ABI functions.
@@ -2842,7 +2851,7 @@ pub fn Stream(comptime H: type) type {
                             // DECCARA - Change Attributes in Rectangular Area.
                             '$' => {
                                 self.handler.vt(.change_rectangle_attributes, .{
-                                    .rectangle = .fromParams(input.params, 0),
+                                    .rectangle = streampkg.Action.Rectangle.fromParams(input.params, 0),
                                     .attributes = if (input.params.len > 4)
                                         input.params[4..]
                                     else
@@ -3023,7 +3032,7 @@ pub fn Stream(comptime H: type) type {
                         // DECRARA - Reverse Attributes in Rectangular Area.
                         '$' => {
                             self.handler.vt(.reverse_rectangle_attributes, .{
-                                .rectangle = .fromParams(input.params, 0),
+                                .rectangle = streampkg.Action.Rectangle.fromParams(input.params, 0),
                                 .attributes = if (input.params.len > 4)
                                     input.params[4..]
                                 else
@@ -3155,7 +3164,7 @@ pub fn Stream(comptime H: type) type {
                                 return;
                             }
                             self.handler.vt(.copy_rectangle, .{
-                                .source = .fromParams(input.params, 0),
+                                .source = streampkg.Action.Rectangle.fromParams(input.params, 0),
                                 .target_top = csiParam(input.params, 5),
                                 .target_left = csiParam(input.params, 6),
                             });
@@ -3188,7 +3197,7 @@ pub fn Stream(comptime H: type) type {
                             }
                             self.handler.vt(.fill_rectangle, .{
                                 .character = csiParam(input.params, 0),
-                                .rectangle = .fromParams(input.params, 1),
+                                .rectangle = streampkg.Action.Rectangle.fromParams(input.params, 1),
                             });
                         },
                         else => log.warn("ignoring unimplemented CSI x: {f}", .{input}),
@@ -3205,7 +3214,7 @@ pub fn Stream(comptime H: type) type {
                                 log.warn("invalid DECERA command: {f}", .{input});
                                 return;
                             }
-                            self.handler.vt(.erase_rectangle, .fromParams(input.params, 0));
+                            self.handler.vt(.erase_rectangle, streampkg.Action.Rectangle.fromParams(input.params, 0));
                         },
                         else => log.warn("ignoring unimplemented CSI z: {f}", .{input}),
                     },
@@ -3223,9 +3232,12 @@ pub fn Stream(comptime H: type) type {
                             }
                             self.handler.vt(
                                 .selective_erase_rectangle,
-                                .fromParams(input.params, 0),
+                                streampkg.Action.Rectangle.fromParams(input.params, 0),
                             );
                         },
+                        // XTPUSHSGR - Push SGR. The parameters name the
+                        // attributes the matching pop may restore.
+                        '#' => self.handler.vt(.push_sgr, csi.SgrMask.fromPushParams(input.params)),
                         else => log.warn("ignoring unimplemented CSI {{: {f}", .{input}),
                     },
                     else => log.warn("ignoring unimplemented CSI {{: {f}", .{input}),
@@ -3299,6 +3311,12 @@ pub fn Stream(comptime H: type) type {
                                     break :decsasd;
                                 },
                             });
+                            break :decsasd;
+                        },
+
+                        // XTPOPSGR - Pop SGR. It takes no parameters.
+                        '#' => {
+                            self.handler.vt(.pop_sgr, {});
                             break :decsasd;
                         },
 

@@ -81,6 +81,9 @@ title: std.ArrayList(u8),
 /// The color state for this terminal.
 colors: Colors,
 
+/// xterm's SGR stack: the rendition XTPUSHSGR saves and XTPOPSGR restores.
+saved_sgr: SgrStack = .{},
+
 /// xterm's palette stack: the colours XTPUSHCOLORS saves and
 /// XTPOPCOLORS restores.
 saved_colors: ColorStack = .{},
@@ -294,6 +297,66 @@ pub const ColorStack = struct {
     }
 };
 
+/// The SGR stack XTPUSHSGR (`CSI Pm # {`) pushes and XTPOPSGR (`CSI # }`)
+/// pops. Each entry is the cursor's rendition at push time plus the mask
+/// of the attributes the pop may restore, so a push that names bold only
+/// brings bold back and leaves everything set since alone. xterm keeps
+/// ten (its `MAX_SAVED_SGR`), as its colour stack does.
+pub const SgrStack = struct {
+    pub const max: usize = 10;
+
+    /// The attributes a push names; `csi.SgrMask` is the one definition,
+    /// so the parser's payload and the stack cannot drift apart.
+    pub const Mask = csi.SgrMask;
+
+    pub const Entry = struct {
+        style: style.Style,
+        mask: Mask,
+    };
+
+    entries: [max]Entry = undefined,
+    stored: [max]bool = @splat(false),
+    used: u8 = 0,
+    /// The highest number of entries ever used.
+    last: u8 = 0,
+
+    /// XTPUSHSGR: save the cursor's rendition under the mask.
+    pub fn push(self: *SgrStack, pen: style.Style, mask: Mask) void {
+        if (self.used < max) {
+            self.entries[self.used] = .{ .style = pen, .mask = mask };
+            self.stored[self.used] = true;
+        }
+        self.used += 1;
+        self.last = @max(self.last, self.used);
+    }
+
+    /// XTPOPSGR: the top entry's rendition over the current one, taking
+    /// only its masked attributes. Null when nothing is pushed, or when the
+    /// entry was a push past the bound that stored nothing.
+    pub fn pop(self: *SgrStack, current: style.Style) ?style.Style {
+        if (self.used == 0) return null;
+        self.used -= 1;
+        if (self.used >= max or !self.stored[self.used]) return null;
+        self.stored[self.used] = false;
+        const entry = self.entries[self.used];
+        var result = current;
+        const cf = &result.flags;
+        const sf = entry.style.flags;
+        if (entry.mask.bold) cf.bold = sf.bold;
+        if (entry.mask.faint) cf.faint = sf.faint;
+        if (entry.mask.italic) cf.italic = sf.italic;
+        if (entry.mask.underline) cf.underline = sf.underline;
+        if (entry.mask.blink) cf.blink = sf.blink;
+        if (entry.mask.inverse) cf.inverse = sf.inverse;
+        if (entry.mask.invisible) cf.invisible = sf.invisible;
+        if (entry.mask.strikethrough) cf.strikethrough = sf.strikethrough;
+        if (entry.mask.double_underline) cf.underline = sf.underline;
+        if (entry.mask.foreground) result.fg_color = entry.style.fg_color;
+        if (entry.mask.background) result.bg_color = entry.style.bg_color;
+        return result;
+    }
+};
+
 /// Returns the current color for an xterm OSC color target.
 ///
 /// A target without a color returns null, which the report paths turn
@@ -353,6 +416,27 @@ pub fn popColors(self: *Terminal, value: u16) bool {
 /// XTREPORTCOLORS: the two numbers its reply carries.
 pub fn reportColors(self: *const Terminal) ColorStack.Report {
     return .{ .used = self.saved_colors.used, .last = self.saved_colors.last };
+}
+
+/// XTPUSHSGR: save the cursor's rendition, limited to the attributes `mask`
+/// names, onto the SGR stack.
+pub fn pushSgr(self: *Terminal, mask: SgrStack.Mask) void {
+    self.saved_sgr.push(self.screens.active.cursor.style, mask);
+}
+
+/// XTPOPSGR: restore the rendition the last push saved, and pop it. A pop
+/// with nothing pushed leaves the pen as it is.
+pub fn popSgr(self: *Terminal) !void {
+    const restored = self.saved_sgr.pop(self.screens.active.cursor.style) orelse return;
+    const screen: *Screen = self.screens.active;
+    const old_style = screen.cursor.style;
+    screen.cursor.style = restored;
+    screen.manualStyleUpdate() catch |err| {
+        log.warn("popSgr error updating style err={}", .{err});
+        screen.cursor.style = old_style;
+        screen.manualStyleUpdate() catch unreachable;
+        return err;
+    };
 }
 
 test "XTPUSHCOLORS and XTPOPCOLORS save and restore the colours the screen draws with" {

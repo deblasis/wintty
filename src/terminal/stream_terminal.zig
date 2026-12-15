@@ -701,6 +701,8 @@ pub const Handler = struct {
             .selective_erase_rectangle => self.terminal.eraseRectangle(value, true),
             .copy_rectangle => try self.terminal.copyRectangle(value),
             .change_rectangle_attributes => try self.terminal.changeRectangleAttributes(value, false),
+            .push_sgr => self.terminal.pushSgr(value),
+            .pop_sgr => try self.terminal.popSgr(),
             .reverse_rectangle_attributes => try self.terminal.changeRectangleAttributes(value, true),
             .push_colors => self.terminal.pushColors(value),
             .pop_colors => _ = self.terminal.popColors(value),
@@ -8816,4 +8818,87 @@ test "DEC editing: DECSACE selects the extent DECCARA applies over" {
     try testing.expect(screenInverse(&t, 0, 1));
     try testing.expect(screenInverse(&t, 2, 1));
     try testing.expect(!screenInverse(&t, 3, 1));
+}
+
+/// Whether the cursor's pen carries an SGR attribute, by the code the
+/// attribute is set with (1 bold, 2 faint, 3 italic, 4 underline, 5 blink,
+/// 7 inverse, 8 invisible, 9 strikethrough).
+fn penAttribute(t: *Terminal, code: u8) bool {
+    const flags = t.screens.active.cursor.style.flags;
+    return switch (code) {
+        1 => flags.bold,
+        2 => flags.faint,
+        3 => flags.italic,
+        4 => flags.underline != .none,
+        5 => flags.blink,
+        7 => flags.inverse,
+        8 => flags.invisible,
+        9 => flags.strikethrough,
+        else => false,
+    };
+}
+
+test "XTPUSHSGR saves the pen at push time and XTPOPSGR restores it" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // The oracle's pop fixture: bold, push, reset, italic, pop. Bold is
+    // restored; the italic set after the push does not survive the pop.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[#{");
+    try testing.expect(penAttribute(&t, 1));
+    s.nextSlice("\x1b[0m\x1b[3m");
+    try testing.expect(!penAttribute(&t, 1) and penAttribute(&t, 3));
+    s.nextSlice("\x1b[#}");
+    try testing.expect(penAttribute(&t, 1));
+    try testing.expect(!penAttribute(&t, 3));
+
+    // The oracle's push fixture: bold and italic, push, reset, pop. Both
+    // come back, so the push saved the pen as it was at push time.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[3m\x1b[#{\x1b[0m");
+    try testing.expect(!penAttribute(&t, 1) and !penAttribute(&t, 3));
+    s.nextSlice("\x1b[#}");
+    try testing.expect(penAttribute(&t, 1) and penAttribute(&t, 3));
+}
+
+test "XTPUSHSGR saves and restores the colours, and nests" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    const Color = @import("style.zig").Style.Color;
+    const fg = struct {
+        fn of(term: *Terminal) Color {
+            return term.screens.active.cursor.style.fg_color;
+        }
+    }.of;
+
+    // Red, push, blue, push, green: the stack holds two pens, and each pop
+    // brings back the one pushed at its own depth.
+    s.nextSlice("\x1b[0m\x1b[31m\x1b[#{\x1b[34m\x1b[#{\x1b[32m");
+    try testing.expectEqual(Color.palette(2), fg(&t));
+    s.nextSlice("\x1b[#}");
+    try testing.expectEqual(Color.palette(4), fg(&t));
+    s.nextSlice("\x1b[#}");
+    try testing.expectEqual(Color.palette(1), fg(&t));
+}
+
+test "XTPUSHSGR parameters limit what the pop restores" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // Bold and italic, push naming bold only, reset, italic. The pop
+    // restores bold and leaves the italic set after the push alone.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[3m\x1b[1#{\x1b[0m\x1b[3m");
+    s.nextSlice("\x1b[#}");
+    try testing.expect(penAttribute(&t, 1));
+    try testing.expect(penAttribute(&t, 3));
+
+    // A pop with nothing pushed leaves the pen as it is.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[#}");
+    try testing.expect(penAttribute(&t, 1));
 }
