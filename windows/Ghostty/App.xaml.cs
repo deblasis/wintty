@@ -1022,6 +1022,7 @@ public partial class App : Application
             new Ghostty.Core.Profiles.Probes.WslProbe(processRunner),
             new Ghostty.Core.Profiles.Probes.GitBashProbe(registryReader, fileSystem),
             new Ghostty.Core.Profiles.Probes.Msys2Probe(fileSystem),
+            new Ghostty.Core.Profiles.Probes.CygwinProbe(registryReader, fileSystem),
             new Ghostty.Core.Profiles.Probes.AzureCloudShellProbe(processRunner),
         };
 
