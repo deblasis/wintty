@@ -31,6 +31,23 @@ const log = std.log.scoped(.stream);
 /// do something else.
 const debug = false;
 
+/// The value of CSI parameter `i`, or zero when the sequence did not
+/// give that many parameters.
+fn csiParam(params: []const u16, i: usize) u16 {
+    return if (i < params.len) params[i] else 0;
+}
+
+/// The count argument of a sequence whose only parameter defaults to one
+/// when it is omitted or zero (SL, SR): null when the sequence gave more
+/// parameters than the command takes.
+fn oneIfDefault(params: []const u16) ?u16 {
+    return switch (params.len) {
+        0 => 1,
+        1 => @max(1, params[0]),
+        else => null,
+    };
+}
+
 /// The possible actions that can be emitted by the Stream
 /// function for handling.
 pub const Action = union(Key) {
@@ -185,6 +202,29 @@ pub const Action = union(Key) {
     /// mintty's font and window size query (OSC 7777). The surface
     /// answers it.
     font_window_size: osc.FontWindowSize,
+    /// SL (CSI Ps SP @): scroll the scrolling region left by Ps columns.
+    scroll_left: u16,
+    /// SR (CSI Ps SP A): scroll the scrolling region right by Ps columns.
+    scroll_right: u16,
+    /// DECSACE (CSI Ps * x): select the extent DECCARA/DECRARA change.
+    select_attribute_change_extent: u16,
+    /// DECFRA (CSI Pch ; Pt ; Pl ; Pb ; Pr $ x): fill a rectangle with a
+    /// character in the current rendition.
+    fill_rectangle: RectangleFill,
+    /// DECERA (CSI Pt ; Pl ; Pb ; Pr $ z): erase a rectangle.
+    erase_rectangle: Rectangle,
+    /// DECSERA (CSI Pt ; Pl ; Pb ; Pr $ {): erase a rectangle, keeping
+    /// the cells DECSCA protected.
+    selective_erase_rectangle: Rectangle,
+    /// DECCRA (CSI Pts ; Pls ; Pbs ; Prs ; Pps ; Ptd ; Pld ; Ppd $ v):
+    /// copy a rectangle.
+    copy_rectangle: RectangleCopy,
+    /// DECCARA (CSI Pt ; Pl ; Pb ; Pr ; Pm $ r): change the attributes of
+    /// a rectangle.
+    change_rectangle_attributes: RectangleAttributes,
+    /// DECRARA (CSI Pt ; Pl ; Pb ; Pr ; Pm $ t): reverse the attributes
+    /// of a rectangle.
+    reverse_rectangle_attributes: RectangleAttributes,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -307,6 +347,15 @@ pub const Action = union(Key) {
             "report_colors",
             "locale",
             "font_window_size",
+            "scroll_left",
+            "scroll_right",
+            "select_attribute_change_extent",
+            "fill_rectangle",
+            "erase_rectangle",
+            "selective_erase_rectangle",
+            "copy_rectangle",
+            "change_rectangle_attributes",
+            "reverse_rectangle_attributes",
         },
     );
 
@@ -325,6 +374,15 @@ pub const Action = union(Key) {
         assert(@intFromEnum(Key.report_colors) == 115);
         assert(@intFromEnum(Key.locale) == 116);
         assert(@intFromEnum(Key.font_window_size) == 117);
+        assert(@intFromEnum(Key.scroll_left) == 118);
+        assert(@intFromEnum(Key.scroll_right) == 119);
+        assert(@intFromEnum(Key.select_attribute_change_extent) == 120);
+        assert(@intFromEnum(Key.fill_rectangle) == 121);
+        assert(@intFromEnum(Key.erase_rectangle) == 122);
+        assert(@intFromEnum(Key.selective_erase_rectangle) == 123);
+        assert(@intFromEnum(Key.copy_rectangle) == 124);
+        assert(@intFromEnum(Key.change_rectangle_attributes) == 125);
+        assert(@intFromEnum(Key.reverse_rectangle_attributes) == 126);
     }
 
     /// C ABI functions.
@@ -495,6 +553,66 @@ pub const Action = union(Key) {
     pub const Margin = extern struct {
         top_left: u16,
         bottom_right: u16,
+    };
+
+    /// A rectangle's four corners as the sequence carries them, one-based.
+    /// A zero is a corner the sequence omitted (or gave as zero): the
+    /// Terminal resolves it to the edge of the area the command may
+    /// address.
+    pub const Rectangle = extern struct {
+        top: u16 = 0,
+        left: u16 = 0,
+        bottom: u16 = 0,
+        right: u16 = 0,
+
+        /// The four corners starting at parameter `first`.
+        pub fn fromParams(params: []const u16, first: usize) Rectangle {
+            return .{
+                .top = csiParam(params, first),
+                .left = csiParam(params, first + 1),
+                .bottom = csiParam(params, first + 2),
+                .right = csiParam(params, first + 3),
+            };
+        }
+    };
+
+    /// DECFRA: the character to fill with and the rectangle it fills.
+    pub const RectangleFill = extern struct {
+        character: u16 = 0,
+        rectangle: Rectangle = .{},
+    };
+
+    /// DECCRA: the source rectangle and the destination's top-left
+    /// corner. The page numbers the sequence can carry are not kept: one
+    /// page holds the addressable screen.
+    pub const RectangleCopy = extern struct {
+        source: Rectangle = .{},
+        target_top: u16 = 0,
+        target_left: u16 = 0,
+    };
+
+    /// DECCARA and DECRARA: the rectangle and the SGR parameters that
+    /// name the attributes to change. The slice points into the parser's
+    /// own parameter array and is only used during the dispatch.
+    pub const RectangleAttributes = struct {
+        rectangle: Rectangle = .{},
+        attributes: []const u16 = &.{},
+
+        /// The C view of the payload: the action's parameter slice as a
+        /// pointer and length, valid only for the dispatch.
+        pub const C = extern struct {
+            rectangle: Rectangle,
+            attributes: [*]const u16,
+            attributes_len: usize,
+        };
+
+        pub fn cval(self: RectangleAttributes) RectangleAttributes.C {
+            return .{
+                .rectangle = self.rectangle,
+                .attributes = self.attributes.ptr,
+                .attributes_len = self.attributes.len,
+            };
+        }
     };
 
     /// A request to resize the window's text area (CSI 8 t). A value
@@ -1800,6 +1918,19 @@ pub fn Stream(comptime H: type) type {
                             },
                         }),
 
+                        // SR - Scroll Right (ISO 6429). The space
+                        // intermediate separates it from CUU.
+                        1 => if (input.final == 'A' and input.intermediates[0] == ' ') {
+                            const count = oneIfDefault(input.params) orelse {
+                                log.warn("invalid SR command: {f}", .{input});
+                                return;
+                            };
+                            self.handler.vt(.scroll_right, count);
+                        } else log.warn(
+                            "ignoring unimplemented CSI A with intermediates: {s}",
+                            .{input.intermediates},
+                        ),
+
                         else => log.warn(
                             "ignoring unimplemented CSI A with intermediates: {s}",
                             .{input.intermediates},
@@ -2708,6 +2839,17 @@ pub fn Stream(comptime H: type) type {
                         },
 
                         1 => switch (input.intermediates[0]) {
+                            // DECCARA - Change Attributes in Rectangular Area.
+                            '$' => {
+                                self.handler.vt(.change_rectangle_attributes, .{
+                                    .rectangle = .fromParams(input.params, 0),
+                                    .attributes = if (input.params.len > 4)
+                                        input.params[4..]
+                                    else
+                                        &.{},
+                                });
+                            },
+
                             // Restore Mode
                             '?' => {
                                 for (input.params) |mode_int| {
@@ -2877,6 +3019,22 @@ pub fn Stream(comptime H: type) type {
                             .{input},
                         );
                     },
+                    1 => switch (input.intermediates[0]) {
+                        // DECRARA - Reverse Attributes in Rectangular Area.
+                        '$' => {
+                            self.handler.vt(.reverse_rectangle_attributes, .{
+                                .rectangle = .fromParams(input.params, 0),
+                                .attributes = if (input.params.len > 4)
+                                    input.params[4..]
+                                else
+                                    &.{},
+                            });
+                        },
+                        else => log.warn(
+                            "ignoring unimplemented CSI t with intermediates: {f}",
+                            .{input},
+                        ),
+                    },
                     else => log.warn(
                         "ignoring unimplemented CSI t with intermediates: {f}",
                         .{input},
@@ -2968,10 +3126,109 @@ pub fn Stream(comptime H: type) type {
                         },
                     }),
 
+                    // SL - Scroll Left (ISO 6429). The space intermediate
+                    // separates it from ICH.
+                    1 => if (input.intermediates[0] == ' ') {
+                        const count = oneIfDefault(input.params) orelse {
+                            log.warn("invalid SL command: {f}", .{input});
+                            return;
+                        };
+                        self.handler.vt(.scroll_left, count);
+                    } else log.warn(
+                        "ignoring unimplemented CSI @: {f}",
+                        .{input},
+                    ),
+
                     else => log.warn(
                         "ignoring unimplemented CSI @: {f}",
                         .{input},
                     ),
+                },
+
+                // DECCRA - Copy Rectangular Area.
+                'v' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '$' => {
+                            if (input.params.len > 8) {
+                                @branchHint(.unlikely);
+                                log.warn("invalid DECCRA command: {f}", .{input});
+                                return;
+                            }
+                            self.handler.vt(.copy_rectangle, .{
+                                .source = .fromParams(input.params, 0),
+                                .target_top = csiParam(input.params, 5),
+                                .target_left = csiParam(input.params, 6),
+                            });
+                        },
+                        else => log.warn("ignoring unimplemented CSI v: {f}", .{input}),
+                    },
+                    else => log.warn("ignoring unimplemented CSI v: {f}", .{input}),
+                },
+
+                // DECSACE - Select Attribute Change Extent.
+                // DECFRA - Fill Rectangular Area.
+                'x' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '*' => {
+                            if (input.params.len > 1) {
+                                @branchHint(.unlikely);
+                                log.warn("invalid DECSACE command: {f}", .{input});
+                                return;
+                            }
+                            self.handler.vt(
+                                .select_attribute_change_extent,
+                                csiParam(input.params, 0),
+                            );
+                        },
+                        '$' => {
+                            if (input.params.len > 5) {
+                                @branchHint(.unlikely);
+                                log.warn("invalid DECFRA command: {f}", .{input});
+                                return;
+                            }
+                            self.handler.vt(.fill_rectangle, .{
+                                .character = csiParam(input.params, 0),
+                                .rectangle = .fromParams(input.params, 1),
+                            });
+                        },
+                        else => log.warn("ignoring unimplemented CSI x: {f}", .{input}),
+                    },
+                    else => log.warn("ignoring unimplemented CSI x: {f}", .{input}),
+                },
+
+                // DECERA - Erase Rectangular Area.
+                'z' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '$' => {
+                            if (input.params.len > 4) {
+                                @branchHint(.unlikely);
+                                log.warn("invalid DECERA command: {f}", .{input});
+                                return;
+                            }
+                            self.handler.vt(.erase_rectangle, .fromParams(input.params, 0));
+                        },
+                        else => log.warn("ignoring unimplemented CSI z: {f}", .{input}),
+                    },
+                    else => log.warn("ignoring unimplemented CSI z: {f}", .{input}),
+                },
+
+                // DECSERA - Selective Erase Rectangular Area.
+                '{' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '$' => {
+                            if (input.params.len > 4) {
+                                @branchHint(.unlikely);
+                                log.warn("invalid DECSERA command: {f}", .{input});
+                                return;
+                            }
+                            self.handler.vt(
+                                .selective_erase_rectangle,
+                                .fromParams(input.params, 0),
+                            );
+                        },
+                        else => log.warn("ignoring unimplemented CSI {{: {f}", .{input}),
+                    },
+                    else => log.warn("ignoring unimplemented CSI {{: {f}", .{input}),
                 },
 
                 'y' => switch (input.intermediates.len) {

@@ -29,6 +29,7 @@ const Tabstops = @import("Tabstops.zig");
 const color = @import("color.zig");
 const mouse = @import("mouse.zig");
 const Stream = @import("stream_terminal.zig").Stream;
+const stream = @import("stream.zig");
 
 const size = @import("size.zig");
 const pagepkg = @import("page.zig");
@@ -66,6 +67,10 @@ height_px: u32 = 0,
 
 /// The current scrolling region.
 scrolling_region: ScrollingRegion,
+
+/// The attribute change extent selected by DECSACE (CSI Ps * x): 2 is
+/// the exact rectangle, the default and every other value the stream.
+attribute_change_extent: u16 = 0,
 
 /// The last reported pwd, if any.
 pwd: std.ArrayList(u8),
@@ -4827,6 +4832,505 @@ pub fn eraseDisplay(
     }
 }
 
+/// The bounds a rectangular screen operation may address: the whole page,
+/// or the scrolling region's margins in origin mode (xterm's getMinRow and
+/// friends).
+const RectangleBounds = struct {
+    min_row: usize,
+    max_row: usize,
+    min_col: usize,
+    max_col: usize,
+};
+
+fn rectangleBounds(self: *const Terminal) RectangleBounds {
+    if (self.modes.get(.origin)) {
+        return .{
+            .min_row = self.scrolling_region.top,
+            .max_row = self.scrolling_region.bottom,
+            .min_col = self.scrolling_region.left,
+            .max_col = self.scrolling_region.right,
+        };
+    }
+    return .{
+        .min_row = 0,
+        .max_row = self.rows - 1,
+        .min_col = 0,
+        .max_col = self.cols - 1,
+    };
+}
+
+/// Resolve one one-based rectangle coordinate to a zero-based row or
+/// column. An omitted or zero parameter takes the first allowed line or
+/// column; any other value counts from the page's edge, or from the
+/// margin in origin mode, and is clipped to the allowed bounds.
+fn rectangleIndex(
+    self: *const Terminal,
+    raw: u16,
+    min: usize,
+    max: usize,
+    margin: usize,
+) usize {
+    var v: usize = if (raw == 0)
+        min + 1
+    else
+        @as(usize, raw) + if (self.modes.get(.origin)) margin else 0;
+    if (v < min + 1) v = min + 1;
+    if (v > max + 1) v = max + 1;
+    return v - 1;
+}
+
+const ResolvedRectangle = struct {
+    top: usize,
+    left: usize,
+    bottom: usize,
+    right: usize,
+};
+
+/// Resolve all four corners. Null when the rectangle is upside down or
+/// empty, which makes the whole sequence do nothing.
+fn resolveRectangle(self: *const Terminal, raw: stream.Action.Rectangle) ?ResolvedRectangle {
+    const bounds = self.rectangleBounds();
+    const top = self.rectangleIndex(
+        raw.top,
+        bounds.min_row,
+        bounds.max_row,
+        self.scrolling_region.top,
+    );
+    const bottom = self.rectangleIndex(
+        raw.bottom,
+        bounds.min_row,
+        bounds.max_row,
+        self.scrolling_region.top,
+    );
+    const left = self.rectangleIndex(
+        raw.left,
+        bounds.min_col,
+        bounds.max_col,
+        self.scrolling_region.left,
+    );
+    const right = self.rectangleIndex(
+        raw.right,
+        bounds.min_col,
+        bounds.max_col,
+        self.scrolling_region.left,
+    );
+    if (top > bottom or left > right) return null;
+    return .{ .top = top, .left = left, .bottom = bottom, .right = right };
+}
+
+/// DECSACE (CSI Ps * x): select the extent DECCARA and DECRARA change.
+/// Only 2 is the exact rectangle; the default and every other value are
+/// the reading-order stream.
+pub fn setAttributeChangeExtent(self: *Terminal, value: u16) void {
+    self.attribute_change_extent = value;
+}
+
+/// SL (CSI Ps SP @): scroll the scrolling region's content `count`
+/// columns left (default 1). The cursor is not moved.
+pub fn scrollLeft(self: *Terminal, count: u16) void {
+    self.scrollHorizontal(@max(1, count), true);
+}
+
+/// SR (CSI Ps SP A): scroll the scrolling region's content `count`
+/// columns right (default 1). The cursor is not moved.
+pub fn scrollRight(self: *Terminal, count: u16) void {
+    self.scrollHorizontal(@max(1, count), false);
+}
+
+fn scrollHorizontal(self: *Terminal, count: usize, comptime left: bool) void {
+    const region = self.scrolling_region;
+    if (region.right < region.left) return;
+    const width = region.right - region.left + 1;
+    const n = @min(count, width);
+    if (n == 0) return;
+
+    var y: usize = region.top;
+    while (y <= region.bottom) : (y += 1) {
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = region.left, .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const cells = page.getCells(rac.row);
+        if (cells.len < region.right + 1) continue;
+
+        // The region edge and the seam the shift opens each split a wide
+        // character straddling them; clear those pairs first.
+        self.screens.active.splitRowEdge(page, rac.row, cells, region.left, .left, false);
+        self.screens.active.splitRowEdge(page, rac.row, cells, region.right + 1, .right, false);
+        const keep = width - n;
+        const seam = if (left) region.left + n else region.left + keep;
+        self.screens.active.splitRowEdge(page, rac.row, cells, seam, .left, false);
+
+        if (keep > 0) {
+            page.pauseIntegrityChecks(true);
+            if (left) {
+                var k: usize = 0;
+                while (k < keep) : (k += 1) {
+                    page.swapCells(&cells[region.left + k], &cells[region.left + k + n]);
+                }
+            } else {
+                var k: usize = keep;
+                while (k > 0) {
+                    k -= 1;
+                    page.swapCells(&cells[region.left + k], &cells[region.left + k + n]);
+                }
+            }
+            page.pauseIntegrityChecks(false);
+        }
+        if (left) {
+            self.screens.active.clearCells(page, rac.row, cells[region.left + keep .. region.right + 1]);
+        } else {
+            self.screens.active.clearCells(page, rac.row, cells[region.left .. region.left + n]);
+        }
+        rac.row.dirty = true;
+    }
+}
+
+/// DECERA and DECSERA: erase a rectangle to blanks. A DECSERA (selective)
+/// leaves the cells written while DECSCA protected them; DECERA erases
+/// every character.
+pub fn eraseRectangle(self: *Terminal, raw: stream.Action.Rectangle, comptime selective: bool) void {
+    const rect = self.resolveRectangle(raw) orelse return;
+    var y = rect.top;
+    while (y <= rect.bottom) : (y += 1) {
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = 0, .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const cells = page.getCells(rac.row);
+        if (cells.len <= rect.right) continue;
+        self.screens.active.splitRowEdge(page, rac.row, cells, rect.left, .left, selective);
+        self.screens.active.splitRowEdge(page, rac.row, cells, rect.right + 1, .right, selective);
+        if (selective) {
+            self.screens.active.clearUnprotectedCells(page, rac.row, cells[rect.left .. rect.right + 1]);
+        } else {
+            self.screens.active.clearCells(page, rac.row, cells[rect.left .. rect.right + 1]);
+        }
+        rac.row.dirty = true;
+    }
+}
+
+/// DECFRA: fill a rectangle with a character in the current rendition.
+pub fn fillRectangle(self: *Terminal, value: stream.Action.RectangleFill) !void {
+    // The fill character must be printable: DEC STD 070 allows 32..126
+    // and 160..255, and xterm also takes any printable code point above
+    // 255. Anything else, or a missing character, does nothing.
+    if (value.character < 32 or (value.character > 126 and value.character < 160)) return;
+    const rect = self.resolveRectangle(value.rectangle) orelse return;
+    const cursor = &self.screens.active.cursor;
+    const ch: u21 = @intCast(value.character);
+    var y = rect.top;
+    while (y <= rect.bottom) : (y += 1) {
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = 0, .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const cells = page.getCells(rac.row);
+        if (cells.len <= rect.right) continue;
+        self.screens.active.splitRowEdge(page, rac.row, cells, rect.left, .left, false);
+        self.screens.active.splitRowEdge(page, rac.row, cells, rect.right + 1, .right, false);
+        const range = cells[rect.left .. rect.right + 1];
+        self.screens.active.clearCells(page, rac.row, range);
+        // Styles are page-scoped: intern the cursor's rendition in this
+        // row's page and let every filled cell hold a reference.
+        const style_id: style.Id = if (cursor.style.default())
+            style.default_id
+        else blk: {
+            const id = try page.styles.add(page.memory, cursor.style);
+            page.styles.useMultiple(page.memory, id, @intCast(range.len));
+            page.styles.release(page.memory, id);
+            break :blk id;
+        };
+        const template: Cell = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = ch } },
+            .style_id = style_id,
+            .wide = .narrow,
+            .protected = false,
+            .hyperlink = false,
+            .semantic_content = .output,
+        };
+        for (range) |*cell| cell.* = template;
+        if (style_id != style.default_id) rac.row.styled = true;
+        rac.row.blank = false;
+        rac.row.dirty = true;
+    }
+}
+
+/// One source cell captured for DECCRA: the cell value, its style as a
+/// value (style IDs are page-specific), its grapheme codepoints, and the
+/// hyperlink it belongs to with the page that owns it.
+const RectangleCell = struct {
+    cell: Cell = .{},
+    style: style.Style = .{},
+    grapheme: []const u21 = &.{},
+    hyperlink: ?hyperlink.Id = null,
+    hyperlink_page: ?*Page = null,
+};
+
+/// DECCRA: copy a rectangle of the screen to another place. The source is
+/// read in full before anything is written, so an overlapping destination
+/// still gets the source as it was; what of the destination falls off the
+/// page is clipped. The cursor is not moved.
+pub fn copyRectangle(self: *Terminal, value: stream.Action.RectangleCopy) !void {
+    const source = self.resolveRectangle(value.source) orelse return;
+    const bounds = self.rectangleBounds();
+    const target_top = self.rectangleIndex(
+        value.target_top,
+        bounds.min_row,
+        bounds.max_row,
+        self.scrolling_region.top,
+    );
+    const target_left = self.rectangleIndex(
+        value.target_left,
+        bounds.min_col,
+        bounds.max_col,
+        self.scrolling_region.left,
+    );
+    const dest_high = @min(
+        source.bottom - source.top + 1,
+        bounds.max_row + 1 - target_top,
+    );
+    const dest_wide = @min(
+        source.right - source.left + 1,
+        bounds.max_col + 1 - target_left,
+    );
+    if (dest_high == 0 or dest_wide == 0) return;
+    const high = source.bottom - source.top + 1;
+    const wide = source.right - source.left + 1;
+
+    const alloc = self.screens.active.alloc;
+
+    // Count the grapheme codepoints so one buffer holds them all: the
+    // copy may overwrite the cells they are read from before it writes
+    // them back.
+    var grapheme_total: usize = 0;
+    {
+        var y = source.top;
+        while (y <= source.bottom) : (y += 1) {
+            const pin = self.screens.active.pages.pin(
+                .{ .active = .{ .x = @intCast(source.left), .y = @intCast(y) } },
+            ) orelse continue;
+            const rac = pin.rowAndCell();
+            const row_cells = pin.node.page().getCells(rac.row);
+            if (row_cells.len <= source.right) continue;
+            for (row_cells[source.left .. source.right + 1]) |*cell| {
+                if (pin.grapheme(cell)) |cps| grapheme_total += cps.len;
+            }
+        }
+    }
+
+    const cells = try alloc.alloc(RectangleCell, high * wide);
+    defer alloc.free(cells);
+    for (cells) |*item| item.* = .{};
+    const grapheme_buf = try alloc.alloc(u21, grapheme_total);
+    defer alloc.free(grapheme_buf);
+    defer for (cells) |item| {
+        if (item.hyperlink) |id| item.hyperlink_page.?.hyperlink_set.release(
+            item.hyperlink_page.?.memory,
+            id,
+        );
+    };
+
+    // Snapshot the source before touching the destination.
+    var used: usize = 0;
+    var j: usize = 0;
+    while (j < high) : (j += 1) {
+        const y = source.top + j;
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = @intCast(source.left), .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const row_cells = page.getCells(rac.row);
+        if (row_cells.len <= source.right) continue;
+        for (row_cells[source.left .. source.right + 1], 0..) |*cell, k| {
+            // A rectangle that starts or ends inside a wide glyph has
+            // only half of it; the copy writes a blank there instead of
+            // a dangling spacer.
+            if ((k == 0 and cell.wide == .spacer_tail) or
+                (k == wide - 1 and cell.wide == .wide))
+            {
+                continue;
+            }
+            var item: RectangleCell = .{ .cell = cell.* };
+            if (cell.style_id != style.default_id) {
+                item.style = page.styles.get(page.memory, cell.style_id).*;
+            }
+            if (pin.grapheme(cell)) |cps| {
+                @memcpy(grapheme_buf[used..][0..cps.len], cps);
+                item.grapheme = grapheme_buf[used..][0..cps.len];
+                used += cps.len;
+            }
+            if (page.lookupHyperlink(cell)) |id| {
+                page.hyperlink_set.use(page.memory, id);
+                item.hyperlink = id;
+                item.hyperlink_page = page;
+            }
+            cells[j * wide + k] = item;
+        }
+    }
+
+    // Write the snapshot into the destination, clipping to the page.
+    j = 0;
+    while (j < dest_high) : (j += 1) {
+        const y = target_top + j;
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = 0, .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const row_cells = page.getCells(rac.row);
+        const right = target_left + dest_wide - 1;
+        if (row_cells.len <= right) continue;
+
+        // Clear the destination, half a wide glyph at its edges
+        // included, then write the snapshot into it.
+        self.screens.active.splitRowEdge(page, rac.row, row_cells, target_left, .left, false);
+        self.screens.active.splitRowEdge(page, rac.row, row_cells, right + 1, .right, false);
+        self.screens.active.clearCells(page, rac.row, row_cells[target_left .. right + 1]);
+
+        var styled = false;
+        var k: usize = 0;
+        while (k < dest_wide) : (k += 1) {
+            const item = cells[j * wide + k];
+            const cell = &row_cells[target_left + k];
+            // A wide head clipped at the right edge would leave its tail
+            // outside the page; the blank the clear left stays there.
+            if (k == dest_wide - 1 and item.cell.wide == .wide) continue;
+            var cell_value = item.cell;
+            cell_value.style_id = if (item.style.default())
+                style.default_id
+            else
+                try page.styles.add(page.memory, item.style);
+            if (item.grapheme.len > 0) cell_value.content_tag = .codepoint;
+            cell.* = cell_value;
+            if (item.grapheme.len > 0) try page.setGraphemes(rac.row, cell, item.grapheme);
+            if (item.hyperlink) |id| {
+                const source_page = item.hyperlink_page.?;
+                const dest_id: hyperlink.Id = if (source_page == page) blk: {
+                    page.hyperlink_set.use(page.memory, id);
+                    break :blk id;
+                } else blk: {
+                    const entry = source_page.hyperlink_set.get(source_page.memory, id);
+                    const dup = try entry.dupe(source_page, page);
+                    break :blk try page.hyperlink_set.addContext(
+                        page.memory,
+                        dup,
+                        .{ .page = page },
+                    );
+                };
+                try page.setHyperlink(rac.row, cell, dest_id);
+            }
+            if (cell_value.style_id != style.default_id) styled = true;
+        }
+        if (styled) rac.row.styled = true;
+        rac.row.blank = false;
+        rac.row.dirty = true;
+    }
+}
+
+/// Apply one SGR attribute code from DECCARA (set or clear) or DECRARA
+/// (reverse) to a cell's style. Codes the command does not define are
+/// ignored. Only the attribute flags change: colours are untouched, and
+/// so is the current rendition later text is written in.
+fn rectangleAttribute(s: *style.Style, code: u16, comptime reverse: bool) void {
+    if (reverse) {
+        switch (code) {
+            0 => {
+                s.flags.bold = !s.flags.bold;
+                s.flags.underline = if (s.flags.underline == .none) .single else .none;
+                s.flags.blink = !s.flags.blink;
+                s.flags.inverse = !s.flags.inverse;
+                s.flags.invisible = !s.flags.invisible;
+            },
+            1 => s.flags.bold = !s.flags.bold,
+            4 => s.flags.underline = if (s.flags.underline == .none) .single else .none,
+            5 => s.flags.blink = !s.flags.blink,
+            7 => s.flags.inverse = !s.flags.inverse,
+            8 => s.flags.invisible = !s.flags.invisible,
+            else => {},
+        }
+    } else {
+        switch (code) {
+            0 => {
+                s.flags.bold = false;
+                s.flags.underline = .none;
+                s.flags.blink = false;
+                s.flags.inverse = false;
+                s.flags.invisible = false;
+            },
+            1 => s.flags.bold = true,
+            4 => s.flags.underline = .single,
+            5 => s.flags.blink = true,
+            7 => s.flags.inverse = true,
+            8 => s.flags.invisible = true,
+            22 => s.flags.bold = false,
+            24 => s.flags.underline = .none,
+            25 => s.flags.blink = false,
+            27 => s.flags.inverse = false,
+            28 => s.flags.invisible = false,
+            else => {},
+        }
+    }
+}
+
+/// DECCARA and DECRARA: change or reverse the attributes of the cells in
+/// a rectangle. In the default stream extent the span runs in reading
+/// order from the first corner to the end of its line, across every line
+/// between, to the second corner, and skips cells nothing has been
+/// written to; DECSACE 2 makes it the exact rectangle and lets empty
+/// cells in it take the change.
+pub fn changeRectangleAttributes(
+    self: *Terminal,
+    value: stream.Action.RectangleAttributes,
+    comptime reverse: bool,
+) !void {
+    if (value.attributes.len == 0) return;
+    const rect = self.resolveRectangle(value.rectangle) orelse return;
+    const exact = self.attribute_change_extent == 2;
+    var y = rect.top;
+    while (y <= rect.bottom) : (y += 1) {
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = 0, .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const cells = page.getCells(rac.row);
+        if (cells.len == 0) continue;
+        const left = if (exact or y == rect.top) rect.left else 0;
+        const right = if (exact or y == rect.bottom) rect.right else self.cols - 1;
+        if (left > right or cells.len <= right) continue;
+        var x = left;
+        while (x <= right) : (x += 1) {
+            const cell = &cells[x];
+            // The stream extent skips cells nothing has been written to;
+            // the exact rectangle takes every cell, empty ones included.
+            const written = !cell.isEmpty() or cell.style_id != style.default_id;
+            if (!exact and !written) continue;
+            const old_id = cell.style_id;
+            const old_style: style.Style = if (old_id == style.default_id)
+                .{}
+            else
+                page.styles.get(page.memory, old_id).*;
+            var s = old_style;
+            for (value.attributes) |code| rectangleAttribute(&s, code, reverse);
+            if (s.eql(old_style)) continue;
+            const new_id = if (s.default())
+                style.default_id
+            else
+                try page.styles.add(page.memory, s);
+            if (old_id != style.default_id) page.styles.release(page.memory, old_id);
+            cell.style_id = new_id;
+            rac.row.styled = true;
+            rac.row.dirty = true;
+        }
+    }
+}
+
 /// Resets all margins and fills the whole screen with the character 'E'
 ///
 /// Sets the cursor to the top left corner.
@@ -6172,6 +6676,7 @@ pub fn fullReset(self: *Terminal) void {
         .xt_checksum = self.default_xt_checksum,
     };
     self.modes.reset();
+    self.attribute_change_extent = 0;
     self.tabstops.reset(TABSTOP_INTERVAL);
     self.previous_char = null;
     self.pwd.clearRetainingCapacity();

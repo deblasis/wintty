@@ -693,6 +693,15 @@ pub const Handler = struct {
             .insert_columns => self.terminal.insertColumns(value),
             .delete_columns => self.terminal.deleteColumns(value),
             .delete_lines => self.terminal.deleteLines(value),
+            .scroll_left => self.terminal.scrollLeft(value),
+            .scroll_right => self.terminal.scrollRight(value),
+            .select_attribute_change_extent => self.terminal.setAttributeChangeExtent(value),
+            .fill_rectangle => try self.terminal.fillRectangle(value),
+            .erase_rectangle => self.terminal.eraseRectangle(value, false),
+            .selective_erase_rectangle => self.terminal.eraseRectangle(value, true),
+            .copy_rectangle => try self.terminal.copyRectangle(value),
+            .change_rectangle_attributes => try self.terminal.changeRectangleAttributes(value, false),
+            .reverse_rectangle_attributes => try self.terminal.changeRectangleAttributes(value, true),
             .push_colors => self.terminal.pushColors(value),
             .pop_colors => _ = self.terminal.popColors(value),
             .report_colors => {
@@ -8586,4 +8595,225 @@ test "CSI > 4 sets modifyOtherKeys mode 2 and mode 3 from the bytes" {
     s.nextSlice("\x1b[>4m");
     try testing.expect(!t.flags.modify_other_keys_2);
     try testing.expect(!t.flags.modify_other_keys_3);
+}
+
+/// One active-screen cell's codepoint, by column and row in the area the
+/// cursor addresses.
+fn screenCell(t: *Terminal, x: u32, y: u32) u21 {
+    const at = t.screens.active.pages.getCell(
+        .{ .active = .{ .x = @intCast(x), .y = @intCast(y) } },
+    ) orelse @panic("screen cell out of bounds");
+    return at.cell.codepoint();
+}
+
+/// Whether an active-screen cell carries the inverse attribute.
+fn screenInverse(t: *Terminal, x: u32, y: u32) bool {
+    const at = t.screens.active.pages.getCell(
+        .{ .active = .{ .x = @intCast(x), .y = @intCast(y) } },
+    ) orelse @panic("screen cell out of bounds");
+    return at.style().flags.inverse;
+}
+
+/// Whether an active-screen cell was written while DECSCA protected it.
+fn screenProtected(t: *Terminal, x: u32, y: u32) bool {
+    const at = t.screens.active.pages.getCell(
+        .{ .active = .{ .x = @intCast(x), .y = @intCast(y) } },
+    ) orelse @panic("screen cell out of bounds");
+    return at.cell.protected;
+}
+
+test "DEC editing: SL and SR scroll the scrolling region horizontally" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 9, .rows = 4 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HABCDEFGHI\x1b[2;1HJKLMNOPQR");
+    s.nextSlice("\x1b[1;1H\x1b[2 @");
+    try testing.expectEqual(@as(u21, 'C'), screenCell(&t, 0, 0));
+    try testing.expectEqual(@as(u21, 'D'), screenCell(&t, 1, 0));
+    try testing.expectEqual(@as(u21, 'I'), screenCell(&t, 6, 0));
+    try testing.expectEqual(@as(u21, 0), screenCell(&t, 7, 0));
+    try testing.expectEqual(@as(u21, 0), screenCell(&t, 8, 0));
+    try testing.expectEqual(@as(u21, 'L'), screenCell(&t, 0, 1));
+    try testing.expectEqual(@as(u21, 'R'), screenCell(&t, 6, 1));
+    try testing.expectEqual(@as(u21, 0), screenCell(&t, 8, 1));
+
+    // SR shifts the other way: the vacated columns are on the left and
+    // the last two columns of the seed fall off the row.
+    s.nextSlice("\x1b[1;1HABCDEFGHI\x1b[2;1HJKLMNOPQR");
+    s.nextSlice("\x1b[1;1H\x1b[2 A");
+    try testing.expectEqual(@as(u21, 0), screenCell(&t, 0, 0));
+    try testing.expectEqual(@as(u21, 0), screenCell(&t, 1, 0));
+    try testing.expectEqual(@as(u21, 'A'), screenCell(&t, 2, 0));
+    try testing.expectEqual(@as(u21, 'G'), screenCell(&t, 8, 0));
+    try testing.expectEqual(@as(u21, 'J'), screenCell(&t, 2, 1));
+    try testing.expectEqual(@as(u21, 'P'), screenCell(&t, 8, 1));
+}
+
+test "DEC editing: DECFRA fills a rectangle in the current rendition" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 6, .rows = 3 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HaaaaaZ\x1b[2;1HbbbbbY\x1b[3;1HcccccX");
+    s.nextSlice("\x1b[1;1H\x1b[88;1;1;3;5$x");
+    var y: u32 = 0;
+    while (y < 3) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 5) : (x += 1) {
+            try testing.expectEqual(@as(u21, 'X'), screenCell(&t, x, y));
+        }
+    }
+    // The right flank is outside the rectangle and keeps its cell.
+    try testing.expectEqual(@as(u21, 'Z'), screenCell(&t, 5, 0));
+    try testing.expectEqual(@as(u21, 'Y'), screenCell(&t, 5, 1));
+    try testing.expectEqual(@as(u21, 'X'), screenCell(&t, 5, 2));
+}
+
+test "DEC editing: DECERA erases a rectangle to blanks" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 6, .rows = 3 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HaaaaaZ\x1b[2;1HbbbbbY\x1b[3;1HcccccX");
+    s.nextSlice("\x1b[1;1H\x1b[1;1;3;5$z");
+    var y: u32 = 0;
+    while (y < 3) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 5) : (x += 1) {
+            try testing.expectEqual(@as(u21, 0), screenCell(&t, x, y));
+        }
+    }
+    try testing.expectEqual(@as(u21, 'Z'), screenCell(&t, 5, 0));
+    try testing.expectEqual(@as(u21, 'Y'), screenCell(&t, 5, 1));
+    try testing.expectEqual(@as(u21, 'X'), screenCell(&t, 5, 2));
+}
+
+test "DEC editing: DECSERA keeps DECSCA-protected cells" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 8, .rows = 2 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // P is written protected (DECSCA 1); the rest of the row is not.
+    s.nextSlice("\x1b[1;1H\x1b[1\"qP\x1b[0\"qABCDZ");
+    s.nextSlice("\x1b[1;1;1;5${");
+    try testing.expectEqual(@as(u21, 'P'), screenCell(&t, 0, 0));
+    try testing.expect(screenProtected(&t, 0, 0));
+    var x: u32 = 1;
+    while (x < 5) : (x += 1) {
+        try testing.expectEqual(@as(u21, 0), screenCell(&t, x, 0));
+    }
+    try testing.expectEqual(@as(u21, 'Z'), screenCell(&t, 5, 0));
+}
+
+test "DEC editing: DECCRA copies a rectangle and keeps the source" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 14, .rows = 7 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HABCDE........." ++
+        "\x1b[2;1HFGHIJ........." ++
+        "\x1b[5;1H.........12345" ++
+        "\x1b[6;1H.........67890");
+    s.nextSlice("\x1b[1;1H\x1b[1;1;2;5;1;5;10$v");
+    try testing.expectEqual(@as(u21, 'A'), screenCell(&t, 9, 4));
+    try testing.expectEqual(@as(u21, 'E'), screenCell(&t, 13, 4));
+    try testing.expectEqual(@as(u21, 'F'), screenCell(&t, 9, 5));
+    try testing.expectEqual(@as(u21, 'J'), screenCell(&t, 13, 5));
+    // The source rectangle is untouched.
+    try testing.expectEqual(@as(u21, 'A'), screenCell(&t, 0, 0));
+    try testing.expectEqual(@as(u21, 'J'), screenCell(&t, 4, 1));
+    // The destination's own leading dots survive beside the copy.
+    try testing.expectEqual(@as(u21, '.'), screenCell(&t, 8, 4));
+}
+
+test "DEC editing: DECCRA reads the source before an overlapping write" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 6, .rows = 2 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HABCD");
+    s.nextSlice("\x1b[1;1H\x1b[1;1;1;4;1;1;3;1$v");
+    const text = try t.plainStringUnwrapped(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("ABABCD", text);
+}
+
+test "DEC editing: DECCARA changes attributes inside a rectangle only" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 6, .rows = 3 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HaaaaaZ\x1b[2;1HbbbbbY\x1b[3;1HcccccX");
+    s.nextSlice("\x1b[1;1H\x1b[2*x\x1b[1;1;3;5;7$r");
+    var y: u32 = 0;
+    while (y < 3) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 5) : (x += 1) {
+            try testing.expect(screenInverse(&t, x, y));
+        }
+    }
+    try testing.expectEqual(@as(u21, 'a'), screenCell(&t, 0, 0));
+    try testing.expect(!screenInverse(&t, 5, 0));
+    try testing.expect(!screenInverse(&t, 5, 1));
+    try testing.expect(!screenInverse(&t, 5, 2));
+}
+
+test "DEC editing: DECRARA reverses attributes inside a rectangle only" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 6, .rows = 3 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[0m\x1b[1;1H\x1b[7maaaaa\x1b[0mZ" ++
+        "\x1b[2;1H\x1b[7mbbbbb\x1b[0mY" ++
+        "\x1b[3;1H\x1b[7mccccc\x1b[0mX");
+    s.nextSlice("\x1b[1;1H\x1b[2*x\x1b[1;1;3;5;7$t");
+    var y: u32 = 0;
+    while (y < 3) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 5) : (x += 1) {
+            try testing.expect(!screenInverse(&t, x, y));
+        }
+    }
+    // The characters stay; only the rendition changed.
+    try testing.expectEqual(@as(u21, 'a'), screenCell(&t, 0, 0));
+    try testing.expectEqual(@as(u21, 'c'), screenCell(&t, 0, 2));
+    try testing.expectEqual(@as(u21, 'Z'), screenCell(&t, 5, 0));
+}
+
+test "DEC editing: DECSACE selects the extent DECCARA applies over" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 8, .rows = 2 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    const paint = "\x1b[0m\x1b[1;1Habcdefgh\x1b[2;1Hijklmnop";
+    s.nextSlice(paint);
+    s.nextSlice("\x1b[2*x\x1b[1;2;2;3;7$r");
+    // The rectangle extent marks exactly its corners.
+    try testing.expect(!screenInverse(&t, 0, 0));
+    try testing.expect(screenInverse(&t, 1, 0));
+    try testing.expect(screenInverse(&t, 2, 0));
+    try testing.expect(!screenInverse(&t, 3, 0));
+    try testing.expect(screenInverse(&t, 1, 1));
+    try testing.expect(!screenInverse(&t, 3, 1));
+
+    // The default stream extent runs in reading order: to the end of the
+    // first line, the whole second line, up to the second corner.
+    s.nextSlice("\x1b[0*x" ++ paint);
+    s.nextSlice("\x1b[1;2;2;3;7$r");
+    try testing.expect(!screenInverse(&t, 0, 0));
+    try testing.expect(screenInverse(&t, 1, 0));
+    try testing.expect(screenInverse(&t, 7, 0));
+    try testing.expect(screenInverse(&t, 0, 1));
+    try testing.expect(screenInverse(&t, 2, 1));
+    try testing.expect(!screenInverse(&t, 3, 1));
 }
