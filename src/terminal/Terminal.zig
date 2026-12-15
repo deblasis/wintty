@@ -88,6 +88,9 @@ saved_sgr: SgrStack = .{},
 /// XTPOPCOLORS restores.
 saved_colors: ColorStack = .{},
 
+/// xterm's title stack: XTWINOPS CSI 22/23 t push and pop the window title.
+title_stack: TitleStack = .{},
+
 /// The previous printed character. This is used for the repeat previous
 /// char CSI (ESC [ <n> b).
 previous_char: ?u21 = null,
@@ -439,6 +442,51 @@ pub fn popSgr(self: *Terminal) !void {
     };
 }
 
+/// XTWINOPS CSI 22/23 t: xterm's title stack. A push saves a copy of the
+/// window title; a pop restores the most recent, last in first out. The
+/// stack is bounded at the SGR stack's depth, and a push past the bound is
+/// dropped.
+pub const TitleStack = struct {
+    pub const max: usize = 10;
+
+    entries: [max]?[]u8 = @splat(null),
+    used: u8 = 0,
+
+    pub fn deinit(self: *TitleStack, alloc: Allocator) void {
+        for (self.entries) |entry| if (entry) |saved| alloc.free(saved);
+        self.* = .{};
+    }
+
+    pub fn push(self: *TitleStack, alloc: Allocator, title: []const u8) !void {
+        if (self.used >= max) return;
+        const copy = try alloc.dupe(u8, title);
+        self.entries[self.used] = copy;
+        self.used += 1;
+    }
+
+    pub fn pop(self: *TitleStack) ?[]u8 {
+        if (self.used == 0) return null;
+        self.used -= 1;
+        const saved = self.entries[self.used];
+        self.entries[self.used] = null;
+        return saved;
+    }
+};
+
+/// XTWINOPS 22 t: push the title the window currently shows.
+pub fn pushTitle(self: *Terminal) !void {
+    try self.title_stack.push(self.gpa(), self.getTitle() orelse "");
+}
+
+/// XTWINOPS 23 t: restore the most recently pushed title. Returns whether
+/// a title was restored, so a caller can tell the window.
+pub fn popTitle(self: *Terminal) !bool {
+    const saved = self.title_stack.pop() orelse return false;
+    defer self.gpa().free(saved);
+    try self.setTitle(saved);
+    return true;
+}
+
 test "XTPUSHCOLORS and XTPOPCOLORS save and restore the colours the screen draws with" {
     var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
     defer t.deinit(testing.allocator);
@@ -667,6 +715,7 @@ pub fn deinit(self: *Terminal, alloc: Allocator) void {
     self.colors.palette.deinit(alloc);
     self.pwd.deinit(alloc);
     self.title.deinit(alloc);
+    self.title_stack.deinit(alloc);
     self.glyph_glossary.deinit(alloc);
     if (self.kitty_dnd) |dnd| dnd.destroy(alloc);
     self.* = undefined;
@@ -6765,6 +6814,7 @@ pub fn fullReset(self: *Terminal) void {
     self.previous_char = null;
     self.pwd.clearRetainingCapacity();
     self.title.clearRetainingCapacity();
+    self.title_stack.deinit(self.gpa());
     self.glyph_glossary.clearAndFree(self.gpa());
     // A reset only interrupts an in-progress chunked OSC 72 command;
     // drag and drop registration survives, matching kitty.

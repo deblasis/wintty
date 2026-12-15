@@ -858,9 +858,8 @@ pub const Handler = struct {
             .dcs_put => try self.dcsPut(value),
             .dcs_unhook => try self.dcsUnhook(),
 
-            // Have no terminal-modifying effect
-            .title_push,
-            .title_pop,
+            .title_push => try self.titlePush(value),
+            .title_pop => try self.titlePop(value),
             // libghostty-vt embedders without a kitty graphics renderer
             // drop iTerm2 inline images. termio's StreamHandler is where
             // the image gets decoded and dispatched to the renderer.
@@ -2002,6 +2001,16 @@ pub const Handler = struct {
 
         try self.terminal.setTitle(title);
 
+        const func = self.effects.title_changed orelse return;
+        func(self);
+    }
+
+    fn titlePush(self: *Handler, _: u16) !void {
+        try self.terminal.pushTitle();
+    }
+
+    fn titlePop(self: *Handler, _: u16) !void {
+        if (!try self.terminal.popTitle()) return;
         const func = self.effects.title_changed orelse return;
         func(self);
     }
@@ -8927,4 +8936,55 @@ test "XTPUSHSGR and XTPOPSGR answer xterm's aliases, CSI Pm # p and CSI # q" {
     s.nextSlice("\x1b[0m\x1b[1m\x1b[3m\x1b[#p\x1b[0m");
     s.nextSlice("\x1b[#q");
     try testing.expect(penAttribute(&t, 1) and penAttribute(&t, 3));
+}
+
+test "XTWINOPS CSI 22/23 t push and pop the window title" {
+    const S = struct {
+        var changed: usize = 0;
+        fn titleChanged(_: *Handler) void {
+            changed += 1;
+        }
+    };
+    S.changed = 0;
+
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var handler: Handler = .init(&t);
+    handler.effects.title_changed = &S.titleChanged;
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]2;first\x07");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    const afterSet = S.changed;
+
+    // CSI 22;0 t pushes the title; CSI 23;0 t restores it and tells the window.
+    s.nextSlice("\x1b[22;0t");
+    s.nextSlice("\x1b]2;second\x07");
+    try testing.expectEqualStrings("second", t.getTitle().?);
+    try testing.expectEqual(afterSet + 1, S.changed);
+    s.nextSlice("\x1b[23;0t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    try testing.expectEqual(afterSet + 2, S.changed);
+
+    // Last in, first out.
+    s.nextSlice("\x1b[22;0t");
+    s.nextSlice("\x1b]2;second\x07");
+    s.nextSlice("\x1b[22;0t");
+    s.nextSlice("\x1b]2;third\x07");
+    s.nextSlice("\x1b[23;0t");
+    try testing.expectEqualStrings("second", t.getTitle().?);
+    s.nextSlice("\x1b[23;0t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+
+    // A pop with nothing pushed changes nothing and does not notify the
+    // window; PS=2 names the window title the same way.
+    const beforeEmpty = S.changed;
+    s.nextSlice("\x1b[23;0t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    try testing.expectEqual(beforeEmpty, S.changed);
+    s.nextSlice("\x1b[22;2t");
+    s.nextSlice("\x1b]2;second\x07");
+    s.nextSlice("\x1b[23;2t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
 }

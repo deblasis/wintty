@@ -746,8 +746,8 @@ pub const StreamHandler = struct {
             .app_report => self.surfaceMessageWriter(.{ .app_report = value }),
             .locale => try self.answerLocale(value),
             .font_window_size => self.surfaceMessageWriter(.{ .font_window_size = value }),
-            .title_push,
-            .title_pop,
+            .title_push => try self.titlePush(value),
+            .title_pop => try self.titlePop(value),
             .kitty_dnd,
             .osc_unknown,
             => {},
@@ -1523,6 +1523,15 @@ pub const StreamHandler = struct {
 
         self.seen_title = true;
         self.surfaceMessageWriter(.{ .set_title = buf });
+    }
+
+    fn titlePush(self: *StreamHandler, _: u16) !void {
+        try self.terminal.pushTitle();
+    }
+
+    fn titlePop(self: *StreamHandler, _: u16) !void {
+        if (!try self.terminal.popTitle()) return;
+        try self.windowTitle(self.terminal.getTitle() orelse "");
     }
 
     inline fn setMouseShape(
