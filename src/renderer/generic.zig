@@ -2079,7 +2079,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const row_cells = row_data.items(.cells);
                 const row_dirty = row_data.items(.dirty);
                 for (row_cells, row_dirty) |*cells, *dirty| {
-                    for (cells.slice().items(.style)) |style| {
+                    const cell_slice = cells.slice();
+                    // Cell.style is undefined unless the raw cell has a
+                    // non-default style id; only inspect styled cells.
+                    for (
+                        cell_slice.items(.raw),
+                        cell_slice.items(.style),
+                    ) |raw, style| {
+                        if (!raw.hasStyling()) continue;
                         if (style.flags.blink) {
                             dirty.* = true;
                             break;
@@ -4430,10 +4437,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // has been made here to match xterm's behavior for this.
                 //
                 // SGR 5 blink hides the same foreground elements on its off
-                // phase, leaving the cell background in place.
-                if (foregroundHidden(style, self.text_blink_visible)) {
-                    continue;
-                }
+                // phase, leaving the cell background in place. The cell still
+                // runs the shaping bookkeeping below: the run iterator and
+                // glyph index must advance with x even when nothing is drawn,
+                // or the next styled run asserts on a left-behind glyph.
+                const hidden = foregroundHidden(style, self.text_blink_visible);
 
                 // Give links a single underline, unless they already have
                 // an underline, in which case use a double underline to
@@ -4454,7 +4462,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // We draw underlines first so that they layer underneath text.
                 // This improves readability when a colored underline is used
                 // which intersects parts of the text (descenders).
-                if (underline != .none) self.addUnderline(
+                if (!hidden and underline != .none) self.addUnderline(
                     @intCast(x),
                     @intCast(y),
                     underline,
@@ -4467,7 +4475,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     );
                 };
 
-                if (style.flags.overline) self.addOverline(@intCast(x), @intCast(y), fg, alpha) catch |err| {
+                if (!hidden and style.flags.overline) self.addOverline(@intCast(x), @intCast(y), fg, alpha) catch |err| {
                     log.warn(
                         "error adding overline to cell, will be invalid x={} y={}, err={}",
                         .{ x, y, err },
@@ -4530,7 +4538,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         run.offset + shaped_cells[shaper_cells_i].x == x) : ({
                         shaper_cells_i += 1;
                     }) {
-                        self.addGlyph(
+                        if (!hidden) self.addGlyph(
                             @intCast(x),
                             @intCast(y),
                             state.cols,
@@ -4549,7 +4557,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
 
                 // Finally, draw a strikethrough if necessary.
-                if (style.flags.strikethrough) self.addStrikethrough(
+                if (!hidden and style.flags.strikethrough) self.addStrikethrough(
                     @intCast(x),
                     @intCast(y),
                     fg,
