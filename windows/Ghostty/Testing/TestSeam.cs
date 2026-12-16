@@ -960,8 +960,9 @@ internal static class TestSeam
                 // Read-only: the PRIMARY screen's row counts from the app's own
                 // page list. Read by key, never the active screen, so an
                 // alternate-screen excursion is measured against primary history
-                // (which never retains scrollback).
-                var index = ArgInt(args, "index", -1);
+                // (which never retains scrollback). Omitted index = active tab,
+                // matching send-text; callers may pass an explicit tab index.
+                var index = ArgInt(args, "index", manager.IndexOf(manager.ActiveTab));
                 var tab = TabAt(manager, index);
                 if (tab is null) return Error(op, $"no tab at index {index}");
                 var host = (Panes.PaneHost)tab.PaneHost;
