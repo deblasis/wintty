@@ -955,6 +955,39 @@ internal static class TestSeam
                 });
             }
 
+            case "screen-history":
+            {
+                // Read-only: the PRIMARY screen's row counts from the app's own
+                // page list. Read by key, never the active screen, so an
+                // alternate-screen excursion is measured against primary history
+                // (which never retains scrollback).
+                var index = ArgInt(args, "index", -1);
+                var tab = TabAt(manager, index);
+                if (tab is null) return Error(op, $"no tab at index {index}");
+                var host = (Panes.PaneHost)tab.PaneHost;
+                var terminal = host.TestSeamLeafTerminal(
+                    ArgInt(args, "leaf", -1))
+                    ?? host.ActiveLeaf.Terminal();
+                if (terminal.SurfaceHandle == IntPtr.Zero)
+                    return Error(op, $"tab {index} has no live surface");
+                var history = Interop.NativeMethods.SurfaceReadHistory(
+                    new Interop.GhosttySurface(terminal.SurfaceHandle));
+                if (history is null)
+                    return Error(op, $"tab {index} history read failed");
+                var h = history.Value;
+                return Json(json =>
+                {
+                    json.WriteStartObject();
+                    json.WriteBoolean("ok", true);
+                    json.WriteString("op", op);
+                    json.WriteNumber("index", index);
+                    json.WriteNumber("leaf", ArgInt(args, "leaf", -1));
+                    json.WriteNumber("totalLines", h.TotalLines);
+                    json.WriteNumber("screenLines", h.ScreenLines);
+                    json.WriteEndObject();
+                });
+            }
+
             case "screen-scroll":
             {
                 // Scrolls one leaf's viewport through the real

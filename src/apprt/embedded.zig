@@ -2361,6 +2361,14 @@ pub const CAPI = struct {
         }
     };
 
+    // ghostty_history_s: the primary screen's row counts, as the terminal's
+    // page list represents them. `total_lines - screen_lines` is retained
+    // history. Read by key, never through the active screen.
+    const History = extern struct {
+        total_lines: u64 = 0,
+        screen_lines: u64 = 0,
+    };
+
     // ghostty_point_s
     const Point = extern struct {
         tag: Tag,
@@ -2898,6 +2906,26 @@ pub const CAPI = struct {
             log.warn("error reading cells err={}", .{err});
             return false;
         };
+    }
+
+    /// Read the PRIMARY screen's row counts for a scrollback reader. The
+    /// alternate screen never retains scrollback, so a reader that needs the
+    /// primary's history count while the alternate screen is shown still gets
+    /// the primary's page list here (never `screens.active`).
+    export fn ghostty_surface_read_history(
+        surface: *Surface,
+        result: *History,
+    ) bool {
+        const core_surface = &surface.core_surface;
+        if (!core_surface.io.wakeIfDormant()) return false;
+        core_surface.renderer_state.mutex.lockUncancelable(global.io());
+        defer core_surface.renderer_state.mutex.unlock(global.io());
+        const reading = core_surface.renderer_state.terminal.scrollbackReading();
+        result.* = .{
+            .total_lines = @intCast(reading.total_lines),
+            .screen_lines = @intCast(reading.screen_lines),
+        };
+        return true;
     }
 
     fn readCellsLocked(core_surface: *CoreSurface, result: *Cells) !bool {

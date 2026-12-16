@@ -867,6 +867,92 @@ pub fn setScrollbackMaxLines(self: *Terminal, max: ?usize) void {
     if (comptime build_options.kitty_graphics) primary.kitty_images.markDirty();
 }
 
+/// The PRIMARY screen's row counts, for a scrollback reader.
+///
+/// `total_lines` is every row the primary page list represents and
+/// `screen_lines` is its viewport height, so `total_lines - screen_lines`
+/// is the retained history. Read by key, never through `screens.active`:
+/// a caller asking about primary history while the alternate screen is
+/// shown must get the primary's count, not the alternate's. The alternate
+/// screen never retains scrollback (see `setScrollbackMaxBytes`), which is
+/// exactly the property a reader of this struct is meant to detect.
+pub const ScrollbackReading = struct {
+    total_lines: usize,
+    screen_lines: usize,
+};
+
+pub fn scrollbackReading(self: *const Terminal) ScrollbackReading {
+    const primary = self.screens.get(.primary).?;
+    return .{
+        .total_lines = primary.pages.total_rows,
+        .screen_lines = primary.pages.rows,
+    };
+}
+
+// Drives the probe's own sequence through the VT stream and requires the
+// primary history count to be stable across an alternate-screen excursion
+// that overflows the alternate screen. A terminal that let alternate
+// lines into primary history, or that ignored 1049 and scrolled the
+// primary, grows `total_lines` and fails here. Seeds and reads on a clear
+// screen, so the first read is the seed's history and nothing older.
+test "Terminal: scrollbackReading keeps primary history stable across a 1049 overflow" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 5 });
+    defer t.deinit(alloc);
+
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        // Seed: clear, then push more lines than the screen holds.
+        s.nextSlice("\x1b[2J\x1b[H");
+        for (0..8) |_| s.nextSlice("seed\r\n");
+    }
+
+    const before = t.scrollbackReading();
+    try testing.expectEqual(@as(usize, 5), before.screen_lines);
+    // Eight seeds on a five-row screen leave the cursor on a blank bottom
+    // row, so four lines scrolled off (8 - 5 + 1): history grew, and it is
+    // non-zero so the excursion below has something to disturb.
+    try testing.expectEqual(@as(usize, 4), before.total_lines - before.screen_lines);
+
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        // The excursion: enter 1049, overflow the alternate screen well past
+        // its height, leave. Every one of these lines is a candidate to leak.
+        s.nextSlice("\x1b[?1049h\x1b[H");
+        for (0..20) |_| s.nextSlice("overflow\r\n");
+        s.nextSlice("\x1b[?1049l");
+    }
+
+    try testing.expectEqual(.primary, t.screens.active_key);
+    const after = t.scrollbackReading();
+    try testing.expectEqual(before.screen_lines, after.screen_lines);
+    // The row's claim: alternate-screen lines did not leak into primary history.
+    try testing.expectEqual(before.total_lines, after.total_lines);
+}
+
+// The reader must not report a negative or fractional history, whatever
+// the page list holds: a caller computes `total - screen` from it.
+test "Terminal: scrollbackReading never reports fewer total than screen lines" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 10, .rows = 4 });
+    defer t.deinit(alloc);
+
+    // Empty, then scrolled, then alt-screen active: every state a reader
+    // can be asked about.
+    try testing.expect(t.scrollbackReading().total_lines >= t.scrollbackReading().screen_lines);
+    try t.printString("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n");
+    try testing.expect(t.scrollbackReading().total_lines >= t.scrollbackReading().screen_lines);
+    try t.switchScreenMode(.@"1049", true);
+    try t.printString("alt\r\nalt\r\nalt\r\nalt\r\nalt\r\n");
+    const while_alt = t.scrollbackReading();
+    try testing.expectEqual(.alternate, t.screens.active_key);
+    try testing.expect(while_alt.total_lines >= while_alt.screen_lines);
+}
+
 /// Print UTF-8 encoded string to the terminal.
 pub fn printString(self: *Terminal, str: []const u8) !void {
     const view = try std.unicode.Utf8View.init(str);
