@@ -384,6 +384,15 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     internal (ushort Cols, ushort Rows, uint WidthPx, uint HeightPx) SpawnSize { get; private set; }
 
     /// <summary>
+    /// The grid the surface last derived from the panel's laid-out pixel
+    /// size, with its cell pixel metrics. Unlike SpawnSize this follows every
+    /// layout resize; unlike the current terminal grid it stays the layout's
+    /// grid while a program (DECCOLM) has forced the terminal grid wider than
+    /// the window.
+    /// </summary>
+    private (ushort Columns, ushort Rows, uint CellWidthPx, uint CellHeightPx)? _layoutGrid;
+
+    /// <summary>
     /// Schedule an immediate repaint of this surface. Used by the
     /// <c>config_change</c> action handler so a live config/theme reload
     /// presents a fresh frame: libghostty re-resolves default-colored cells,
@@ -874,6 +883,33 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
         var sy = Panel.CompositionScaleY > 0 ? Panel.CompositionScaleY : 1.0;
         var (w, h) = SurfacePixelSize.FromDips(Panel.ActualWidth, Panel.ActualHeight, sx, sy);
         return ((int)w, (int)h, sx, sy);
+    }
+
+    /// <summary>
+    /// The grid the surface last derived from the panel's laid-out size, with
+    /// the cell pixel metrics that produced it. Used by resize_window to map
+    /// a requested surface pixel size back to the grid it names.
+    /// </summary>
+    internal (ushort Columns, ushort Rows, uint CellWidthPx, uint CellHeightPx)? LayoutGridMetrics => _layoutGrid;
+
+    /// <summary>
+    /// Re-deliver a program's resize_window request to libghostty when the
+    /// window itself already has the remembered outer size and must not move:
+    /// push the requested surface pixel size and immediately the panel's real
+    /// size. Surface.resize coalesces its IO resizes, so the terminal grid is
+    /// resized from the request (e.g. back to 74 columns after DECCOLM forced
+    /// 80) while the surface ends on the panel's true size. No-op without a
+    /// surface or a complete request.
+    /// </summary>
+    internal void NudgeSurfaceResize(int requestedWidthPx, int requestedHeightPx)
+    {
+        if (_surface.Handle == IntPtr.Zero) return;
+        if (requestedWidthPx <= 0 || requestedHeightPx <= 0) return;
+        var (w, h) = SurfacePixelSize.FromDips(
+            Panel.ActualWidth, Panel.ActualHeight,
+            Panel.CompositionScaleX, Panel.CompositionScaleY);
+        NativeMethods.SurfaceSetSize(_surface, (uint)requestedWidthPx, (uint)requestedHeightPx);
+        NativeMethods.SurfaceSetSize(_surface, w, h);
     }
 
     /// <summary>
@@ -2423,6 +2459,15 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
         // block here, never touch draw_mutex, and never do GPU work on
         // the UI thread.
         NativeMethods.SurfaceSetSize(_surface, w, h);
+
+        // SurfaceSetSize recalculates the grid synchronously, so this read
+        // is the grid the panel's current layout produced (padding included,
+        // as libghostty computed it).
+        var grid = NativeMethods.SurfaceSize(_surface);
+        if (grid.Columns > 0 && grid.Rows > 0 && grid.CellWidthPx > 0 && grid.CellHeightPx > 0)
+        {
+            _layoutGrid = (grid.Columns, grid.Rows, grid.CellWidthPx, grid.CellHeightPx);
+        }
     }
 
     private void OnCompositionScaleChanged(SwapChainPanel sender, object args)

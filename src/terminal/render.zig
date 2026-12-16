@@ -3368,6 +3368,51 @@ test "styled text" {
     try testing.expectEqual(0, cells[0].get(3).raw.codepoint());
 }
 
+test "styled text keeps the SGR 5 blink flag for renderer row marking" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try Terminal.init(io, alloc, .{
+        .cols = 10,
+        .rows = 3,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("\x1b[5mABC");
+
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    const row_data = state.row_data.slice();
+    const row_cells = row_data.items(.cells);
+    const row_dirty = row_data.items(.dirty);
+    var marked: usize = 0;
+    for (row_cells, row_dirty) |*cells, *dirty| {
+        const cell_slice = cells.slice();
+        for (
+            cell_slice.items(.raw),
+            cell_slice.items(.style),
+        ) |raw, style| {
+            if (!raw.hasStyling()) continue;
+            if (style.flags.blink) {
+                dirty.* = true;
+                marked += 1;
+                break;
+            }
+        }
+    }
+    try testing.expectEqual(1, marked);
+
+    const styled = row_cells[0].get(0);
+    try testing.expectEqual('A', styled.raw.codepoint());
+    try testing.expect(styled.raw.hasStyling());
+    try testing.expect(styled.style.flags.blink);
+}
+
 /// Verifies that an incrementally updated render state has identical
 /// contents to a from-scratch rebuild. This is the load-bearing check
 /// for our dirty tracking: if any terminal operation changes row
