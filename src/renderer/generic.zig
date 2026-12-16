@@ -139,6 +139,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// True if the window is focused
         focused: bool,
 
+        /// SGR 5 text blink phase for the current frame. Toggled by the
+        /// renderer thread's blink timer; false hides blinking cells'
+        /// foreground while keeping their background, and a phase change
+        /// marks rows with a blinking cell dirty so they rebuild.
+        text_blink_visible: bool = true,
+
         /// True if the window is visible.
         visible: bool,
 
@@ -1832,6 +1838,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self: *Self,
             state: *renderer.State,
             cursor_blink_visible: bool,
+            text_blink_visible: bool,
         ) Allocator.Error!void {
             // CoreText shaping accumulates objects for deferred release over
             // the course of a frame. Always flush those objects, including
@@ -2061,6 +2068,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // within it. This must be done before anything reads the
             // render state (e.g. rebuildCells).
             self.terminal_state.endUpdate();
+
+            // SGR 5 blink: the renderer thread's blink timer toggles the text
+            // phase alongside the cursor phase. When it changes, rows that
+            // hold a blinking cell rebuild so their foreground follows the
+            // phase; rows without one stay cached.
+            if (self.text_blink_visible != text_blink_visible) {
+                self.text_blink_visible = text_blink_visible;
+                const row_data = self.terminal_state.row_data.slice();
+                const row_cells = row_data.items(.cells);
+                const row_dirty = row_data.items(.dirty);
+                for (row_cells, row_dirty) |*cells, *dirty| {
+                    for (cells.slice().items(.style)) |style| {
+                        if (style.flags.blink) {
+                            dirty.* = true;
+                            break;
+                        }
+                    }
+                }
+            }
 
             // Latch whether the terminal has produced its first content yet.
             // `drawFrame` reads this to emit the one-shot first-render signal
@@ -4402,7 +4428,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // emulators, e.g. Alacritty, still render text decorations
                 // and only make the text itself invisible. The decision
                 // has been made here to match xterm's behavior for this.
-                if (style.flags.invisible) {
+                //
+                // SGR 5 blink hides the same foreground elements on its off
+                // phase, leaving the cell background in place.
+                if (foregroundHidden(style, self.text_blink_visible)) {
                     continue;
                 }
 
@@ -6621,6 +6650,26 @@ fn solid(r: u8, g: u8, b: u8) terminal.color.RGB {
     return .{ .r = r, .g = g, .b = b };
 }
 
+/// Whether a cell's foreground elements (decorations and glyphs) are hidden
+/// this frame: the invisible attribute always, and the blink attribute while
+/// the text blink phase is off. Background cells are drawn separately.
+fn foregroundHidden(style: terminal.Style, text_blink_visible: bool) bool {
+    return style.flags.invisible or (style.flags.blink and !text_blink_visible);
+}
+
 fn toConfigColor(c: terminal.color.RGB) configpkg.Config.Color {
     return .{ .r = c.r, .g = c.g, .b = c.b };
+}
+
+test "text blink hides foreground only while the phase is off" {
+    const visible: terminal.Style = .{};
+    try std.testing.expect(!foregroundHidden(visible, false));
+
+    const blink: terminal.Style = .{ .flags = .{ .blink = true } };
+    try std.testing.expect(!foregroundHidden(blink, true));
+    try std.testing.expect(foregroundHidden(blink, false));
+
+    const invisible: terminal.Style = .{ .flags = .{ .invisible = true } };
+    try std.testing.expect(foregroundHidden(invisible, true));
+    try std.testing.expect(foregroundHidden(invisible, false));
 }

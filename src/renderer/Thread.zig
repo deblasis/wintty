@@ -143,6 +143,12 @@ flags: packed struct {
     /// thread automatically.
     cursor_blink_visible: bool = false,
 
+    /// The SGR 5 text blink phase, toggled by the same timer: true draws
+    /// blinking cells' foreground, false hides it (the cell background
+    /// stays). Starting from true means freshly styled text is visible
+    /// until the first blink tick.
+    text_blink_visible: bool = true,
+
     /// This is true when the inspector is active.
     has_inspector: bool = false,
 
@@ -501,6 +507,7 @@ fn drainMailbox(self: *Thread) !void {
 
             .reset_cursor_blink => {
                 self.flags.cursor_blink_visible = true;
+                self.flags.text_blink_visible = true;
                 if (self.cursor_c.state() == .active) {
                     self.cursor_h.reset(
                         &self.loop,
@@ -771,6 +778,7 @@ fn renderCallback(
     t.renderer.updateFrame(
         t.state,
         t.flags.cursor_blink_visible,
+        t.flags.text_blink_visible,
     ) catch |err|
         log.warn("error rendering err={}", .{err});
 
@@ -948,6 +956,9 @@ fn CursorBlink(comptime Host: type) type {
         /// already the new value.
         fn focusChanged(host: *Host) void {
             if (!host.flags.focused) {
+                // Text whose blink phase was off must not stay hidden while
+                // the blink timer is stopped.
+                host.flags.text_blink_visible = true;
                 // If we're not focused, then we stop the cursor blink
                 if (host.cursor_c.state() == .active and
                     host.cursor_c_cancel.state() == .dead)
@@ -966,6 +977,7 @@ fn CursorBlink(comptime Host: type) type {
                 // and then restart the timer.
                 if (host.cursor_c.state() != .active) {
                     host.flags.cursor_blink_visible = true;
+                    host.flags.text_blink_visible = true;
                     host.cursor_h.run(
                         &host.loop,
                         &host.cursor_c,
@@ -998,6 +1010,7 @@ fn CursorBlink(comptime Host: type) type {
                     // timer is always dead here, so no Windows test can exercise it.
                     if (t.flags.focused and t.cursor_c.state() == .dead) {
                         t.flags.cursor_blink_visible = true;
+                        t.flags.text_blink_visible = true;
                         t.wakeup.notify() catch {};
                         t.cursor_h.run(
                             &t.loop,
@@ -1024,6 +1037,7 @@ fn CursorBlink(comptime Host: type) type {
             };
 
             t.flags.cursor_blink_visible = !t.flags.cursor_blink_visible;
+            t.flags.text_blink_visible = !t.flags.text_blink_visible;
             t.wakeup.notify() catch {};
 
             t.cursor_h.run(
@@ -1523,6 +1537,7 @@ const CursorBlinkTestHost = struct {
     flags: packed struct {
         focused: bool = true,
         cursor_blink_visible: bool = false,
+        text_blink_visible: bool = true,
     } = .{},
 
     const Blink = CursorBlink(@This());
@@ -1577,6 +1592,7 @@ const CursorBlinkTestHost = struct {
         try std.testing.expect(self.flags.focused);
         try std.testing.expectEqual(xev.CompletionState.active, self.cursor_c.state());
         try std.testing.expect(self.flags.cursor_blink_visible);
+        try std.testing.expect(self.flags.text_blink_visible);
         try std.testing.expectEqual(@as(usize, 1), self.wakeup.notifies);
 
         // The restarted blink really blinks: make it due and tick. It was
@@ -1586,6 +1602,7 @@ const CursorBlinkTestHost = struct {
         self.cursor_c.op.timer.next = 0;
         try self.loop.run(.once);
         try std.testing.expect(!self.flags.cursor_blink_visible);
+        try std.testing.expect(!self.flags.text_blink_visible);
         try std.testing.expectEqual(@as(usize, 2), self.wakeup.notifies);
         try std.testing.expectEqual(xev.CompletionState.active, self.cursor_c.state());
 
