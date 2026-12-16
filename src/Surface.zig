@@ -7991,12 +7991,13 @@ fn completeClipboardPaste(
         self.alloc.free(v);
     };
 
-    for (vecs) |vec| if (vec.len > 0) {
-        self.queueIo(try termio.Message.writeReq(
-            self.alloc,
-            vec,
-        ), .unlocked);
-    };
+    // One logical paste is one write: the bracketed prefix, payload and suffix
+    // must reach the PTY together, not as separate writes a console host can
+    // deliver across separate child reads.
+    self.queueIo(try termio.Message.writeReqVecs(
+        self.alloc,
+        &vecs,
+    ), .unlocked);
 }
 
 /// Send a Kitty clipboard-protocol paste event when mode 5522 is enabled.
