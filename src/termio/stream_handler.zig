@@ -161,6 +161,12 @@ pub const StreamHandler = struct {
     /// into tmux control mode.
     tmux_control_mode: bool,
 
+    /// Whether a program may resize the window (CSI 8 t, and the window
+    /// half of DECCOLM). Mirrors Surface's config gate: the core grid
+    /// follows a resize request synchronously only when the host will
+    /// follow it with the window.
+    vt_window_resize_allowed: bool = false,
+
     /// Whether the embedder consumes program status reports (OSC 7501).
     /// While false the support query goes unanswered and reports, resets
     /// and prompt starts are not forwarded. See termio.program_status.
@@ -365,6 +371,7 @@ pub const StreamHandler = struct {
         self.clipboard_write = config.clipboard_write;
         self.clipboard_write_limit = config.clipboard_write_limit;
         self.tmux_control_mode = config.tmux_control_mode;
+        self.vt_window_resize_allowed = config.vt_window_resize_allowed;
         self.enquiry_response = config.enquiry_response;
         self.xt_checksum_report = config.xt_checksum_report;
         self.terminal.setDefaultCursorStyle(config.cursor_style);
@@ -682,7 +689,20 @@ pub const StreamHandler = struct {
             },
             .request_xt_checksum => self.reportXtChecksum(value),
             .size_report => self.sendSizeReport(value),
-            .resize_window => self.surfaceMessageWriter(.{ .resize_window = value }),
+            .resize_window => {
+                // XTWINOPS 8: when the user allows programs to resize the
+                // window, move the core grid now so size reports and the
+                // terminal agree with the request before the host window
+                // completes the resize (which settles the pty). Zero keeps
+                // that dimension, per the action's contract.
+                if (self.vt_window_resize_allowed) {
+                    try self.terminal.resize(self.alloc, .{
+                        .cols = if (value.columns > 0) value.columns else self.terminal.cols,
+                        .rows = if (value.rows > 0) value.rows else self.terminal.rows,
+                    });
+                }
+                self.surfaceMessageWriter(.{ .resize_window = value });
+            },
             .xtversion => try self.reportXtversion(),
             .device_attributes => try self.deviceAttributes(value),
             .device_status => try self.deviceStatusReport(value.request),
@@ -1209,10 +1229,23 @@ pub const StreamHandler = struct {
                 };
             },
 
-            .@"132_column" => try self.terminal.deccolm(
-                self.alloc,
-                if (enabled) .@"132_cols" else .@"80_cols",
-            ),
+            .@"132_column" => {
+                try self.terminal.deccolm(
+                    self.alloc,
+                    if (enabled) .@"132_cols" else .@"80_cols",
+                );
+                // DECCOLM applies only when mode 40 is set (deccolm
+                // enforces it). The grid is then 80 or 132 columns, but
+                // the host window has not moved: ask the surface to resize
+                // the window to the same column count so the pty, the
+                // ConPTY console and CSI 18 t follow the grid. Rows stay.
+                if (self.terminal.modes.get(.enable_mode_3)) {
+                    self.surfaceMessageWriter(.{ .resize_window = .{
+                        .rows = 0,
+                        .columns = if (enabled) 132 else 80,
+                    } });
+                }
+            },
 
             // We need to start a timer to prevent the emulator being hung
             // forever.
@@ -3040,7 +3073,13 @@ const TestHandler = struct {
     handler: StreamHandler,
 
     /// What the surface would have acted on; see `drain`.
-    const Counts = struct { pwd: usize = 0, title: usize = 0 };
+    const Counts = struct {
+        pwd: usize = 0,
+        title: usize = 0,
+        resize_count: usize = 0,
+        resize_rows: u16 = 0,
+        resize_columns: u16 = 0,
+    };
 
     /// `alloc` owns the harness and is also the handler's allocator, so a
     /// path that leaks fails the test.
@@ -3158,6 +3197,11 @@ const TestHandler = struct {
             .surface_message => |sm| switch (sm.message) {
                 .pwd_change => counts.pwd += 1,
                 .set_title => counts.title += 1,
+                .resize_window => |v| {
+                    counts.resize_count += 1;
+                    counts.resize_rows = v.rows;
+                    counts.resize_columns = v.columns;
+                },
                 else => {},
             },
             else => {},
@@ -5284,4 +5328,69 @@ test "tmux active_window notification is handled" {
     try handler.dcsCommand(&pane);
     try testing.expect(!handler.termio_messaged);
     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
+}
+
+test "DECCOLM resizes the grid and asks the surface to follow" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // Mode 40 is required: without it DECCOLM is ignored and no window
+    // resize is requested.
+    th.feed("\x1b[?3h");
+    try testing.expectEqual(@as(usize, 80), th.term.cols);
+    var counts = th.drain();
+    try testing.expectEqual(@as(usize, 0), counts.resize_count);
+
+    // With mode 40 set, each DECCOLM change resizes the grid and asks the
+    // surface to resize its window to the same column count (rows kept).
+    th.feed("\x1b[?40h\x1b[?3l");
+    try testing.expectEqual(@as(usize, 80), th.term.cols);
+    counts = th.drain();
+    try testing.expectEqual(@as(usize, 1), counts.resize_count);
+    try testing.expectEqual(@as(u16, 80), counts.resize_columns);
+    try testing.expectEqual(@as(u16, 0), counts.resize_rows);
+
+    th.feed("\x1b[?3h");
+    try testing.expectEqual(@as(usize, 132), th.term.cols);
+    counts = th.drain();
+    try testing.expectEqual(@as(usize, 1), counts.resize_count);
+    try testing.expectEqual(@as(u16, 132), counts.resize_columns);
+    try testing.expectEqual(@as(u16, 0), counts.resize_rows);
+
+    th.feed("\x1b[?3l");
+    try testing.expectEqual(@as(usize, 80), th.term.cols);
+    counts = th.drain();
+    try testing.expectEqual(@as(usize, 1), counts.resize_count);
+    try testing.expectEqual(@as(u16, 80), counts.resize_columns);
+}
+
+test "XTWINOPS 8 resizes the core grid only when window resize is allowed" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // Refused by config: the surface still sees the request (it owns the
+    // refusal and its log), but the core grid does not move ahead of it.
+    th.handler.vt_window_resize_allowed = false;
+    th.feed("\x1b[8;22;74t");
+    try testing.expectEqual(@as(usize, 80), th.term.cols);
+    try testing.expectEqual(@as(usize, 24), th.term.rows);
+    var counts = th.drain();
+    try testing.expectEqual(@as(usize, 1), counts.resize_count);
+    try testing.expectEqual(@as(u16, 22), counts.resize_rows);
+    try testing.expectEqual(@as(u16, 74), counts.resize_columns);
+
+    // Allowed: the core grid follows the request immediately so size
+    // reports answer with it while the host window resize is in flight.
+    th.handler.vt_window_resize_allowed = true;
+    th.feed("\x1b[8;22;74t");
+    try testing.expectEqual(@as(usize, 74), th.term.cols);
+    try testing.expectEqual(@as(usize, 22), th.term.rows);
+    counts = th.drain();
+    try testing.expectEqual(@as(usize, 1), counts.resize_count);
+    try testing.expectEqual(@as(u16, 22), counts.resize_rows);
+    try testing.expectEqual(@as(u16, 74), counts.resize_columns);
 }

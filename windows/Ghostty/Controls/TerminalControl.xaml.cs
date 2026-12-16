@@ -864,6 +864,19 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     internal double TestSeamCompositionScale => Panel.CompositionScaleX;
 
     /// <summary>
+    /// The surface's current device-pixel size and composition scale, for
+    /// resize_window: the request arrives in logical pixels, so the window
+    /// delta is the requested size times this scale minus the current pixels.
+    /// </summary>
+    internal (int WidthPx, int HeightPx, double ScaleX, double ScaleY) SurfacePixelMetrics()
+    {
+        var sx = Panel.CompositionScaleX > 0 ? Panel.CompositionScaleX : 1.0;
+        var sy = Panel.CompositionScaleY > 0 ? Panel.CompositionScaleY : 1.0;
+        var (w, h) = SurfacePixelSize.FromDips(Panel.ActualWidth, Panel.ActualHeight, sx, sy);
+        return ((int)w, (int)h, sx, sy);
+    }
+
+    /// <summary>
     /// The hook's implementation: when the surface-fault seam op has armed a
     /// count, consume one and report the libghostty-null-surface failure.
     /// UI-thread-only, like everything that creates surfaces. Its

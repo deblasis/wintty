@@ -256,6 +256,7 @@ pub const DerivedConfig = struct {
     clipboard_write: configpkg.ClipboardAccess,
     clipboard_write_limit: usize,
     tmux_control_mode: bool,
+    vt_window_resize_allowed: bool,
     enquiry_response: []const u8,
     xt_checksum_report: bool,
     xt_checksum_extension: terminalpkg.xt_checksum.Flags,
@@ -299,6 +300,7 @@ pub const DerivedConfig = struct {
             .clipboard_write = config.@"clipboard-write",
             .clipboard_write_limit = config.@"clipboard-write-limit-bytes".value,
             .tmux_control_mode = config.@"tmux-control-mode",
+            .vt_window_resize_allowed = config.@"vt-window-resize-allowed",
             .enquiry_response = try alloc.dupe(u8, config.@"enquiry-response"),
             .xt_checksum_report = config.@"vt-xt-checksum-report",
             .xt_checksum_extension = xtChecksumFlags(config.@"vt-xt-checksum-extension"),
@@ -432,6 +434,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .clipboard_write = opts.config.clipboard_write,
         .clipboard_write_limit = opts.config.clipboard_write_limit,
         .tmux_control_mode = opts.config.tmux_control_mode,
+        .vt_window_resize_allowed = opts.config.vt_window_resize_allowed,
         .enquiry_response = opts.config.enquiry_response,
         .xt_checksum_report = opts.config.xt_checksum_report,
         .save_lines = opts.full_config.@"scrollback-limit-lines".optional(),
@@ -814,10 +817,13 @@ pub fn sizeReport(self: *Termio, td: *ThreadData, style: termio.Message.SizeRepo
 }
 
 fn sizeReportLocked(self: *Termio, td: *ThreadData, style: termio.Message.SizeReport) !void {
-    const grid_size = self.size.grid();
+    // Report the terminal's own grid, not the host surface size: DECCOLM and
+    // XTWINOPS 8 resize the grid before the host window answers (and DECCOLM
+    // leaves the window where it is when it is only a mode change), so
+    // CSI 18 t must follow the terminal grid the program reads back.
     const report_size: terminalpkg.size_report.Size = .{
-        .rows = grid_size.rows,
-        .columns = grid_size.columns,
+        .rows = self.terminal.rows,
+        .columns = self.terminal.cols,
         .cell_width = self.size.cell.width,
         .cell_height = self.size.cell.height,
     };

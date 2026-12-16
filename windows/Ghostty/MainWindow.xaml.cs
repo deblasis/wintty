@@ -1651,6 +1651,7 @@ public sealed partial class MainWindow : Window
 
         // Surface-targeted window actions raised on the per-window host.
         _host.SizeLimitRequested += (_, lim) => ApplySizeLimit(lim);
+        _host.ResizeWindowRequested += (control, w, h) => ResizeSurfaceWindow(control, w, h);
         _host.SetTabTitleRequested += (control, title) =>
         {
             // The surface names its OWN tab, wherever it lives: a set_tab_title
@@ -5522,6 +5523,35 @@ public sealed partial class MainWindow : Window
         p.PreferredMinimumHeight = Dip(lim.MinHeight);
         p.PreferredMaximumWidth = Dip(lim.MaxWidth);
         p.PreferredMaximumHeight = Dip(lim.MaxHeight);
+    }
+
+    /// <summary>
+    /// Resize the window so the requesting surface's text area reaches the
+    /// requested size (resize_window: CSI 8 t, and the window half of
+    /// DECCOLM). The payload is in logical pixels (DIPs) at the surface's
+    /// content scale; the window absorbs the delta in device pixels so the
+    /// surface lands on the target and the chrome stays put. Mirrors the GTK
+    /// backend: only a single-pane surface in a restored, non-quake window.
+    /// </summary>
+    private void ResizeSurfaceWindow(Controls.TerminalControl control, uint widthDip, uint heightDip)
+    {
+        if (widthDip == 0 && heightDip == 0) return;
+        if (IsQuickTerminal) return;
+        if (_tabManager.Tabs.Count != 1) return;
+        if (TabContaining(control) is not { } tab) return;
+        if (tab.PaneHost.RootNode is not Ghostty.Core.Panes.LeafPane) return;
+        if (AppWindow.Presenter is not Microsoft.UI.Windowing.OverlappedPresenter presenter) return;
+        if (presenter.State != Microsoft.UI.Windowing.OverlappedPresenterState.Restored) return;
+
+        var (curW, curH, sx, sy) = control.SurfacePixelMetrics();
+        var current = AppWindow.Size;
+        var dw = widthDip == 0 ? 0 : (int)Math.Round(widthDip * sx) - curW;
+        var dh = heightDip == 0 ? 0 : (int)Math.Round(heightDip * sy) - curH;
+        if (dw == 0 && dh == 0) return;
+        var w = Math.Max(1, current.Width + dw);
+        var h = Math.Max(1, current.Height + dh);
+        if (w == current.Width && h == current.Height) return;
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(w, h));
     }
 
     /// <summary>

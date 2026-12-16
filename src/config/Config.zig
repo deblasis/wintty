@@ -3241,11 +3241,14 @@ keybind: Keybinds = .{},
 /// the window size, such as when it is fullscreen, maximized, or tiled.
 /// Sizes larger than the screen are clamped to the screen.
 ///
-/// This is disabled by default because it lets any program, including one
-/// running on a remote machine, change the size of your window.
+/// This is enabled by default, matching xterm: DECCOLM (mode 3) and the
+/// CSI 18 t text-area report depend on the window following the program's
+/// requested grid, and a terminal that refuses the resize leaves its own
+/// grid and its host console disagreeing. Set false to keep the window
+/// size under the user's control alone.
 ///
 /// Available since: 1.4.0
-@"vt-window-resize-allowed": bool = false,
+@"vt-window-resize-allowed": bool = true,
 
 /// Enables or disables checksum reporting (DECRQCRA, `CSI Pi ; Pg ; Pt ;
 /// Pl ; Pb ; Pr * y`). This escape sequence allows the running program to
