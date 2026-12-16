@@ -308,14 +308,16 @@ public class TestSeamWiringTests
         // been left one read short of the source), and surface-focus the tenth:
         // a focus change reaches the terminal's focus-reporting mode (CSI O /
         // CSI I on the pty), the same shell-visible class as a keystroke's report.
+        // notification-control is the eleventh: it asks the real toast sink for an
+        // observer control notification, an outward effect like the others.
         //
         // And nothing else in the seam consults it, so the gate is exactly
-        // those ten reads wide and cannot have quietly become the gate for
+        // those eleven reads wide and cannot have quietly become the gate for
         // everything.
         var mentions = source.Root.DescendantNodes()
             .OfType<IdentifierNameSyntax>()
             .Count(i => i.Identifier.ValueText == "_inputAllowed");
-        Assert.Equal(11, mentions); // the one write, the ten reads
+        Assert.Equal(12, mentions); // the one write, the eleven reads
     }
 
     /// <summary>

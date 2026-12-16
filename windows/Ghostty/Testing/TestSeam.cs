@@ -117,6 +117,7 @@ internal static class TestSeam
     private static CancellationTokenSource? _lifetime;
     private static int _started;
     private static string? _pipeName;
+    private static string? _tokenDigest;
     private static bool _inputAllowed;
 
     /// <summary>
@@ -134,6 +135,10 @@ internal static class TestSeam
 
         _pipeName = PipeNamePrefix + sessionToken;
         _inputAllowed = Environment.GetEnvironmentVariable(InputEnvVar) == "1";
+        _tokenDigest = Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sessionToken)))
+            .ToLowerInvariant();
+        Ghostty.Notifications.ToastObservation.Enable();
 
         _lifetime = new CancellationTokenSource();
         var token = _lifetime.Token;
@@ -423,7 +428,9 @@ internal static class TestSeam
     /// harnesses read their assertions off it, so the pass is part of its
     /// contract; layout-frame is new and owes no one that.
     /// </remarks>
-    private static bool IsObserver(string op) => op is "layout-frame" or "surface-state" or "selected-paint";
+    private static bool IsObserver(string op) =>
+        op is "layout-frame" or "surface-state" or "selected-paint"
+            or "notification-info" or "notification-log" or "notification-control";
 
     /// <summary>
     /// The one marshal: every command, whatever it touches, runs on the
@@ -985,6 +992,97 @@ internal static class TestSeam
                     json.WriteNumber("leaf", ArgInt(args, "leaf", -1));
                     json.WriteNumber("totalLines", h.TotalLines);
                     json.WriteNumber("screenLines", h.ScreenLines);
+                    json.WriteEndObject();
+                });
+            }
+
+            case "notification-info":
+            {
+                // Read-only channel identity: the collector compares this digest with the token its
+                // inherited terminal environment carries, so two different seam channels cannot be
+                // mistaken for the same notification observer.
+                if (!Ghostty.Notifications.ToastObservation.Enabled)
+                    return Error(op, "the notification observer is not enabled");
+                return Json(json =>
+                {
+                    json.WriteStartObject();
+                    json.WriteBoolean("ok", true);
+                    json.WriteString("op", op);
+                    json.WriteString("tokenDigest", _tokenDigest ?? "");
+                    json.WriteEndObject();
+                });
+            }
+
+            case "notification-log":
+            {
+                // Read-only: every toast attempt after `afterId`, split into accepted deliveries and
+                // failed attempts, so the collector's fixture can decide the row from app evidence.
+                if (!Ghostty.Notifications.ToastObservation.Enabled)
+                    return Error(op, "the notification observer is not enabled");
+                var afterId = ArgInt(args, "afterId", 0);
+                if (afterId < 0) return Error(op, "afterId must be non-negative");
+                var snapshot = Ghostty.Notifications.ToastObservation.Read(afterId);
+                return Json(json =>
+                {
+                    json.WriteStartObject();
+                    json.WriteBoolean("ok", true);
+                    json.WriteString("op", op);
+                    json.WriteNumber("lastId", snapshot.LastId);
+                    json.WriteStartArray("entries");
+                    foreach (var entry in snapshot.Entries)
+                    {
+                        json.WriteStartObject();
+                        json.WriteNumber("id", entry.Id);
+                        json.WriteString("title", entry.Title);
+                        json.WriteString("body", entry.Body);
+                        json.WriteString("surfaceKey", entry.SurfaceKey);
+                        json.WriteEndObject();
+                    }
+                    json.WriteEndArray();
+                    json.WriteStartArray("problems");
+                    foreach (var problem in snapshot.Problems)
+                    {
+                        json.WriteStartObject();
+                        json.WriteNumber("id", problem.Id);
+                        json.WriteString("reason", problem.Reason);
+                        json.WriteEndObject();
+                    }
+                    json.WriteEndArray();
+                    json.WriteEndObject();
+                });
+            }
+
+            case "notification-control":
+            {
+                // Sends a control notification through the app's real WinAppSDK toast sink, so the
+                // observer is proven able to see the same path the target OSC takes. Outward effect,
+                // so behind the input opt-in like the other mutating seam ops.
+                if (!_inputAllowed)
+                    return Error(op, $"notification-control is off; set {InputEnvVar}=1 to arm it");
+                var title = ArgString(args, "title") ?? "";
+                var body = ArgString(args, "body");
+                if (string.IsNullOrEmpty(body))
+                    return Error(op, "notification-control needs a non-empty body");
+                var surfaceKey = ArgString(args, "surfaceKey") ?? "";
+                var before = Ghostty.Notifications.ToastObservation.Read(0).LastId;
+                var notifier = new Ghostty.Notifications.AppNotificationToastNotifier(
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<Ghostty.Notifications.AppNotificationToastNotifier>.Instance);
+                notifier.Show(new Ghostty.Core.Notifications.ToastRequest(title, body, surfaceKey));
+                var after = Ghostty.Notifications.ToastObservation.Read(before);
+                if (after.Entries.Count == 0 || after.Problems.Count > 0)
+                {
+                    var reason = after.Problems.Count > 0
+                        ? after.Problems[after.Problems.Count - 1].Reason
+                        : "the toast sink recorded no accepted notification";
+                    return Error(op, reason);
+                }
+                var id = after.Entries[after.Entries.Count - 1].Id;
+                return Json(json =>
+                {
+                    json.WriteStartObject();
+                    json.WriteBoolean("ok", true);
+                    json.WriteString("op", op);
+                    json.WriteNumber("id", id);
                     json.WriteEndObject();
                 });
             }

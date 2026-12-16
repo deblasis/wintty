@@ -55,6 +55,9 @@ internal sealed class AppNotificationToastNotifier : IToastNotifier
             notification.Tag = NotificationTag;
             notification.Group = request.SurfaceKey;
             AppNotificationManager.Default.Show(notification);
+#if TESTSEAM
+            ToastObservation.RecordShown(request.Title, request.Body, request.SurfaceKey);
+#endif
         }
         catch (Exception ex)
         {
@@ -62,6 +65,9 @@ internal sealed class AppNotificationToastNotifier : IToastNotifier
             // action callback, and a managed exception must never cross back
             // into native code. COMException/InvalidOperationException are the
             // expected failures; anything else is logged, not propagated.
+#if TESTSEAM
+            ToastObservation.RecordFailure(ex.Message);
+#endif
             _logger.LogToastShowFailed(ex);
         }
     }
