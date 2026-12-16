@@ -55,8 +55,9 @@ pub const Options = struct {
 
     /// How the terminal computes the width of multi-codepoint graphemes.
     /// `unicode` enables mode 2027 (grapheme clustering) as the default
-    /// mode, matching the app's `grapheme-width-method = unicode` default.
-    /// `legacy` leaves it off, which is the library default.
+    /// mode, matching the app's `grapheme-width-method = unicode` setting.
+    /// `legacy` leaves it off, which is the app's default and the library
+    /// default.
     @"grapheme-width": GraphemeWidth = .legacy,
 
     /// The maximum scrollback size in bytes. Zero disables scrollback.

@@ -502,10 +502,10 @@ language: ?[:0]const u8 = null,
 @"adjust-icon-height": ?MetricModifier = null,
 
 /// The method to use for calculating the cell width of a grapheme cluster.
-/// The default value is `unicode` which uses the Unicode standard to determine
-/// grapheme width. This results in correct grapheme width but may result in
-/// cursor-desync issues with some programs (such as shells) that may use a
-/// legacy method such as `wcswidth`.
+/// The default value is `legacy`, which measures text the way `wcswidth`-based
+/// programs such as shells do, so terminal columns agree with the cursor
+/// movements those programs compute. `unicode` uses the Unicode standard to
+/// determine grapheme width and remains available for programs that expect it.
 ///
 /// Valid values are:
 ///
@@ -526,7 +526,7 @@ language: ?[:0]const u8 = null,
 ///
 /// This configuration can be changed at runtime but will not affect existing
 /// terminals. Only new terminals will use the new configuration.
-@"grapheme-width-method": GraphemeWidthMethod = .unicode,
+@"grapheme-width-method": GraphemeWidthMethod = .legacy,
 
 /// FreeType load flags to enable. The format of this is a list of flags to
 /// enable separated by commas. If you prefix a flag with `no-` then it is
@@ -4490,6 +4490,13 @@ test "handle bom in config files" {
             cfg.@"abnormal-command-exit-runtime",
         );
     }
+}
+
+test "config: grapheme-width-method default is legacy" {
+    const testing = std.testing;
+    var cfg = try Config.default(testing.allocator);
+    defer cfg.deinit();
+    try testing.expectEqual(GraphemeWidthMethod.legacy, cfg.@"grapheme-width-method");
 }
 
 test "config file with an over-long line keeps reading" {

@@ -1301,3 +1301,38 @@ pub const ThreadData = struct {
 pub fn getProcessInfo(self: *Termio, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
     return self.backend.getProcessInfo(info);
 }
+test "Termio: default grapheme-width-method prints wcswidth columns" {
+    const testing = std.testing;
+    var cfg = try configpkg.Config.default(testing.allocator);
+    defer cfg.deinit();
+
+    // Same initial-mode derivation Termio.init uses for a new terminal.
+    var default_modes: terminalpkg.ModePacked = .{};
+    switch (cfg.@"grapheme-width-method") {
+        .unicode => default_modes.grapheme_cluster = true,
+        .legacy => {},
+    }
+
+    const Seq = struct { cps: []const u21, cols: usize };
+    const seqs = [_]Seq{
+        .{ .cps = &.{ 0x1F5A5, 0xFE0F }, .cols = 1 }, // desktop computer
+        .{ .cps = &.{ 0x2601, 0xFE0F }, .cols = 1 }, // cloud
+        .{ .cps = &.{ 0x2194, 0xFE0F }, .cols = 1 }, // left-right arrow
+        .{ .cps = &.{ '1', 0xFE0F, 0x20E3 }, .cols = 1 }, // keycap one
+        .{ .cps = &.{ 0x1F468, 0x200D, 0x1F4BB }, .cols = 4 }, // man technologist
+        .{ .cps = &.{ 0x26A1, 0xFE0E }, .cols = 2 }, // high voltage
+    };
+
+    for (seqs) |seq| {
+        var t = try terminalpkg.Terminal.init(testing.io, testing.allocator, .{
+            .cols = 80,
+            .rows = 5,
+            .default_modes = default_modes,
+        });
+        defer t.deinit(testing.allocator);
+
+        for (seq.cps) |cp| try t.print(cp);
+        try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+        try testing.expectEqual(seq.cols, t.screens.active.cursor.x);
+    }
+}
