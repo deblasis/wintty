@@ -844,6 +844,19 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     internal bool TestSeamCharacter(char ch) =>
         _surface.Handle != IntPtr.Zero && HandleCharacter(ch);
 
+    /// <summary>
+    /// The seam's focus change: the same state setter OnGotFocus and OnLostFocus call, so the
+    /// surface sees a real focus transition and the terminal's focus-reporting mode (1004)
+    /// answers it with CSI O / CSI I. Null when the surface is gone. A change writes to the
+    /// terminal's pty, so the seam gates this op behind its input opt-in.
+    /// </summary>
+    internal bool? TestSeamSetFocus(bool focused)
+    {
+        if (_surface.Handle == IntPtr.Zero) return null;
+        SetFocusState(focused);
+        return _focused;
+    }
+
     /// <summary>The keys this surface is armed for right now.</summary>
     internal ConsumedCloseChars TestSeamConsumedCloseArm => _consumedCloseArm.Armed;
 

@@ -304,14 +304,18 @@ public class TestSeamWiringTests
         // delivered, so it belongs behind the same opt-in.
         // The settle-final-grace and settle-fallback ops are the seventh and
         // eighth for the same reason: they move when text is sent, not what.
+        // The mouse-pos/mouse block is the ninth (pre-existing; this canary had
+        // been left one read short of the source), and surface-focus the tenth:
+        // a focus change reaches the terminal's focus-reporting mode (CSI O /
+        // CSI I on the pty), the same shell-visible class as a keystroke's report.
         //
         // And nothing else in the seam consults it, so the gate is exactly
-        // those eight reads wide and cannot have quietly become the gate for
+        // those ten reads wide and cannot have quietly become the gate for
         // everything.
         var mentions = source.Root.DescendantNodes()
             .OfType<IdentifierNameSyntax>()
             .Count(i => i.Identifier.ValueText == "_inputAllowed");
-        Assert.Equal(9, mentions); // the one write, the eight reads
+        Assert.Equal(11, mentions); // the one write, the ten reads
     }
 
     /// <summary>

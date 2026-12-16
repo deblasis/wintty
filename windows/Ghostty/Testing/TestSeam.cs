@@ -2003,6 +2003,31 @@ internal static class TestSeam
                 });
             }
 
+            case "surface-focus":
+            {
+                // Focus lost/gained through the app's real focus-state setter
+                // (TerminalControl.SetFocusState, what OnGotFocus and OnLostFocus
+                // call), so the terminal's focus-reporting mode (1004) answers
+                // CSI O / CSI I on the pty. A change the shell can see, so this
+                // shares terminal-key's opt-in.
+                if (!_inputAllowed)
+                    return Error(op, $"surface-focus is off; set {InputEnvVar}=1 to arm it");
+                if (LeafTerminal(manager, args) is not { } terminal)
+                    return Error(op, "no such tab or leaf");
+                var focused = ArgBool(args, "focused", false);
+                var state = terminal.TestSeamSetFocus(focused);
+                if (state is null)
+                    return Error(op, "the surface is gone");
+                return Json(json =>
+                {
+                    json.WriteStartObject();
+                    json.WriteBoolean("ok", true);
+                    json.WriteString("op", op);
+                    json.WriteBoolean("focused", state.Value);
+                    json.WriteEndObject();
+                });
+            }
+
             case "terminal-retire":
             {
                 // The retire a real key press performs as OnKeyDown's first
