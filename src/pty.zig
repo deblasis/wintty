@@ -351,6 +351,15 @@ const WindowsPty = struct {
     // Process-wide counter for pipe names
     var pipe_name_counter = std.atomic.Value(u32).init(1);
 
+    /// `PSEUDOCONSOLE_GLYPH_WIDTH_WCSWIDTH` from Microsoft Terminal's
+    /// `src/winconpty/winconpty.h` (the release the bundled conpty.dll and
+    /// OpenConsole.exe pair is built from). It makes OpenConsole pass
+    /// `--textMeasurement wcswidth` to itself so its grid measures text the
+    /// way `wcswidth`-based programs such as shells do. The public Windows SDK
+    /// does not define this flag and the in-box conhost is not documented to
+    /// accept it, so only the bundled conpty.dll is given it.
+    const PSEUDOCONSOLE_GLYPH_WIDTH_WCSWIDTH: windows.DWORD = 0x10;
+
     // ConPTY entry points resolved either from a conpty.dll bundled next
     // to the executable (newer OpenConsole, more permissive about
     // unknown VT pass-through such as kitty graphics APCs) or from the
@@ -364,6 +373,7 @@ const WindowsPty = struct {
         create: *const @TypeOf(windows.exp.kernel32.CreatePseudoConsole),
         resize: *const @TypeOf(windows.exp.kernel32.ResizePseudoConsole),
         close: *const @TypeOf(windows.exp.kernel32.ClosePseudoConsole),
+        create_flags: windows.DWORD,
     };
 
     var pseudo_console_api: ?PseudoConsoleApi = null;
@@ -470,6 +480,7 @@ const WindowsPty = struct {
             .create = windows.exp.kernel32.CreatePseudoConsole,
             .resize = windows.exp.kernel32.ResizePseudoConsole,
             .close = windows.exp.kernel32.ClosePseudoConsole,
+            .create_flags = 0,
         };
 
         var path_buf: [std.Io.Dir.max_path_bytes]u16 = undefined;
@@ -501,6 +512,7 @@ const WindowsPty = struct {
             .create = @ptrCast(@alignCast(create_ptr.?)),
             .resize = @ptrCast(@alignCast(resize_ptr.?)),
             .close = @ptrCast(@alignCast(close_ptr.?)),
+            .create_flags = PSEUDOCONSOLE_GLYPH_WIDTH_WCSWIDTH,
         };
         log.info("pty: using bundled conpty.dll", .{});
     }
@@ -623,11 +635,12 @@ const WindowsPty = struct {
         // over the freshly created pipe pair; it owns those handles
         // internally for the rest of the PTY's life.
         var hpcon: windows.HPCON = undefined;
-        const result = pseudoConsoleApi().create(
+        const api = pseudoConsoleApi();
+        const result = api.create(
             .{ .X = @intCast(size.ws_col), .Y = @intCast(size.ws_row) },
             pty.in_pipe_pty,
             pty.out_pipe_pty,
-            0,
+            api.create_flags,
             &hpcon,
         );
         if (result != windows.S_OK) {
