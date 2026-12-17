@@ -116,10 +116,13 @@ internal static class ProcessTreeWalker
             return null;
         }
 
-        // PID reuse can leave the parent map cyclic (a stale parent PID
-        // recycled into one of its own descendants). Without this visited
-        // set the BFS never drains and burns a core for the life of the
-        // process; a cycle stays small so it also never trips memory.
+        // A snapshot gives every process one parent, but PID reuse can still
+        // close a loop: a parent dies and its PID is re-issued to one of its
+        // own children, or a shell exits with its tab still open and its PID
+        // is recycled. Without this set the walk never returns on such a map.
+        // The tick that called it never re-arms, so tracking stops for every
+        // tab, and Dispose blocks the caller for good. Some loop shapes also
+        // grow the queue without bound.
         var visited = new HashSet<uint> { rootPid };
 
         // BFS from the root; track the deepest level seen and pick the
