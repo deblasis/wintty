@@ -245,7 +245,10 @@ internal sealed partial class GhosttyHost : IDisposable
             _dispatcher,
             xamlRootProvider: ResolveXamlRootForSurface,
             loggerFactory.CreateLogger<DialogClipboardConfirmer>());
-        var clipboardService = new ClipboardService(clipboardBackend, clipboardConfirmer);
+        // The shared seam grant sits in front of the dialog: it answers one armed OSC 52 read
+        // and hands every other prompt through unchanged.
+        SeamClipboardGrant.Current.Install(clipboardConfirmer);
+        var clipboardService = new ClipboardService(clipboardBackend, SeamClipboardGrant.Current);
         _clipboardBridge = new ClipboardBridge(
             _dispatcher,
             clipboardService,
@@ -315,7 +318,8 @@ internal sealed partial class GhosttyHost : IDisposable
             _dispatcher,
             xamlRootProvider: ResolveXamlRootForSurface,
             loggerFactory.CreateLogger<DialogClipboardConfirmer>());
-        var clipboardService = new ClipboardService(clipboardBackend, clipboardConfirmer);
+        // Same grant as the bootstrap host, so no clipboard bridge can bypass an armed grant.
+        var clipboardService = new ClipboardService(clipboardBackend, SeamClipboardGrant.Current);
         _clipboardBridge = new ClipboardBridge(
             _dispatcher,
             clipboardService,

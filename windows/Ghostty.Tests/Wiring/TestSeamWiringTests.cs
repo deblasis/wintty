@@ -309,15 +309,16 @@ public class TestSeamWiringTests
         // a focus change reaches the terminal's focus-reporting mode (CSI O /
         // CSI I on the pty), the same shell-visible class as a keystroke's report.
         // notification-control is the eleventh: it asks the real toast sink for an
-        // observer control notification, an outward effect like the others.
+        // observer control notification, an outward effect like the others. clipboard-answer is
+        // the twelfth: it decides a clipboard security prompt for the next OSC 52 read.
         //
         // And nothing else in the seam consults it, so the gate is exactly
-        // those eleven reads wide and cannot have quietly become the gate for
+        // those twelve reads wide and cannot have quietly become the gate for
         // everything.
         var mentions = source.Root.DescendantNodes()
             .OfType<IdentifierNameSyntax>()
             .Count(i => i.Identifier.ValueText == "_inputAllowed");
-        Assert.Equal(12, mentions); // the one write, the eleven reads
+        Assert.Equal(13, mentions); // the one write, the twelve reads
     }
 
     /// <summary>

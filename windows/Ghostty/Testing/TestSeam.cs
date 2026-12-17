@@ -429,7 +429,7 @@ internal static class TestSeam
     /// contract; layout-frame is new and owes no one that.
     /// </remarks>
     private static bool IsObserver(string op) =>
-        op is "layout-frame" or "surface-state" or "selected-paint"
+        op is "layout-frame" or "surface-state" or "selected-paint" or "clipboard-grants"
             or "notification-info" or "notification-log" or "notification-control";
 
     /// <summary>
@@ -992,6 +992,42 @@ internal static class TestSeam
                     json.WriteNumber("leaf", ArgInt(args, "leaf", -1));
                     json.WriteNumber("totalLines", h.TotalLines);
                     json.WriteNumber("screenLines", h.ScreenLines);
+                    json.WriteEndObject();
+                });
+            }
+
+            case "clipboard-answer":
+            {
+                // Arms ONE grant that answers the next OSC 52 clipboard-read prompt with Allow
+                // (never remember), so an unattended run can observe the reply a person would
+                // have allowed. A grant decides a security prompt, so it sits behind the input
+                // opt-in like the other ops that act on a live shell. The grant is consumed by
+                // the first prompt it answers and never touches the configured default.
+                if (!_inputAllowed)
+                    return Error(op, $"clipboard-answer is off; set {InputEnvVar}=1 to arm it");
+                Ghostty.Core.Clipboard.SeamClipboardGrant.Current.Arm();
+                return Json(json =>
+                {
+                    json.WriteStartObject();
+                    json.WriteBoolean("ok", true);
+                    json.WriteString("op", op);
+                    json.WriteNumber("pending", Ghostty.Core.Clipboard.SeamClipboardGrant.Current.IsArmed ? 1 : 0);
+                    json.WriteEndObject();
+                });
+            }
+
+            case "clipboard-grants":
+            {
+                // Read-only: how many prompts the seam grant has answered and whether one is
+                // still waiting. The collector cites the grant a reading ran under.
+                var grant = Ghostty.Core.Clipboard.SeamClipboardGrant.Current;
+                return Json(json =>
+                {
+                    json.WriteStartObject();
+                    json.WriteBoolean("ok", true);
+                    json.WriteString("op", op);
+                    json.WriteNumber("grants", grant.Grants);
+                    json.WriteNumber("pending", grant.IsArmed ? 1 : 0);
                     json.WriteEndObject();
                 });
             }
