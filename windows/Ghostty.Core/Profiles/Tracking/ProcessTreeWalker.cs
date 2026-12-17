@@ -104,14 +104,23 @@ internal static class ProcessTreeWalker
         }
     }
 
-    private static DescendantInfo? DeepestDescendant(
+    internal static DescendantInfo? DeepestDescendant(
         IReadOnlyDictionary<uint, List<(uint Pid, string ExeBasename)>> byParent,
         uint rootPid)
     {
+        // PID 0 is the System Idle Process, whose parent is itself in the
+        // snapshot. It is never a real shell root.
+        if (rootPid == 0) return null;
         if (!byParent.TryGetValue(rootPid, out var direct) || direct.Count == 0)
         {
             return null;
         }
+
+        // PID reuse can leave the parent map cyclic (a stale parent PID
+        // recycled into one of its own descendants). Without this visited
+        // set the BFS never drains and burns a core for the life of the
+        // process; a cycle stays small so it also never trips memory.
+        var visited = new HashSet<uint> { rootPid };
 
         // BFS from the root; track the deepest level seen and pick the
         // last entry observed at that depth (deterministic on stable input).
@@ -127,6 +136,7 @@ internal static class ProcessTreeWalker
         while (queue.Count > 0)
         {
             var (pid, name, depth) = queue.Dequeue();
+            if (!visited.Add(pid)) continue;
             // Update best only when this descendant isn't a broker/helper.
             // Brokers are visited so we still descend into THEIR children
             // (e.g. wslhost may not own much, but conhost is always a leaf).
