@@ -1454,6 +1454,7 @@ fn replyColorConfig(
         .xt_checksum_report = undefined,
         .xt_checksum_extension = undefined,
         .conditional_state = undefined,
+        .vt_window_resize_allowed = undefined,
     };
 }
 

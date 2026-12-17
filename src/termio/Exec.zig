@@ -6486,25 +6486,31 @@ test "TERM_FEATURES carries this build's feature string and replaces an inherite
         .{ .code = "Sx", .bits = 0 }, .{ .code = "P", .bits = 0 },   .{ .code = "T", .bits = 2 },
     };
     var rest: []const u8 = term_features;
-    var seen = 0;
+    var seen: usize = 0;
     while (rest.len > 0) {
-        var matched = false;
-        for (table) |entry| {
+        // The longest code that matches here wins, whatever order the table
+        // is written in: `Uw18` must not be read as `U` followed by a stray
+        // `w`, and `Sx` must not be read as `S`. The first version of this
+        // walk took the first match in table order and failed on exactly
+        // that, on a string that was correct.
+        var best: ?usize = null;
+        for (table, 0..) |entry, i| {
             if (!std.mem.startsWith(u8, rest, entry.code)) continue;
-            matched = true;
-            rest = rest[entry.code.len..];
-            if (entry.bits > 0) {
-                const end = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
-                const value = try std.fmt.parseInt(u8, rest[0..end], 10);
-                try testing.expect(value < (@as(u16, 1) << @intCast(entry.bits)));
-                rest = rest[end..];
-            } else {
-                try testing.expect(rest.len == 0 or !std.ascii.isDigit(rest[0]));
-            }
-            seen += 1;
-            break;
+            if (best == null or entry.code.len > table[best.?].code.len) best = i;
         }
-        try testing.expect(matched);
+        // No code in the table matches here: an unknown code in the string.
+        try testing.expect(best != null);
+        const entry = table[best.?];
+        rest = rest[entry.code.len..];
+        if (entry.bits > 0) {
+            const end = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
+            const value = try std.fmt.parseInt(u8, rest[0..end], 10);
+            try testing.expect(value < (@as(u16, 1) << @intCast(entry.bits)));
+            rest = rest[end..];
+        } else {
+            try testing.expect(rest.len == 0 or !std.ascii.isDigit(rest[0]));
+        }
+        seen += 1;
     }
     try testing.expect(seen > 0);
 }
