@@ -73,13 +73,19 @@ public sealed class WindowsActiveProcessTracker : IActiveProcessTracker
             dueTime: tickIntervalMs, period: Timeout.Infinite);
     }
 
-    public void Register(int rootPid) => _roots.TryAdd(rootPid, 0);
+    public void Register(int rootPid)
+    {
+        if (rootPid <= 0) return;
+        _roots.TryAdd(rootPid, 0);
+    }
 
     public void Unregister(int rootPid)
     {
         _roots.TryRemove(rootPid, out _);
         _debouncer.Forget(rootPid);
     }
+
+    internal bool IsRegistered(int rootPid) => _roots.ContainsKey(rootPid);
 
     public void Dispose()
     {

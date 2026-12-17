@@ -104,14 +104,26 @@ internal static class ProcessTreeWalker
         }
     }
 
-    private static DescendantInfo? DeepestDescendant(
+    internal static DescendantInfo? DeepestDescendant(
         IReadOnlyDictionary<uint, List<(uint Pid, string ExeBasename)>> byParent,
         uint rootPid)
     {
+        // PID 0 is the System Idle Process, whose parent is itself in the
+        // snapshot. It is never a real shell root.
+        if (rootPid == 0) return null;
         if (!byParent.TryGetValue(rootPid, out var direct) || direct.Count == 0)
         {
             return null;
         }
+
+        // A snapshot gives every process one parent, but PID reuse can still
+        // close a loop: a parent dies and its PID is re-issued to one of its
+        // own children, or a shell exits with its tab still open and its PID
+        // is recycled. Without this set the walk never returns on such a map.
+        // The tick that called it never re-arms, so tracking stops for every
+        // tab, and Dispose blocks the caller for good. Some loop shapes also
+        // grow the queue without bound.
+        var visited = new HashSet<uint> { rootPid };
 
         // BFS from the root; track the deepest level seen and pick the
         // last entry observed at that depth (deterministic on stable input).
@@ -127,6 +139,7 @@ internal static class ProcessTreeWalker
         while (queue.Count > 0)
         {
             var (pid, name, depth) = queue.Dequeue();
+            if (!visited.Add(pid)) continue;
             // Update best only when this descendant isn't a broker/helper.
             // Brokers are visited so we still descend into THEIR children
             // (e.g. wslhost may not own much, but conhost is always a leaf).
