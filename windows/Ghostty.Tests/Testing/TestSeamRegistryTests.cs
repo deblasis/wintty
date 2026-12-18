@@ -265,7 +265,8 @@ public class TestSeamRegistryTests
                     continue;
                 }
                 Assert.True(
-                    call.SpanStart >= createRegistry.SpanStart
+                    file.Name == host.Name
+                    && call.SpanStart >= createRegistry.SpanStart
                     && call.Span.End <= createRegistry.Span.End,
                     $"{file.Name}:{LineOf(call)}: {receiver.Identifier.ValueText}.Register "
                     + "is called outside CreateRegistry");
@@ -597,14 +598,16 @@ public class TestSeamRegistryTests
                 var receiverName = receiver.Identifier.ValueText;
                 if (receiverName == "registry")
                 {
-                    if (call.SpanStart >= createRegistry.SpanStart
+                    if (file.Name == host.Name
+                        && call.SpanStart >= createRegistry.SpanStart
                         && call.Span.End <= createRegistry.Span.End)
                     {
                         legacyCalls.Add(call);
                         continue;
                     }
                     var moduleSite = modules.FirstOrDefault(site =>
-                        call.SpanStart >= site.Method.SpanStart
+                        site.Source.Name == file.Name
+                        && call.SpanStart >= site.Method.SpanStart
                         && call.Span.End <= site.Method.Span.End);
                     if (moduleSite is not null)
                     {
@@ -615,9 +618,10 @@ public class TestSeamRegistryTests
                         $"{file.Name}:{LineOf(call)}: registry.Register call outside "
                         + "CreateRegistry and the module Register methods");
                 }
-                if (moduleByType.TryGetValue(receiverName, out var target))
+                if (moduleByType.ContainsKey(receiverName))
                 {
-                    if (call.SpanStart < createRegistry.SpanStart
+                    if (file.Name != host.Name
+                        || call.SpanStart < createRegistry.SpanStart
                         || call.Span.End > createRegistry.Span.End)
                     {
                         Assert.Fail(
