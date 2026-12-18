@@ -425,8 +425,54 @@ Assert-True ((Get-ScenarioFailureClass "unknown op 'profiles' is missing" @("*un
 
 # ---- AST guard: no local copies in migrated harnesses ------------------------
 
+# A function's name as the parser reports it may carry a scope modifier
+# (script:, global:, local:, private:) and a module qualifier (Mod\Name,
+# global:Mod\Name); all of them replace the unqualified name at run time.
+function Get-BareHelperName([string]$Name) {
+    $last = ($Name -split '[\\:]')[-1]
+    return $last
+}
+
+# A literal that addresses the function drive, as an item path
+# (function:Name, Function:\global:Name) or a drive-qualified variable
+# (${function:Name}, $function:script:Name). Returns the bare function name,
+# or $null when the text targets another drive or is not a literal.
+function Get-FunctionDriveName([string]$Text) {
+    if ($Text -notmatch '^[Ff][Uu][Nn][Cc][Tt][Ii][Oo][Nn]:\\?(.*)$') { return $null }
+    $rest = $Matches[1]
+    if ($rest -notmatch '^[\w\\:-]+$') { return $null }
+    return Get-BareHelperName $rest
+}
+
+# Item cmdlets that can write a function: path, and the parameters, by name
+# and by position among the unbound arguments, that carry the written path. A
+# source-only occurrence (Copy-Item function:Shot C:\x) is a read and is not
+# a listed slot. Set-Alias and New-Alias take a bare name instead of a path,
+# and an alias resolves before a function of the same name.
+$script:functionWriteCommands = @{
+    'Set-Item'    = @{ Names = @('Path', 'LiteralPath', 'PSPath', 'LP'); Positions = @(0); Bare = $false }
+    'si'          = @{ Names = @('Path', 'LiteralPath', 'PSPath', 'LP'); Positions = @(0); Bare = $false }
+    'New-Item'    = @{ Names = @('Path'); Positions = @(0); Bare = $false }
+    'ni'          = @{ Names = @('Path'); Positions = @(0); Bare = $false }
+    'Copy-Item'   = @{ Names = @('Destination', 'To'); Positions = @(1); Bare = $false }
+    'cp'          = @{ Names = @('Destination', 'To'); Positions = @(1); Bare = $false }
+    'cpi'         = @{ Names = @('Destination', 'To'); Positions = @(1); Bare = $false }
+    'copy'        = @{ Names = @('Destination', 'To'); Positions = @(1); Bare = $false }
+    'Move-Item'   = @{ Names = @('Destination', 'To'); Positions = @(1); Bare = $false }
+    'mv'          = @{ Names = @('Destination', 'To'); Positions = @(1); Bare = $false }
+    'mi'          = @{ Names = @('Destination', 'To'); Positions = @(1); Bare = $false }
+    'move'        = @{ Names = @('Destination', 'To'); Positions = @(1); Bare = $false }
+    'Set-Content' = @{ Names = @('Path', 'LiteralPath', 'PSPath', 'LP'); Positions = @(0); Bare = $false }
+    'Set-Alias'   = @{ Names = @('Name'); Positions = @(0); Bare = $true }
+    'sal'         = @{ Names = @('Name'); Positions = @(0); Bare = $true }
+    'New-Alias'   = @{ Names = @('Name'); Positions = @(0); Bare = $true }
+    'nal'         = @{ Names = @('Name'); Positions = @(0); Bare = $true }
+}
+
 function Get-DuplicateHelperFindings([string[]]$Files, [string[]]$SharedNames) {
     $findings = [System.Collections.Generic.List[string]]::new()
+    $shared = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in $SharedNames) { [void]$shared.Add($n) }
     foreach ($file in $Files) {
         if (-not (Test-Path -LiteralPath $file)) {
             $findings.Add("missing file: $file")
@@ -438,11 +484,90 @@ function Get-DuplicateHelperFindings([string[]]$Files, [string[]]$SharedNames) {
             $findings.Add("$([System.IO.Path]::GetFileName($file)): parse error: $($errors[0].Message)")
             continue
         }
+        $name = [System.IO.Path]::GetFileName($file)
         foreach ($fn in @($ast.FindAll({
                     param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]
                 }, $true))) {
-            if ($SharedNames -contains $fn.Name) {
-                $findings.Add("$([System.IO.Path]::GetFileName($file)):$($fn.Extent.StartLineNumber) defines shared helper $($fn.Name)")
+            $bare = Get-BareHelperName $fn.Name
+            if ($shared.Contains($bare)) {
+                $findings.Add("${name}:$($fn.Extent.StartLineNumber) defines shared helper $bare")
+            }
+        }
+        # A function-drive write that is not a definition: an item cmdlet
+        # pointed at function:Name, an alias planted over the name, or an
+        # assignment whose target is the ${function:Name} variable. A read of
+        # the same variable (passing ${function:Fail} as an argument) is not
+        # an assignment target and stays legal.
+        foreach ($cmd in @($ast.FindAll({
+                    param($n) $n -is [System.Management.Automation.Language.CommandAst]
+                }, $true))) {
+            # A command whose name is computed (& $x, . $x) has none to look up.
+            $commandName = $cmd.GetCommandName()
+            if ([string]::IsNullOrEmpty($commandName)) { continue }
+            $spec = $script:functionWriteCommands[$commandName]
+            if ($null -eq $spec) { continue }
+            $els = @($cmd.CommandElements)
+            $slot = 0
+            for ($i = 1; $i -lt $els.Count; $i++) {
+                $el = $els[$i]
+                $arg = $null; $hits = $false
+                if ($el -is [System.Management.Automation.Language.CommandParameterAst]) {
+                    # The argument after a parameter belongs to it, whichever
+                    # parameter it is: it is never a positional argument.
+                    if ($null -ne $el.Argument) { $arg = $el.Argument }
+                    elseif ($i + 1 -lt $els.Count -and $els[$i + 1] -isnot [System.Management.Automation.Language.CommandParameterAst]) { $i++; $arg = $els[$i] }
+                    $hits = $null -ne $arg -and $spec.Names -contains $el.ParameterName
+                }
+                else {
+                    $hits = $spec.Positions -contains $slot
+                    $arg = $el
+                    $slot++
+                }
+                if (-not $hits -or $null -eq $arg) { continue }
+                if ($arg -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+                $target = $arg.Value
+                if ($spec.Bare) {
+                    # An alias named like a helper shadows it at every call site.
+                    if ($shared.Contains((Get-BareHelperName $target))) {
+                        $findings.Add("${name}:$($cmd.Extent.StartLineNumber) plants an alias over shared helper $target")
+                    }
+                    continue
+                }
+                $helper = Get-FunctionDriveName $target
+                if ($null -ne $helper -and $shared.Contains($helper)) {
+                    $findings.Add("${name}:$($cmd.Extent.StartLineNumber) writes shared helper $helper through the function drive")
+                }
+            }
+        }
+        # New-Item -Path function:\ -Name Shot names the new item bare; the
+        # name is the function only when the paired path is the function drive.
+        foreach ($cmd in @($ast.FindAll({
+                    param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
+                        $n.GetCommandName() -in 'New-Item', 'ni'
+                }, $true))) {
+            $els = @($cmd.CommandElements)
+            $path = ''; $item = $null
+            for ($i = 1; $i -lt $els.Count; $i++) {
+                if ($els[$i] -isnot [System.Management.Automation.Language.CommandParameterAst]) { continue }
+                if ($els[$i].ParameterName -eq 'Name' -and $null -ne $els[$i].Argument) { $item = $els[$i].Argument }
+                if ($els[$i].ParameterName -in 'Path', 'Name' -and $i + 1 -lt $els.Count -and
+                    $els[$i + 1] -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                    if ($els[$i].ParameterName -eq 'Name') { $item = $els[$i + 1] } else { $path = $els[$i + 1].Value }
+                }
+            }
+            if ($null -eq $item -or $item -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+            if ($path -notmatch '^[Ff][Uu][Nn][Cc][Tt][Ii][Oo][Nn]:\\?$') { continue }
+            if ($shared.Contains($item.Value)) {
+                $findings.Add("${name}:$($cmd.Extent.StartLineNumber) writes shared helper $($item.Value) through the function drive")
+            }
+        }
+        foreach ($set in @($ast.FindAll({
+                    param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                        $n.Left -is [System.Management.Automation.Language.VariableExpressionAst]
+                }, $true))) {
+            $helper = Get-FunctionDriveName $set.Left.VariablePath.UserPath
+            if ($null -ne $helper -and $shared.Contains($helper)) {
+                $findings.Add("${name}:$($set.Extent.StartLineNumber) assigns shared helper $helper through the function drive")
             }
         }
     }
@@ -626,6 +751,32 @@ try {
     Assert-True (@(Get-DuplicateHelperFindings -Files @($cleanFixture) -SharedNames $script:sharedNames).Count -eq 0) 'duplicate guard passes a clean fixture'
     $planted = @(Get-DuplicateHelperFindings -Files @($dirtyFixture) -SharedNames $script:sharedNames)
     Assert-True ($planted.Count -eq 1 -and $planted[0] -like 'dirty.ps1:*defines shared helper Shot*') 'duplicate guard catches a planted Shot definition'
+    # Scope-qualified definitions and function-drive writes both replace a
+    # shared helper at run time; neither is a plain FunctionDefinitionAst
+    # named like the helper.
+    $scopedFixture = Join-Path $fixtureRoot 'scoped.ps1'
+    [System.IO.File]::WriteAllText($scopedFixture, "function script:Shot { 1 }`n")
+    $plantedScoped = @(Get-DuplicateHelperFindings -Files @($scopedFixture) -SharedNames $script:sharedNames)
+    Assert-True ($plantedScoped.Count -eq 1 -and $plantedScoped[0] -like 'scoped.ps1:*defines shared helper Shot*') 'duplicate guard catches a scope-qualified shared helper definition'
+    $providerFixture = Join-Path $fixtureRoot 'provider.ps1'
+    [System.IO.File]::WriteAllText($providerFixture, "Set-Item function:Shot { 1 }`n")
+    $plantedProvider = @(Get-DuplicateHelperFindings -Files @($providerFixture) -SharedNames $script:sharedNames)
+    Assert-True ($plantedProvider.Count -eq 1 -and $plantedProvider[0] -like 'provider.ps1:*Shot*') 'duplicate guard catches a shared helper written through the function drive'
+    $scopedVariantsFixture = Join-Path $fixtureRoot 'scoped-variants.ps1'
+    [System.IO.File]::WriteAllText($scopedVariantsFixture, "function global:shot { 1 }`nfunction local:Add-Result { 1 }`nfunction private:Mod\Invoke-SeamScenario { 1 }`nfunction Local-Helper { 1 }`n")
+    $plantedScopedVariants = @(Get-DuplicateHelperFindings -Files @($scopedVariantsFixture) -SharedNames $script:sharedNames)
+    Assert-True ($plantedScopedVariants.Count -eq 3 -and @($plantedScopedVariants | Where-Object { $_ -like '*defines shared helper shot*' }).Count -eq 1 -and @($plantedScopedVariants | Where-Object { $_ -like '*defines shared helper Add-Result*' }).Count -eq 1 -and @($plantedScopedVariants | Where-Object { $_ -like '*defines shared helper Invoke-SeamScenario*' }).Count -eq 1) 'duplicate guard strips global, local, private and module qualifiers and folds case'
+    $writeVariantsFixture = Join-Path $fixtureRoot 'write-variants.ps1'
+    # The bare $function:Name form only parses for unhyphenated names, so the
+    # hyphenated helpers use the braced ${function:Name} form.
+    [System.IO.File]::WriteAllText($writeVariantsFixture, "si -Path function:\global:Save-Shot -Value { 1 }`nni -Path function:Shot -Value { 1 }`ncp function:Local function:Shot-Pid`n`${function:Format-Rgb} = { 1 }`n`${function:Add-Result} = { 1 }`n`$function:shot = { 1 }`nSet-Alias Invoke-SeamScenario Local-Helper`nsal -Name Add-Result -Value Local-Helper`nCopy-Item function:Shot C:\temp\dump.txt`nni -ItemType Directory -Path `$OutDir, (Join-Path `$OutDir 'shots') -Name Shot`nni -ItemType Function -Path function:\ -Name Get-WinUiWindows -Value { 1 }`n")
+    $plantedWriteVariants = @(Get-DuplicateHelperFindings -Files @($writeVariantsFixture) -SharedNames $script:sharedNames)
+    Assert-True ($plantedWriteVariants.Count -eq 9 -and @($plantedWriteVariants | Where-Object { $_ -like '*Save-Shot*' }).Count -eq 1 -and @($plantedWriteVariants | Where-Object { $_ -like '*Shot' -or $_ -like '*Shot *' }).Count -eq 3 -and @($plantedWriteVariants | Where-Object { $_ -like '*Shot-Pid*' }).Count -eq 1 -and @($plantedWriteVariants | Where-Object { $_ -like '*Format-Rgb*' }).Count -eq 1 -and @($plantedWriteVariants | Where-Object { $_ -like '*Add-Result*' }).Count -eq 2 -and @($plantedWriteVariants | Where-Object { $_ -like '*Invoke-SeamScenario*' }).Count -eq 1 -and @($plantedWriteVariants | Where-Object { $_ -like '*Get-WinUiWindows*' }).Count -eq 1) 'duplicate guard catches item cmdlets, drive-qualified assignments and alias cmdlets over shared names, and leaves function-drive sources and a filesystem New-Item alone'
+    # Reads of the function drive are not writes: a shared scriptblock handed
+    # to a parameter, returned or compared must not be reported.
+    $readFixture = Join-Path $fixtureRoot 'read.ps1'
+    [System.IO.File]::WriteAllText($readFixture, "Add-Result -FindingsSink `${function:Fail}`nInvoke-SeamScenario -Name 'x' -OnFailure `${function:Save-Shot}`n`$sink = `${function:Fail}`nif (`${function:Shot}) { }`n")
+    Assert-True (@(Get-DuplicateHelperFindings -Files @($readFixture) -SharedNames $script:sharedNames).Count -eq 0) 'duplicate guard leaves function-drive reads alone'
     $plantedPalette = @(Get-DuplicateHelperFindings -Files @($dirtyPaletteFixture) -SharedNames $script:sharedNames)
     Assert-True ($plantedPalette.Count -eq 2 -and @($plantedPalette | Where-Object { $_ -like '*defines shared helper Format-Rgb*' }).Count -eq 1 -and @($plantedPalette | Where-Object { $_ -like '*defines shared helper Invoke-PaletteCommand*' }).Count -eq 1) 'duplicate guard catches planted palette and colour helpers'
     Assert-True (@(Get-MissingLibFindings -File $dirtyFixture -LibName 'harness-results.ps1').Count -eq 1) 'lib guard catches a missing dot-source'
@@ -651,6 +802,26 @@ try {
     Assert-True ($listMismatch.Count -gt 0) 'guarded-list comparison reports a consumer the list does not name'
     $plantedNew = @(Get-DuplicateHelperFindings -Files @($dirtyNewFixture) -SharedNames $script:sharedNames)
     Assert-True ($plantedNew.Count -eq 3 -and @($plantedNew | Where-Object { $_ -like '*defines shared helper Get-WinUiWindows*' }).Count -eq 1 -and @($plantedNew | Where-Object { $_ -like '*defines shared helper Find-NameOnPid*' }).Count -eq 1 -and @($plantedNew | Where-Object { $_ -like '*defines shared helper Invoke-SeamScenario*' }).Count -eq 1) 'duplicate guard catches planted enumerator and scenario-wrapper helpers'
+    # The same two spellings inside an otherwise clean consumer, as the
+    # repo-wide guard meets them.
+    $scopedConsumerRoot = Join-Path $fixtureRoot 'scoped-consumer'
+    New-Item -ItemType Directory -Force -Path $scopedConsumerRoot | Out-Null
+    $scopedConsumerFixture = Join-Path $scopedConsumerRoot 'scoped-consumer.ps1'
+    [System.IO.File]::WriteAllText($scopedConsumerFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nfunction script:Shot { 1 }`n")
+    $scopedConsumerPaths = @(Get-LibConsumerFiles -Root $scopedConsumerRoot -LibName 'harness-ui.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1'))
+    $scopedConsumerFindings = @(Get-DuplicateHelperFindings -Files $scopedConsumerPaths -SharedNames $script:sharedNames)
+    Assert-True ($scopedConsumerFindings.Count -eq 1 -and $scopedConsumerFindings[0] -like 'scoped-consumer.ps1:*defines shared helper Shot*') 'full guard catches a scope-qualified duplicate in an unlisted new consumer'
+    $providerConsumerFixture = Join-Path $scopedConsumerRoot 'provider-consumer.ps1'
+    [System.IO.File]::WriteAllText($providerConsumerFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nSet-Item function:Shot { 1 }`n")
+    $providerConsumerPaths = @(Get-LibConsumerFiles -Root $scopedConsumerRoot -LibName 'harness-ui.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1'))
+    $providerConsumerFindings = @(Get-DuplicateHelperFindings -Files $providerConsumerPaths -SharedNames $script:sharedNames)
+    Assert-True ($providerConsumerFindings.Count -eq 2 -and @($providerConsumerFindings | Where-Object { $_ -like 'scoped-consumer.ps1:*' }).Count -eq 1 -and @($providerConsumerFindings | Where-Object { $_ -like 'provider-consumer.ps1:*Shot*' }).Count -eq 1) 'full guard catches a function-drive write in an unlisted new consumer'
+    $readConsumerFixture = Join-Path $scopedConsumerRoot 'read-consumer.ps1'
+    [System.IO.File]::WriteAllText($readConsumerFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nInvoke-SeamScenario -Name 'x' -OnFailure `${function:Save-Shot}`n")
+    $readConsumerPaths = @(Get-LibConsumerFiles -Root $scopedConsumerRoot -LibName 'harness-ui.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1'))
+    $readConsumerFindings = @(Get-DuplicateHelperFindings -Files $readConsumerPaths -SharedNames $script:sharedNames)
+    Assert-True (@($readConsumerFindings | Where-Object { $_ -like 'read-consumer.ps1:*' }).Count -eq 0) 'full guard passes a consumer that only reads the function drive'
+    Assert-True (@($readConsumerFindings | Where-Object { $_ -like 'scoped-consumer.ps1:*' -or $_ -like 'provider-consumer.ps1:*' }).Count -eq 2) 'full guard still reports the two planted consumers beside the reading one'
     Assert-True (@(Get-ShotPidDesktopScopeFindings -File $goodScopeFixture).Count -eq 0) 'desktop-scope guard accepts -DesktopScope Current'
     Assert-True (@(Get-ShotPidDesktopScopeFindings -File $badScopeFixture).Count -eq 1) 'desktop-scope guard rejects a bare Shot-Pid call'
 }
