@@ -296,29 +296,17 @@ public class TestSeamWiringTests
             .OfType<BlockSyntax>().SelectMany(b => b.Statements).First());
         Assert.Equal("!_inputAllowed", livenessFirst.Condition.ToString());
 
-        // The IME commit group (ime-ended / ime-commit / ime-char) is the
-        // fifth gated read: committed text and the finalizer reach a shell
-        // through the same character path.
-        // The settle-interval op is the sixth gated read: it does not type
-        // anything itself, but changing the deadline changes when text is
-        // delivered, so it belongs behind the same opt-in.
-        // The settle-final-grace and settle-fallback ops are the seventh and
-        // eighth for the same reason: they move when text is sent, not what.
-        // The mouse-pos/mouse block is the ninth (pre-existing; this canary had
-        // been left one read short of the source), and surface-focus the tenth:
-        // a focus change reaches the terminal's focus-reporting mode (CSI O /
-        // CSI I on the pty), the same shell-visible class as a keystroke's report.
-        // notification-control is the eleventh: it asks the real toast sink for an
-        // observer control notification, an outward effect like the others. clipboard-answer is
-        // the twelfth: it decides a clipboard security prompt for the next OSC 52 read.
-        //
-        // And nothing else in the seam consults it, so the gate is exactly
-        // those twelve reads wide and cannot have quietly become the gate for
-        // everything.
+        // The IME input ops moved to Testing.TestSeamImeOps.cs; their gate
+        // lives there, and CreateRegistry hands the same flag to the module.
+        // The mouse-pos/mouse block is the pre-existing read, surface-focus
+        // reaches focus reporting, notification-control asks the real toast
+        // sink, and clipboard-answer decides a clipboard prompt.
+        // Nothing else in this file consults the flag, so the gate stays the
+        // exact width of the ops that can put bytes or focus into a shell.
         var mentions = source.Root.DescendantNodes()
             .OfType<IdentifierNameSyntax>()
             .Count(i => i.Identifier.ValueText == "_inputAllowed");
-        Assert.Equal(13, mentions); // the one write, the twelve reads
+        Assert.Equal(10, mentions); // the one write, eight reads, one module handoff
     }
 
     /// <summary>
@@ -348,22 +336,11 @@ public class TestSeamWiringTests
     /// than a reimplementation (a second discovery is a second thing to
     /// drift), and none of it reaches a shipping build.
     /// </summary>
-    /// <remarks>
-    /// Red-first record, taken 2026-10-02 with the op stashed out of the
-    /// dispatch (the test green against it in the same session):
-    /// <code>
-    /// Failed Ghostty.Tests.Wiring.TestSeamWiringTests.TheProfilesOpListsTheRegistry_WithoutOpeningAnything [587 ms]
-    ///   Error Message:
-    ///    expected one '"profiles"' case in ExecuteOnUiThreadAsync, found 0
-    ///   Stack Trace:
-    ///      at Ghostty.Tests.Wiring.ShellSource.Case(String method, String label) in ShellSource.cs:line 319
-    /// </code>
-    /// </remarks>
     [Fact]
     public void TheProfilesOpListsTheRegistry_WithoutOpeningAnything()
     {
-        var source = ShellSource.Load("Testing.TestSeam.cs");
-        var profiles = source.Case("ExecuteOnUiThreadAsync", "\"profiles\"");
+        var source = ShellSource.Load("Testing.TestSeamProfileOps.cs");
+        var profiles = source.Method("Profiles");
         AssertInsideTheBuildGate(source.Root, profiles.Span, "the profiles op");
 
         // The registry's own enumeration, not a reimplementation: the case

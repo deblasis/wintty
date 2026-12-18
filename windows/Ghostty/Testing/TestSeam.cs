@@ -86,7 +86,7 @@ internal static class TestSeam
     /// moves chrome or reports state; send-text runs commands as the user, so
     /// a harness that only drags tabs should not be carrying that power.
     /// </summary>
-    private const string InputEnvVar = "WINTTY_TEST_SEAM_INPUT";
+    internal const string InputEnvVar = "WINTTY_TEST_SEAM_INPUT";
 
     /// <summary>
     /// The pipe is named after the session token, so the name is a secret
@@ -119,6 +119,7 @@ internal static class TestSeam
     private static string? _pipeName;
     private static string? _tokenDigest;
     private static bool _inputAllowed;
+    private static TestSeamOpRegistry? _registry;
 
     /// <summary>
     /// Called once per window from the MainWindow constructor. The first
@@ -135,6 +136,7 @@ internal static class TestSeam
 
         _pipeName = PipeNamePrefix + sessionToken;
         _inputAllowed = Environment.GetEnvironmentVariable(InputEnvVar) == "1";
+        _registry = CreateRegistry(window);
         _tokenDigest = Convert.ToHexString(
             System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sessionToken)))
             .ToLowerInvariant();
@@ -375,34 +377,24 @@ internal static class TestSeam
 
     private static async Task<string> ExecuteAsync(MainWindow window, string line)
     {
-        JsonDocument doc;
-        try
+        if (!TestSeamDispatcher.TryParse(line, out var parsed, out var parseError))
         {
-            doc = JsonDocument.Parse(line);
-        }
-        catch (JsonException ex)
-        {
-            return Error("parse", $"request is not JSON: {ex.Message}");
+            return parseError!;
         }
 
-        using (doc)
+        using (parsed!.Document)
         {
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                || !root.TryGetProperty("op", out var op)
-                || op.ValueKind != JsonValueKind.String)
-            {
-                return Error("parse", "request needs a string 'op'");
-            }
-
-            var opName = op.GetString()!;
+            var opName = parsed.Request.Op;
             try
             {
-                return await RunOnUiThreadAsync(
-                    window,
-                    opName,
-                    () => ExecuteOnUiThreadAsync(window, opName, root),
-                    settle: !IsObserver(opName));
+                return await TestSeamDispatcher.DispatchAsync(
+                    parsed,
+                    _registry!,
+                    (operation, request) => RunOnUiThreadAsync(
+                        window,
+                        opName,
+                        () => operation.Handler(request),
+                        settle: !operation.Observer));
             }
             catch (Exception ex)
             {
@@ -431,6 +423,86 @@ internal static class TestSeam
     private static bool IsObserver(string op) =>
         op is "layout-frame" or "surface-state" or "selected-paint" or "clipboard-grants"
             or "notification-info" or "notification-log";
+
+    private static TestSeamOpRegistry CreateRegistry(MainWindow window)
+    {
+        var registry = new TestSeamOpRegistry();
+        TestSeamImeOps.Register(registry, window, _inputAllowed);
+        TestSeamProfileOps.Register(registry, window);
+        TestSeamOpHandler legacy =
+            request => ExecuteOnUiThreadAsync(window, request.Op, request.Args);
+        registry.Register("chord", IsObserver("chord"), legacy);
+        registry.Register("clipboard-answer", IsObserver("clipboard-answer"), legacy);
+        registry.Register("clipboard-grants", IsObserver("clipboard-grants"), legacy);
+        registry.Register("close", IsObserver("close"), legacy);
+        registry.Register("collapse", IsObserver("collapse"), legacy);
+        registry.Register("config-state", IsObserver("config-state"), legacy);
+        registry.Register("consumed-close-arms", IsObserver("consumed-close-arms"), legacy);
+        registry.Register("consumed-close-drive", IsObserver("consumed-close-drive"), legacy);
+        registry.Register("cycle", IsObserver("cycle"), legacy);
+        registry.Register("drag", IsObserver("drag"), legacy);
+        registry.Register("drag-header", IsObserver("drag-header"), legacy);
+        registry.Register("drag-join", IsObserver("drag-join"), legacy);
+        registry.Register("drag-paced", IsObserver("drag-paced"), legacy);
+        registry.Register("drag-zone", IsObserver("drag-zone"), legacy);
+        registry.Register("element-rects", IsObserver("element-rects"), legacy);
+        registry.Register("focus", IsObserver("focus"), legacy);
+        registry.Register("focus-pane", IsObserver("focus-pane"), legacy);
+        registry.Register("get-state", IsObserver("get-state"), legacy);
+        registry.Register("get-theme", IsObserver("get-theme"), legacy);
+        registry.Register("group", IsObserver("group"), legacy);
+        registry.Register("header-rect", IsObserver("header-rect"), legacy);
+        registry.Register("high-contrast", IsObserver("high-contrast"), legacy);
+        registry.Register("host-key", IsObserver("host-key"), legacy);
+        registry.Register("layout-frame", IsObserver("layout-frame"), legacy);
+        registry.Register("menu", IsObserver("menu"), legacy);
+        registry.Register("mouse", IsObserver("mouse"), legacy);
+        registry.Register("mouse-pos", IsObserver("mouse-pos"), legacy);
+        registry.Register("notices", IsObserver("notices"), legacy);
+        registry.Register("notification-control", IsObserver("notification-control"), legacy);
+        registry.Register("notification-info", IsObserver("notification-info"), legacy);
+        registry.Register("notification-log", IsObserver("notification-log"), legacy);
+        registry.Register("overview-key", IsObserver("overview-key"), legacy);
+        registry.Register("palette-key", IsObserver("palette-key"), legacy);
+        registry.Register("palette-open", IsObserver("palette-open"), legacy);
+        registry.Register("palette-type", IsObserver("palette-type"), legacy);
+        registry.Register("pin", IsObserver("pin"), legacy);
+        registry.Register("probe", IsObserver("probe"), legacy);
+        registry.Register("reload-config", IsObserver("reload-config"), legacy);
+        registry.Register("screen-history", IsObserver("screen-history"), legacy);
+        registry.Register("screen-scroll", IsObserver("screen-scroll"), legacy);
+        registry.Register("screen-text", IsObserver("screen-text"), legacy);
+        registry.Register("scroll", IsObserver("scroll"), legacy);
+        registry.Register("search-key", IsObserver("search-key"), legacy);
+        registry.Register("seed-tabs", IsObserver("seed-tabs"), legacy);
+        registry.Register("select", IsObserver("select"), legacy);
+        registry.Register("selected-paint", IsObserver("selected-paint"), legacy);
+        registry.Register("send-text", IsObserver("send-text"), legacy);
+        registry.Register("split", IsObserver("split"), legacy);
+        registry.Register("surface-colors", IsObserver("surface-colors"), legacy);
+        registry.Register("surface-dormant", IsObserver("surface-dormant"), legacy);
+        registry.Register("surface-fault", IsObserver("surface-fault"), legacy);
+        registry.Register("surface-focus", IsObserver("surface-focus"), legacy);
+        registry.Register("surface-mem", IsObserver("surface-mem"), legacy);
+        registry.Register("surface-refresh", IsObserver("surface-refresh"), legacy);
+        registry.Register("surface-size", IsObserver("surface-size"), legacy);
+        registry.Register("surface-state", IsObserver("surface-state"), legacy);
+        registry.Register("switcher-cells", IsObserver("switcher-cells"), legacy);
+        registry.Register("system-color-scheme", IsObserver("system-color-scheme"), legacy);
+        registry.Register("tab-color", IsObserver("tab-color"), legacy);
+        registry.Register("tab-idle", IsObserver("tab-idle"), legacy);
+        registry.Register("tab-labels", IsObserver("tab-labels"), legacy);
+        registry.Register("tab-status", IsObserver("tab-status"), legacy);
+        registry.Register("terminal-character", IsObserver("terminal-character"), legacy);
+        registry.Register("terminal-key", IsObserver("terminal-key"), legacy);
+        registry.Register("terminal-retire", IsObserver("terminal-retire"), legacy);
+        registry.Register("toggle-layout", IsObserver("toggle-layout"), legacy);
+        registry.Register("toggle-sidebar", IsObserver("toggle-sidebar"), legacy);
+        registry.Register("ui-liveness", IsObserver("ui-liveness"), legacy);
+        registry.Register("unpin", IsObserver("unpin"), legacy);
+        registry.Register("vstrip-resolve", IsObserver("vstrip-resolve"), legacy);
+        return registry;
+    }
 
     /// <summary>
     /// The one marshal: every command, whatever it touches, runs on the
@@ -1542,58 +1614,6 @@ internal static class TestSeam
                 });
             }
 
-            case "profiles":
-            {
-                // Read-only: the registry's resolved visible set, so a
-                // driver can sweep every profile this machine has rather
-                // than hardcode ids out of band. Discovery composes
-                // asynchronously at startup, so a driver that needs the
-                // full set polls until two answers agree. Hidden profiles
-                // are deliberately absent: they are not openable from the
-                // UI either.
-                var registry = App.ProfileRegistry;
-                if (registry is null) return Error(op, "no profile registry");
-                var profiles = registry.Profiles;
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("count", profiles.Count);
-                    if (registry.DefaultProfileId is { } def) json.WriteString("default", def);
-                    else json.WriteNull("default");
-                    json.WriteStartArray("profiles");
-                    foreach (var p in profiles)
-                    {
-                        json.WriteStartObject();
-                        json.WriteString("id", p.Id);
-                        json.WriteString("name", p.Name);
-                        json.WriteString("command", p.Command);
-                        json.WriteBoolean("default", p.IsDefault);
-                        json.WriteBoolean("restartsOnExit", p.RestartOnExit);
-                        json.WriteEndObject();
-                    }
-                    json.WriteEndArray();
-                    json.WriteEndObject();
-                });
-            }
-
-            case "open-profile":
-            {
-                // A new tab on a named profile, through the window's own
-                // funnel: the same call the profile slot chords make.
-                var id = ArgString(args, "id");
-                if (string.IsNullOrEmpty(id)) return Error(op, "id is required");
-                // OpenProfile falls back to the default profile for an id it
-                // cannot resolve; a driver asking for a named profile must
-                // hear that it is not there rather than get a different one.
-                if (App.ProfileRegistry?.Resolve(id) is null)
-                    return Error(op, $"no profile '{id}'");
-                window.OpenProfile(id, Ghostty.Core.Profiles.ProfileLaunchTarget.NewTab);
-                await WaitForLowPriorityAsync(window.DispatcherQueue);
-                return OkWithState(window, manager, op);
-            }
-
             case "surface-size":
             {
                 // The size libghostty holds for a tab's active pane (the
@@ -1942,150 +1962,6 @@ internal static class TestSeam
                     Ghostty.Input.ConsumedCloseKey.TestSeamHeldKeys = null;
                 }
                 return ConsumedCloseArmsJson(window, manager, op, paletteRecovered);
-            }
-
-            case "ime-trace":
-            case "ime-trace-clear":
-            {
-                // Test-only ordering trace: what TSF actually did, in order,
-                // with the sink text at each step. A live run needs this to
-                // tell "the IME committed the preedit" from "we committed it
-                // before the IME's result landed".
-                if (LeafTerminal(manager, args) is not { } traceTerminal)
-                    return Error(op, "no such tab or leaf");
-                if (op == "ime-trace-clear") traceTerminal.TestSeamImeTraceReset();
-                var events = traceTerminal.TestSeamImeTraceSnapshot();
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteStartArray("events");
-                    foreach (var ev in events) json.WriteStringValue(ev);
-                    json.WriteEndArray();
-                    json.WriteEndObject();
-                });
-            }
-
-            case "ime-settle-interval":
-            {
-                // Test-build only: the settle's poll is shorter than an IPC
-                // round trip, so a harness cannot land a write between polls
-                // without stretching it. Gated with the other IME ops: changing
-                // it changes delivery behaviour.
-                if (!_inputAllowed)
-                    return Error(op, $"the IME input ops are off; set {InputEnvVar}=1 to arm them");
-                var ms = ArgInt(args, "ms", 20);
-                if (ms < 1 || ms > 5000) return Error(op, "ms must be 1..5000");
-                Ghostty.Controls.TerminalControl.ImeSettlePollMs = ms;
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("ms", ms);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "ime-settle-fallback":
-            {
-                // Test-build only: the fallback a nothing-was-written settle
-                // waits is the settle's other deadline, and a replay needs to
-                // move it the same way it moves the grace.
-                if (!_inputAllowed)
-                    return Error(op, $"the IME input ops are off; set {InputEnvVar}=1 to arm them");
-                var ms = ArgInt(args, "ms", 1000);
-                if (ms < 1 || ms > 5000) return Error(op, "ms must be 1..5000");
-                Ghostty.Controls.TerminalControl.ImeSettleFallbackMs = ms;
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("ms", ms);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "ime-settle-final-grace":
-            {
-                // Test-build only: the guard between "a non-ASCII result" and
-                // "a write that still replaces it" is short by design, so a
-                // replay needs to move it rather than sleep through it.
-                if (!_inputAllowed)
-                    return Error(op, $"the IME input ops are off; set {InputEnvVar}=1 to arm them");
-                var ms = ArgInt(args, "ms", 50);
-                if (ms < 0 || ms > 5000) return Error(op, "ms must be 0..5000");
-                Ghostty.Controls.TerminalControl.ImeSettleFinalGraceMs = ms;
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("ms", ms);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "ime-set-text":
-            case "ime-started":
-            case "ime-changed":
-            case "ime-ended":
-            case "ime-commit":
-            case "ime-cancel":
-            case "ime-char":
-            case "ime-key":
-            case "ime-state":
-            {
-                if (LeafTerminal(manager, args) is not { } imeTerminal)
-                    return Error(op, "no such tab or leaf");
-                if ((op is "ime-ended" or "ime-commit" or "ime-char" or "ime-key" or "ime-started"
-                        or "ime-set-text")
-                    && !_inputAllowed)
-                    return Error(op, $"the IME input ops are off; set {InputEnvVar}=1 to arm them");
-                switch (op)
-                {
-                    case "ime-set-text":
-                        imeTerminal.TestSeamImeSetText(ArgString(args, "text") ?? "");
-                        break;
-                    case "ime-started":
-                        imeTerminal.TestSeamImeStarted(ArgInt(args, "start", 0));
-                        break;
-                    case "ime-changed":
-                        imeTerminal.TestSeamImeChanged();
-                        break;
-                    case "ime-ended":
-                        imeTerminal.TestSeamImeEnded();
-                        break;
-                    case "ime-commit":
-                        imeTerminal.TestSeamImeCommit();
-                        break;
-                    case "ime-cancel":
-                        imeTerminal.TestSeamImeCancel();
-                        break;
-                    case "ime-char":
-                    {
-                        var text = ArgString(args, "char");
-                        if (string.IsNullOrEmpty(text))
-                            return Error(op, "ime-char needs char");
-                        imeTerminal.TestSeamImeChar(text[0]);
-                        break;
-                    }
-                    case "ime-key":
-                    {
-                        // The key the harness presses, by virtual-key name:
-                        // the same prelude a real KeyDown runs (sync, commit,
-                        // spend the key when the box already applied it).
-                        var name = ArgString(args, "key");
-                        if (string.IsNullOrEmpty(name) ||
-                            !Enum.TryParse<Windows.System.VirtualKey>(name, ignoreCase: true, out var key))
-                            return Error(op, "ime-key needs key");
-                        imeTerminal.TestSeamImeKey(key);
-                        break;
-                    }
-                }
-                return ImeStateJson(imeTerminal, op);
             }
 
             case "terminal-character":
@@ -3210,7 +3086,7 @@ internal static class TestSeam
     /// The terminal at args.tab (default the active tab) and args.leaf, a
     /// leaf index in PaneTree order (default the tab's active leaf).
     /// </summary>
-    private static Ghostty.Controls.TerminalControl? LeafTerminal(TabManager manager, JsonElement args)
+    internal static Ghostty.Controls.TerminalControl? LeafTerminal(TabManager manager, JsonElement args)
     {
         var tab = TabAt(manager, ArgInt(args, "tab", manager.IndexOf(manager.ActiveTab)));
         if (tab is null) return null;
@@ -3492,7 +3368,7 @@ internal static class TestSeam
             json.WriteEndObject();
         });
 
-    private static string OkWithState(MainWindow window, TabManager manager, string op)
+    internal static string OkWithState(MainWindow window, TabManager manager, string op)
         => Json(json =>
         {
             json.WriteStartObject();
@@ -3502,39 +3378,8 @@ internal static class TestSeam
             json.WriteEndObject();
         });
 
-    /// <summary>The one response builder: AOT-safe, reflection-free.</summary>
-    private static string ImeStateJson(Ghostty.Controls.TerminalControl terminal, string op) => Json(json =>
-    {
-        json.WriteStartObject();
-        json.WriteBoolean("ok", true);
-        json.WriteString("op", op);
-        json.WriteBoolean("composing", terminal.TestSeamImeComposing);
-        json.WriteBoolean("untracked", terminal.TestSeamImeUntracked);
-        json.WriteBoolean("keyConsumed", terminal.TestSeamImeKeyConsumed);
-        json.WriteString("sink", terminal.TestSeamImeSink);
-        if (terminal.TestSeamImePreedit is { } preedit) json.WriteString("preedit", preedit);
-        else json.WriteNull("preedit");
-        json.WriteNumber("forwarded", terminal.TestSeamImeForwarded);
-        json.WriteNumber("sinkX", terminal.TestSeamImeSinkX);
-        json.WriteNumber("sinkY", terminal.TestSeamImeSinkY);
-        // A positioned sink is only useful if TSF has it as the focused
-        // element; expose both the element's own state and the tree's
-        // authoritative keyboard-focus answer.
-        json.WriteBoolean("sinkFocused", terminal.TestSeamImeSinkFocused);
-        json.WriteBoolean("sinkHasKeyboardFocus", terminal.TestSeamImeSinkHasKeyboardFocus);
-        json.WriteEndObject();
-    });
-
-    private static string Json(Action<Utf8JsonWriter> write)
-    {
-        using var stream = new MemoryStream();
-        using var json = new Utf8JsonWriter(stream);
-        write(json);
-        // The writer buffers internally; nothing reaches the stream until
-        // this flush. The dispose-time flush is too late for a read.
-        json.Flush();
-        return Encoding.UTF8.GetString(stream.ToArray());
-    }
+    private static string Json(Action<Utf8JsonWriter> write) =>
+        TestSeamResponse.Json(write);
 
     /// <summary>
     /// What an exception IS, not merely what it said. Several types that
@@ -3600,15 +3445,8 @@ internal static class TestSeam
         return null;
     }
 
-    private static string Error(string op, string message)
-        => Json(json =>
-        {
-            json.WriteStartObject();
-            json.WriteBoolean("ok", false);
-            json.WriteString("op", op);
-            json.WriteString("error", message);
-            json.WriteEndObject();
-        });
+    private static string Error(string op, string message) =>
+        TestSeamResponse.Error(op, message);
 
     /// <summary>
     /// The assert surface: manager truth -- order, pin flags, groups and
@@ -3754,54 +3592,20 @@ internal static class TestSeam
 
     // ---- argument readers --------------------------------------------
 
-    private static string? ArgString(JsonElement args, string name)
-        => args.ValueKind == JsonValueKind.Object
-           && args.TryGetProperty(name, out var value)
-           && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
+    private static string? ArgString(JsonElement args, string name) =>
+        TestSeamArgs.String(args, name);
 
-    private static int ArgInt(JsonElement args, string name, int fallback)
-        => args.ValueKind == JsonValueKind.Object
-           && args.TryGetProperty(name, out var value)
-           && value.ValueKind == JsonValueKind.Number
-            ? value.GetInt32()
-            : fallback;
+    private static int ArgInt(JsonElement args, string name, int fallback) =>
+        TestSeamArgs.Int(args, name, fallback);
 
-    private static bool ArgBool(JsonElement args, string name, bool fallback)
-        => args.ValueKind == JsonValueKind.Object
-           && args.TryGetProperty(name, out var value)
-           && value.ValueKind is JsonValueKind.True or JsonValueKind.False
-            ? value.GetBoolean()
-            : fallback;
+    private static bool ArgBool(JsonElement args, string name, bool fallback) =>
+        TestSeamArgs.Bool(args, name, fallback);
 
-    private static List<string> ArgStrings(JsonElement args, string name)
-    {
-        var result = new List<string>();
-        if (args.ValueKind == JsonValueKind.Object
-            && args.TryGetProperty(name, out var value)
-            && value.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in value.EnumerateArray())
-                if (item.ValueKind == JsonValueKind.String)
-                    result.Add(item.GetString()!);
-        }
-        return result;
-    }
+    private static List<string> ArgStrings(JsonElement args, string name) =>
+        TestSeamArgs.Strings(args, name);
 
-    private static List<int> ArgInts(JsonElement args, string name)
-    {
-        var result = new List<int>();
-        if (args.ValueKind == JsonValueKind.Object
-            && args.TryGetProperty(name, out var value)
-            && value.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in value.EnumerateArray())
-                if (item.ValueKind == JsonValueKind.Number)
-                    result.Add(item.GetInt32());
-        }
-        return result;
-    }
+    private static List<int> ArgInts(JsonElement args, string name) =>
+        TestSeamArgs.Ints(args, name);
 
     /// <summary>
     /// The palette's own name table rather than Enum.TryParse: the seam
