@@ -102,7 +102,7 @@ fn terminfoDir(buf: []u8, resources_dir: ?[]const u8) ?[]const u8 {
 /// This is also not the only place TERM is decided for a Windows child;
 /// `cli/ssh.zig` sets it for a remote host it has provisioned. And
 /// `env-override` is applied after this, so a user can force any value.
-fn setupTermEnv(
+pub fn setupTermEnv(
     env: *EnvMap,
     resources_dir: ?[]const u8,
     term: []const u8,
@@ -322,7 +322,7 @@ pub const term_features: []const u8 = "T3LrMSc7UUw18Ts3BFGsGoSyHNoSx";
 /// Write `TERM_FEATURES` into a child's environment. Separate from the
 /// constant for the same reason as `applyTermEnv`: a test that the put was
 /// dropped is a failure on this line, not a silent change elsewhere.
-fn applyTermFeaturesEnv(env: *EnvMap) !void {
+pub fn applyTermFeaturesEnv(env: *EnvMap) !void {
     try env.put("TERM_FEATURES", term_features);
 }
 
@@ -614,7 +614,7 @@ fn wslDistroSlug(buf: []u8, name: []const u8) []const u8 {
 /// Side-effecting and entirely best-effort: any failure degrades to a
 /// warning, and the install script bails without `tic`. Never affects the
 /// spawned argv.
-fn maybeProvisionWslTerminfo(
+pub fn maybeProvisionWslTerminfo(
     alloc: Allocator,
     argv: []const [:0]const u8,
 ) void {
