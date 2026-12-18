@@ -56,13 +56,13 @@ fn letterLeaf(comptime name: []const u8) []const u8 {
 
 /// The format of a hashed-layout leaf: the entry name's first character as
 /// two lowercase hex digits, then the name. Held here because
-/// `termio.Exec.terminfoHasEntry` derives the same shape at runtime for
+/// `terminfoHasEntry` (termio/terminfo_env.zig) derives the same shape at runtime for
 /// arbitrary entry names and formats it with this exact string.
 pub const hashed_leaf_format = "{x:0>2}/{s}";
 
 /// Where tic's hashed database layout puts an entry named `name`: the first
 /// character as two lowercase hex digits. This is what `tic -x` writes
-/// (measured: `78/xterm-ghostty`), and `termio.Exec.terminfoHasEntry`
+/// (measured: `78/xterm-ghostty`), and `terminfoHasEntry` (termio/terminfo_env.zig)
 /// derives the same shape at runtime when it reads a database back.
 fn hashedLeaf(comptime name: []const u8) []const u8 {
     return std.fmt.comptimePrint(hashed_leaf_format, .{ name[0], name });

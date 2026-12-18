@@ -41,4 +41,5 @@ test {
     _ = @import("termio/write_limit.zig");
     _ = @import("termio/conpty_handshake.zig");
     _ = @import("termio/windows_command.zig");
+    _ = @import("termio/terminfo_env.zig");
 }
