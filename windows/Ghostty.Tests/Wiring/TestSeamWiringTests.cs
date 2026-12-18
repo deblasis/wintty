@@ -800,7 +800,8 @@ public class TestSeamWiringTests
         // `catch (COMException e) { Error(op, e.Message); }` is a different
         // identifier and would walk straight through a substring rule.
         Assert.DoesNotContain(
-            SeamModules().SelectMany(module => module.Root.Calls("Error")),
+            SeamModules().SelectMany(module =>
+                module.Root.Calls("Error").Concat(module.Root.Calls("TestSeamResponse.Error"))),
             c => c.ArgumentList.Arguments.Count > 1
                  && c.ArgumentList.Arguments[1].Expression is MemberAccessExpressionSyntax m
                  && m.Name.Identifier.ValueText == "Message");
