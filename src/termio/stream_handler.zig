@@ -171,8 +171,11 @@ pub const StreamHandler = struct {
     /// Whether a program may resize the window (CSI 8 t, and the window
     /// half of DECCOLM). Mirrors Surface's config gate: the core grid
     /// follows a resize request synchronously only when the host will
-    /// follow it with the window.
-    vt_window_resize_allowed: bool = false,
+    /// follow it with the window. The default is the config's default
+    /// (`vt-window-resize-allowed`), so a handler built without a config
+    /// behaves like one built with the default config. The product always
+    /// copies the config value in; only a handler with none reads this.
+    vt_window_resize_allowed: bool = true,
 
     /// Whether the embedder consumes program status reports (OSC 7501).
     /// While false the support query goes unanswered and reports, resets
@@ -5431,4 +5434,19 @@ test "XTWINOPS 8 clamps the core grid before the host answers" {
     // its decision.
     const counts = th.drain();
     try testing.expectEqual(@as(usize, 2), counts.resize_count);
+}
+
+test "a handler built with no config lets a program resize the grid, as the default config does" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // The product always hands the handler its config, so this default is
+    // never the one a user runs. It should still agree with the config's:
+    // a handler that says no where the default says yes makes a test of
+    // the default behaviour test something else.
+    th.feed("\x1b[8;22;74t");
+    try testing.expectEqual(@as(usize, 74), th.term.cols);
+    try testing.expectEqual(@as(usize, 22), th.term.rows);
 }
