@@ -65,23 +65,6 @@ public static class MzMD {
 }
 '@
 
-function Get-WinUiWindows([uint32]$ProcId) {
-    $hits = [System.Collections.Generic.List[object]]::new()
-    $cb = [MzMD+EnumProc]{
-        param($h,$lp)
-        [uint32]$o=0; [void][MzMD]::GetWindowThreadProcessId($h,[ref]$o)
-        if ($o -ne $ProcId -or -not [MzMD]::IsWindowVisible($h)) { return $true }
-        if ([MzMD]::ClassOf($h) -ne 'WinUIDesktopWin32WindowClass') { return $true }
-        $hwnd64 = $h.ToInt64()
-        $rc = [MzMD]::RectOf($hwnd64)
-        if ($null -eq $rc) { return $true }
-        $hits.Add([pscustomobject]@{ Hwnd64=$hwnd64; Title=[MzMD]::TitleOf($h); Area=($rc.W*$rc.Hh) })
-        return $true
-    }
-    [void][MzMD]::EnumWindows($cb,[IntPtr]::Zero)
-    return $hits | Sort-Object Area -Descending
-}
-
 function Read-ConfigKey([string]$path, [string]$key) {
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     foreach ($line in [IO.File]::ReadAllLines($path)) {
@@ -100,24 +83,6 @@ function Show-El($el) {
         Start-Sleep -Milliseconds 300
         Write-Host 'scrolled into view'
     } catch { }
-}
-
-function Find-NameOnPid([uint32]$ProcId, [string]$name) {
-    $found = $null
-    $cb = [MzMD+EnumProc]{
-        param($h,$lp)
-        [uint32]$o=0; [void][MzMD]::GetWindowThreadProcessId($h,[ref]$o)
-        if ($o -ne $ProcId -or -not [MzMD]::IsWindowVisible($h)) { return $true }
-        try {
-            $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
-            $el = Find-Name $root $name
-            if ($null -ne $el) { $script:foundEl = $el }
-        } catch { }
-        return $true
-    }
-    $script:foundEl = $null
-    [void][MzMD]::EnumWindows($cb,[IntPtr]::Zero)
-    return $script:foundEl
 }
 
 function Find-ComboNearName($root, [string]$name) {

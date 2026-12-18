@@ -104,23 +104,6 @@ public static class SNz {
 }
 '@
 
-function Get-WinUiWindows([uint32]$ProcId) {
-    $hits = [System.Collections.Generic.List[object]]::new()
-    $cb = [SNz+EnumProc]{
-        param($h,$lp)
-        [uint32]$o=0; [void][SNz]::GetWindowThreadProcessId($h,[ref]$o)
-        if ($o -ne $ProcId -or -not [SNz]::IsWindowVisible($h)) { return $true }
-        if ([SNz]::ClassOf($h) -ne 'WinUIDesktopWin32WindowClass') { return $true }
-        $hwnd64 = $h.ToInt64()
-        $rc = [SNz]::RectOf($hwnd64)
-        if ($null -eq $rc) { return $true }
-        $hits.Add([pscustomobject]@{ Hwnd64=$hwnd64; Title=[SNz]::TitleOf($h); Area=($rc.W*$rc.Hh) })
-        return $true
-    }
-    [void][SNz]::EnumWindows($cb,[IntPtr]::Zero)
-    return $hits | Sort-Object Area -Descending
-}
-
 function Test-SplashVisible([int]$ProcId) {
     $script:splashSeen = $false
     $cb = [SNz+EnumProc]{

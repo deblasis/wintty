@@ -48,9 +48,10 @@ $expectedUi = @(
     'Get-UiaRoot', 'Find-Name', 'Find-ById', 'Wait-Name', 'Wait-UiaById',
     'Get-ListItemAncestor', 'Invoke-El', 'ConvertTo-ShotSlug', 'Shot', 'Shot-Pid',
     'Save-Shot', 'Get-WindowShot', 'Format-Rgb', 'Format-RgbCsv',
-    'Invoke-Chord', 'Open-Palette', 'Set-PaletteFilter', 'Invoke-PaletteRow', 'Invoke-PaletteCommand'
+    'Invoke-Chord', 'Open-Palette', 'Set-PaletteFilter', 'Invoke-PaletteRow', 'Invoke-PaletteCommand',
+    'Get-WinUiWindows', 'Find-NameOnPid'
 )
-$expectedResults = @('Add-Result')
+$expectedResults = @('Add-Result', 'Get-ScenarioFailureClass', 'Invoke-ResultScenario', 'Invoke-SeamScenario')
 foreach ($name in @($expectedUi + $expectedResults)) {
     Assert-True ([bool](Get-Command $name -CommandType Function -ErrorAction SilentlyContinue)) "shared helper exports $name"
 }
@@ -169,6 +170,38 @@ Assert-True ($null -eq (Save-Shot 0 'missing-rect')) 'Save-Shot returns silently
 Assert-Throws { Save-Shot 0 'missing-rect' -ThrowOnMiss } '*HARVEST_MISS: degenerate rect for missing-rect*' 'Save-Shot -ThrowOnMiss reports a missing rect'
 Assert-Throws { Get-WindowShot 0 } '*HARVEST_MISS: degenerate window rect*' 'Get-WindowShot reports a missing rect'
 Assert-Throws { Get-WindowShot 0 -MissMessage 'HARVEST_MISS: the window has no usable rect' } '*the window has no usable rect*' 'Get-WindowShot takes the miss message the caller used'
+
+# ---- desktop enumerators -----------------------------------------------------
+
+$winProbe = @(Get-WinUiWindows ([uint32]0))
+Assert-True ($winProbe.Count -eq 0) 'Get-WinUiWindows reads the calling desktop for pid 0 without error'
+Assert-True ($null -eq (Find-NameOnPid 0 'no-such-control')) 'Find-NameOnPid returns null when no window owns the pid'
+
+# Shot-Pid must dispatch to the enumerator the scope names. Stub both so a
+# change that widens Current to every desktop fails on the observed call.
+& {
+    $script:scopeCalls = [System.Collections.Generic.List[string]]::new()
+    $script:shotNames = [System.Collections.Generic.List[string]]::new()
+    function Get-WinUiWindows([uint32]$ProcId) {
+        $script:scopeCalls.Add('current')
+        return @([pscustomobject]@{ Hwnd64 = 0; Title = 'current-window'; Area = 1 })
+    }
+    function Get-SeamWinUiWindows([uint32]$ProcId) {
+        $script:scopeCalls.Add('all')
+        return @([pscustomobject]@{ Hwnd64 = 0; Title = 'all-window'; Area = 1 })
+    }
+    function Shot($Target, [string]$Name, [switch]$ThrowOnMiss, [switch]$LogTitle) {
+        $script:shotNames.Add($Name)
+    }
+    Shot-Pid 1 'p' -DesktopScope Current
+    Assert-True ($script:scopeCalls[-1] -eq 'current' -and $script:shotNames[-1] -eq 'p-0-current-window') 'Shot-Pid -DesktopScope Current enumerates only the current desktop'
+    $script:scopeCalls.Clear(); $script:shotNames.Clear()
+    Shot-Pid 1 'p' -DesktopScope All
+    Assert-True ($script:scopeCalls[-1] -eq 'all' -and $script:shotNames[-1] -eq 'p-0-all-window') 'Shot-Pid -DesktopScope All enumerates every desktop'
+    $script:scopeCalls.Clear(); $script:shotNames.Clear()
+    Shot-Pid 1 'p'
+    Assert-True ($script:scopeCalls[-1] -eq 'all' -and $script:shotNames[-1] -eq 'p-0-all-window') 'Shot-Pid defaults to All desktops'
+}
 
 # ---- seam chords and the palette -------------------------------------------
 
@@ -314,9 +347,64 @@ $row = $script:Results[1]
 Assert-True ($row.ok -eq $false -and $row.class -eq 'harness') 'Add-Result stores the failing verdict'
 Assert-True ($failOut -match 'FAIL case-fail \[harness\] broken setup') 'Add-Result prints the FAIL line'
 
-# ---- AST guard: no local copies in migrated harnesses ------------------------
+Assert-True ((Get-ScenarioFailureClass 'PRODUCT_FAIL: text') -eq 'product') 'Get-ScenarioFailureClass classifies PRODUCT_* as product'
+Assert-True ((Get-ScenarioFailureClass 'APP_EXIT: gone') -eq 'product') 'Get-ScenarioFailureClass classifies APP_EXIT* as product'
+Assert-True ((Get-ScenarioFailureClass 'setup broke') -eq 'harness') 'Get-ScenarioFailureClass classifies other messages as harness'
+Assert-True ((Get-ScenarioFailureClass "unknown op 'profiles' is missing" @("*unknown op 'profiles'*")) -eq 'harness') 'Get-ScenarioFailureClass lets a harness pattern override a product-looking message'
 
-$script:sharedNames = @($expectedUi + $expectedResults)
+& {
+    $script:Results = [System.Collections.Generic.List[object]]::new()
+    $script:sessionObj = [pscustomobject]@{ Proc = [pscustomobject]@{ HasExited = $false; ExitCode = 0 } }
+    Invoke-ResultScenario -Name 'row-pass' -Session { $script:sessionObj } -Body { 'row detail' }
+    Assert-True ($script:Results.Count -eq 1 -and $script:Results[0].name -eq 'row-pass' -and $script:Results[0].ok -eq $true -and $script:Results[0].class -eq 'product' -and $script:Results[0].detail -eq 'row detail') 'Invoke-ResultScenario records a passing row with the body detail'
+    Invoke-ResultScenario -Name 'row-harness' -Session { $script:sessionObj } -Body { throw 'setup broke' }
+    Assert-True ($script:Results[1].ok -eq $false -and $script:Results[1].class -eq 'harness' -and $script:Results[1].detail -like 'setup broke*') 'Invoke-ResultScenario records an unclassified throw as harness'
+    Invoke-ResultScenario -Name 'row-product' -Session { $script:sessionObj } -Body { throw 'PRODUCT_FAIL: wrong paint' }
+    Assert-True ($script:Results[2].class -eq 'product' -and $script:Results[2].detail -like 'PRODUCT_FAIL: wrong paint*') 'Invoke-ResultScenario classifies PRODUCT_FAIL as product'
+    Invoke-ResultScenario -Name 'row-pin-gap' -Session { $script:sessionObj } -Body { throw "unknown op 'profiles' is missing" } -HarnessPatterns @("*unknown op 'profiles'*")
+    Assert-True ($script:Results[3].class -eq 'harness') 'Invoke-ResultScenario -HarnessPatterns keeps a pin-gap message in harness'
+    $script:sessionObj.Proc.HasExited = $true; $script:sessionObj.Proc.ExitCode = 9
+    $script:rowBodyRan = $false
+    Invoke-ResultScenario -Name 'row-exited' -Session { $script:sessionObj } -Body { $script:rowBodyRan = $true; 'ignored' }
+    Assert-True ($script:Results[4].ok -eq $false -and $script:Results[4].class -eq 'product' -and $script:Results[4].detail -like '*APP_EXIT*9*' -and -not $script:rowBodyRan) 'Invoke-ResultScenario skips the body after an app exit'
+}
+
+& {
+    $script:ExePath = 'C:\fake\Wintty.exe'
+    $script:Config = 'config text'
+    $script:Scenarios = [System.Collections.Generic.List[object]]::new()
+    $script:startCalls = [System.Collections.Generic.List[object]]::new()
+    $script:stopCalls = [System.Collections.Generic.List[string]]::new()
+    $script:crashGrew = $false
+    $script:guardContext = ''
+    function Get-SeamSessionMark { return 7 }
+    function Assert-NoWinttyFrom { param($ExePath, $Context) $script:guardContext = $Context }
+    function Start-SeamSession {
+        param($ExePath, $ConfigText, [string]$TraceFile = '')
+        $script:startCalls.Add([pscustomobject]@{ ExePath = $ExePath; ConfigText = $ConfigText; TraceFile = $TraceFile })
+        return [pscustomobject]@{ Hwnd64 = 4242; Proc = [pscustomobject]@{ HasExited = $false; ExitCode = 0 } }
+    }
+    function Stop-SeamSession { param($Session) $script:stopCalls.Add('stop') }
+    function Test-SeamCrashLogWritten { param([int]$Since = 0) return $script:crashGrew }
+    Invoke-SeamScenario -Name 'sc-ok' -Body { param($s) 'body detail' } -Context 'The test scenario' -StartArguments @{ TraceFile = 'trace-sc-ok.trace' }
+    Assert-True ($script:Scenarios.Count -eq 1 -and $script:Scenarios[0].ok -eq $true -and $script:Scenarios[0].class -eq '' -and $script:Scenarios[0].error -eq '') 'Invoke-SeamScenario records a passing scenario row'
+    Assert-True ($script:startCalls[0].ExePath -eq $script:ExePath -and $script:startCalls[0].ConfigText -eq $script:Config -and $script:startCalls[0].TraceFile -eq 'trace-sc-ok.trace') 'Invoke-SeamScenario starts with the script config and splatted arguments'
+    Assert-True ($script:guardContext -eq 'The test scenario' -and $script:MainHwnd64 -eq 4242 -and $script:stopCalls.Count -eq 1) 'Invoke-SeamScenario guards, records the hwnd and stops the session'
+    $script:stopCalls.Clear()
+    Invoke-SeamScenario -Name 'sc-fail' -Body { param($s) throw 'PRODUCT_FAIL: bad state' } -Context 'The test scenario' -OnFailure { param($s, $n) $script:stopCalls.Add("failure:$($s.Hwnd64):$n") }
+    Assert-True ($script:Scenarios[1].ok -eq $false -and $script:Scenarios[1].class -eq 'product' -and $script:Scenarios[1].error -like '*PRODUCT_FAIL: bad state*') 'Invoke-SeamScenario records a product throw'
+    Assert-True ($script:stopCalls[-1] -eq 'stop' -and $script:stopCalls[-2] -eq 'failure:4242:sc-fail') 'Invoke-SeamScenario runs OnFailure before teardown with the session and name'
+    Invoke-SeamScenario -Name 'sc-count' -Body { param($s) throw 'COUNT_MISS: mismatch' } -ProductPatterns @('PRODUCT_*', 'APP_EXIT*', 'COUNT_MISS*')
+    Assert-True ($script:Scenarios[2].class -eq 'product') 'Invoke-SeamScenario -ProductPatterns extends the product prefixes'
+    Invoke-SeamScenario -Name 'sc-exit' -Body { param($s) $s.Proc.HasExited = $true; $s.Proc.ExitCode = 11 }
+    Assert-True ($script:Scenarios[3].class -eq 'product' -and $script:Scenarios[3].error -like '*APP_EXIT*11*') 'Invoke-SeamScenario records an app exit after the body as product'
+    $script:crashGrew = $true
+    Invoke-SeamScenario -Name 'sc-crash' -Body { param($s) }
+    Assert-True ($script:Scenarios[4].ok -eq $false -and $script:Scenarios[4].class -eq 'product' -and $script:Scenarios[4].error -like '*crash.log grew during the scenario*') 'Invoke-SeamScenario records crash.log growth as product'
+    $script:crashGrew = $false
+}
+
+# ---- AST guard: no local copies in migrated harnesses ------------------------
 
 function Get-DuplicateHelperFindings([string[]]$Files, [string[]]$SharedNames) {
     $findings = [System.Collections.Generic.List[string]]::new()
@@ -389,21 +477,74 @@ $script:migratedResults = @(
     'seam-ime-bytes.ps1',
     'seam-initial-size.ps1',
     'seam-keyboard-protocol.ps1',
-    'seam-session-resume.ps1'
+    'seam-session-resume.ps1',
+    'frame-keybind-check.ps1',
+    'mouse-fuzz-tab-drag.ps1',
+    'pane-focus-tab-switch.ps1'
 )
 
-$uiPaths = @($script:migratedUi | ForEach-Object { Join-Path $PSScriptRoot $_ })
-$resultPaths = @($script:migratedResults | ForEach-Object { Join-Path $PSScriptRoot $_ })
-$dups = @(Get-DuplicateHelperFindings -Files @($uiPaths + $resultPaths) -SharedNames $script:sharedNames)
-Assert-True ($dups.Count -eq 0) ("migrated scripts define no shared helper again: " + ($dups -join '; '))
-foreach ($path in $uiPaths) {
-    $missing = @(Get-MissingLibFindings -File $path -LibName 'harness-ui.ps1')
-    Assert-True ($missing.Count -eq 0) ("$([System.IO.Path]::GetFileName($path)) dot-sources lib/harness-ui.ps1")
+# A script may not redefine a name exported by a library it dot-sources. The
+# check is per library: a harness that loads only harness-results is free to
+# keep a local Invoke-Chord with its own semantics, because nothing it loads
+# exports that name.
+$script:libraryNames = @{
+    'harness-ui.ps1'      = $expectedUi
+    'harness-results.ps1' = $expectedResults
 }
-foreach ($path in $resultPaths) {
-    $missing = @(Get-MissingLibFindings -File $path -LibName 'harness-results.ps1')
-    Assert-True ($missing.Count -eq 0) ("$([System.IO.Path]::GetFileName($path)) dot-sources lib/harness-results.ps1")
+foreach ($lib in 'harness-ui.ps1', 'harness-results.ps1') {
+    $members = if ($lib -eq 'harness-ui.ps1') { $script:migratedUi } else { $script:migratedResults }
+    $paths = @($members | ForEach-Object { Join-Path $PSScriptRoot $_ })
+    $dups = @(Get-DuplicateHelperFindings -Files $paths -SharedNames $script:libraryNames[$lib])
+    Assert-True ($dups.Count -eq 0) ("scripts loading $lib define none of its helpers again: " + ($dups -join '; '))
+    foreach ($path in $paths) {
+        $missing = @(Get-MissingLibFindings -File $path -LibName $lib)
+        Assert-True ($missing.Count -eq 0) ("$([System.IO.Path]::GetFileName($path)) dot-sources lib/$lib")
+    }
 }
+# The union still guards the fixture negative controls below.
+$script:sharedNames = @($expectedUi + $expectedResults)
+
+# The settings harness's one Shot-Pid call must keep the current-desktop read.
+function Get-ShotPidDesktopScopeFindings([string]$File) {
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($File, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0) { return @("parse error: $($errors[0].Message)") }
+    $calls = @($ast.FindAll({
+                param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
+                    $n.GetCommandName() -eq 'Shot-Pid'
+            }, $true))
+    if ($calls.Count -eq 0) { return @('no Shot-Pid call') }
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($call in $calls) {
+        $els = @($call.CommandElements)
+        $scoped = $false
+        for ($i = 0; $i -lt ($els.Count - 1); $i++) {
+            if ($els[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and
+                $els[$i].ParameterName -eq 'DesktopScope' -and
+                $els[$i + 1] -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                $els[$i + 1].Value -eq 'Current') { $scoped = $true; break }
+        }
+        if (-not $scoped) { $out.Add("line $($call.Extent.StartLineNumber) does not pass -DesktopScope Current") }
+    }
+    return $out.ToArray()
+}
+
+$settingsPath = Join-Path $PSScriptRoot 'mouse-fuzz-settings.ps1'
+$scopeFindings = @(Get-ShotPidDesktopScopeFindings -File $settingsPath)
+Assert-True ($scopeFindings.Count -eq 0) ("mouse-fuzz-settings.ps1 Shot-Pid keeps current-desktop scope: " + ($scopeFindings -join '; '))
+
+# Get-WinUiWindows itself must stay the calling-desktop walk, never delegating
+# to the all-desktops reader.
+$uiAst = $null
+$uiTokens = $null; $uiErrors = $null
+$uiAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'lib/harness-ui.ps1'), [ref]$uiTokens, [ref]$uiErrors)
+$enumFn = @($uiAst.FindAll({
+            param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -eq 'Get-WinUiWindows'
+        }, $true)) | Select-Object -First 1
+Assert-True ($null -ne $enumFn) 'lib/harness-ui.ps1 defines Get-WinUiWindows'
+Assert-True ($null -ne $enumFn -and $enumFn.Extent.Text -match '\[SeamWin\]::EnumWindows' -and
+    $enumFn.Extent.Text -notmatch 'Get-SeamWinUiWindows|SeamDesk') 'Get-WinUiWindows enumerates the calling desktop only'
 
 # The guard's own negative control: a fixture with a planted duplicate must
 # be reported, and the clean fixture must not be.
@@ -416,12 +557,22 @@ try {
     [System.IO.File]::WriteAllText($dirtyFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nfunction Shot { 1 }`n")
     $dirtyPaletteFixture = Join-Path $fixtureRoot 'dirty-palette.ps1'
     [System.IO.File]::WriteAllText($dirtyPaletteFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nfunction Format-Rgb { 1 }`nfunction Invoke-PaletteCommand { 1 }`n")
+    $dirtyNewFixture = Join-Path $fixtureRoot 'dirty-new.ps1'
+    [System.IO.File]::WriteAllText($dirtyNewFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nfunction Get-WinUiWindows { 1 }`nfunction Find-NameOnPid { 1 }`nfunction Invoke-SeamScenario { 1 }`n")
+    $goodScopeFixture = Join-Path $fixtureRoot 'scope-good.ps1'
+    $badScopeFixture = Join-Path $fixtureRoot 'scope-bad.ps1'
+    [System.IO.File]::WriteAllText($goodScopeFixture, "Shot-Pid `$pid32 'all' -DesktopScope Current`n")
+    [System.IO.File]::WriteAllText($badScopeFixture, "Shot-Pid `$pid32 'all'`n")
     Assert-True (@(Get-DuplicateHelperFindings -Files @($cleanFixture) -SharedNames $script:sharedNames).Count -eq 0) 'duplicate guard passes a clean fixture'
     $planted = @(Get-DuplicateHelperFindings -Files @($dirtyFixture) -SharedNames $script:sharedNames)
     Assert-True ($planted.Count -eq 1 -and $planted[0] -like 'dirty.ps1:*defines shared helper Shot*') 'duplicate guard catches a planted Shot definition'
     $plantedPalette = @(Get-DuplicateHelperFindings -Files @($dirtyPaletteFixture) -SharedNames $script:sharedNames)
     Assert-True ($plantedPalette.Count -eq 2 -and @($plantedPalette | Where-Object { $_ -like '*defines shared helper Format-Rgb*' }).Count -eq 1 -and @($plantedPalette | Where-Object { $_ -like '*defines shared helper Invoke-PaletteCommand*' }).Count -eq 1) 'duplicate guard catches planted palette and colour helpers'
     Assert-True (@(Get-MissingLibFindings -File $dirtyFixture -LibName 'harness-results.ps1').Count -eq 1) 'lib guard catches a missing dot-source'
+    $plantedNew = @(Get-DuplicateHelperFindings -Files @($dirtyNewFixture) -SharedNames $script:sharedNames)
+    Assert-True ($plantedNew.Count -eq 3 -and @($plantedNew | Where-Object { $_ -like '*defines shared helper Get-WinUiWindows*' }).Count -eq 1 -and @($plantedNew | Where-Object { $_ -like '*defines shared helper Find-NameOnPid*' }).Count -eq 1 -and @($plantedNew | Where-Object { $_ -like '*defines shared helper Invoke-SeamScenario*' }).Count -eq 1) 'duplicate guard catches planted enumerator and scenario-wrapper helpers'
+    Assert-True (@(Get-ShotPidDesktopScopeFindings -File $goodScopeFixture).Count -eq 0) 'desktop-scope guard accepts -DesktopScope Current'
+    Assert-True (@(Get-ShotPidDesktopScopeFindings -File $badScopeFixture).Count -eq 1) 'desktop-scope guard rejects a bare Shot-Pid call'
 }
 finally {
     Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue

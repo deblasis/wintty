@@ -75,23 +75,6 @@ public static class MzS {
 }
 '@
 
-function Get-WinUiWindows([uint32]$ProcId) {
-    $hits = [System.Collections.Generic.List[object]]::new()
-    $cb = [MzS+EnumProc]{
-        param($h,$lp)
-        [uint32]$o=0; [void][MzS]::GetWindowThreadProcessId($h,[ref]$o)
-        if ($o -ne $ProcId -or -not [MzS]::IsWindowVisible($h)) { return $true }
-        if ([MzS]::ClassOf($h) -ne 'WinUIDesktopWin32WindowClass') { return $true }
-        $hwnd64 = $h.ToInt64()
-        $rc = [MzS]::RectOf($hwnd64)
-        if ($null -eq $rc) { return $true }
-        $hits.Add([pscustomobject]@{ Hwnd64=$hwnd64; Title=[MzS]::TitleOf($h); Area=($rc.W*$rc.Hh) })
-        return $true
-    }
-    [void][MzS]::EnumWindows($cb,[IntPtr]::Zero)
-    return $hits | Sort-Object Area -Descending
-}
-
 function Select-Nav($root, [string]$name) {
     $el = Find-Name $root $name
     if ($null -eq $el) { throw "HARVEST_MISS: nav '$name'" }
@@ -155,7 +138,7 @@ try {
     $settingsTitle = $settings.Title
     Write-Host "settings hwnd=$settingsHwnd title=$settingsTitle"
     Shot $settingsHwnd '01-settings-open' -ThrowOnMiss -LogTitle
-    Shot-Pid $pid32 '01b-all' -ThrowOnMiss -LogTitle -LogCount
+    Shot-Pid $pid32 '01b-all' -DesktopScope Current -ThrowOnMiss -LogTitle -LogCount
 
     $sroot = [System.Windows.Automation.AutomationElement]::FromHandle([MzS]::P($settingsHwnd))
     # Keybindings last: ItemsSource of internal row types can kill the UI thread.

@@ -175,9 +175,66 @@ function Save-Shot {
         -AssertClear:$AssertClear -PassThru:$PassThru
 }
 
-function Shot-Pid([uint32]$ProcId, [string]$Prefix, [switch]$ThrowOnMiss, [switch]$LogTitle, [switch]$LogCount) {
+# The process's visible WinUI top-level windows on the CALLING THREAD'S
+# desktop, largest first: Hwnd64, Title, Area. Get-SeamWinUiWindows walks every
+# desktop of the window station and answers for an app on a private desktop
+# too; this one is the narrower read a harness that launched on the default
+# desktop uses when it must not pick up windows from another one.
+function Get-WinUiWindows([uint32]$ProcId) {
+    $hits = [System.Collections.Generic.List[object]]::new()
+    $cb = [SeamWin+EnumProc]{
+        param($h, $lp)
+        [uint32]$owner = 0; [void][SeamWin]::GetWindowThreadProcessId($h, [ref]$owner)
+        if ($owner -ne $ProcId -or -not [SeamWin]::IsWindowVisible($h)) { return $true }
+        if ([SeamWin]::ClassOf($h) -ne 'WinUIDesktopWin32WindowClass') { return $true }
+        $hwnd64 = $h.ToInt64()
+        $rc = [SeamWin]::RectOf($hwnd64)
+        if ($null -eq $rc) { return $true }
+        $hits.Add([pscustomobject]@{ Hwnd64 = $hwnd64; Title = [SeamWin]::TitleOf($h); Area = ($rc.W * $rc.Hh) })
+        return $true
+    }
+    [void][SeamWin]::EnumWindows($cb, [IntPtr]::Zero)
+    return $hits | Sort-Object Area -Descending
+}
+
+# The element named $Name under the process's visible top-level windows, on
+# the calling desktop. Every window is walked, so when more than one holds a
+# match the LAST one enumerated answers - the rule the harness this came from
+# relied on. Unlike Get-WinUiWindows this asks nothing about class or rect:
+# the caller is hunting a named control that may sit on a small window.
+function Find-NameOnPid([uint32]$ProcId, [string]$Name) {
+    $script:foundNameOnPid = $null
+    $cb = [SeamWin+EnumProc]{
+        param($h, $lp)
+        [uint32]$owner = 0; [void][SeamWin]::GetWindowThreadProcessId($h, [ref]$owner)
+        if ($owner -ne $ProcId -or -not [SeamWin]::IsWindowVisible($h)) { return $true }
+        try {
+            $el = Find-Name ([System.Windows.Automation.AutomationElement]::FromHandle($h)) $Name
+            if ($null -ne $el) { $script:foundNameOnPid = $el }
+        }
+        catch { }
+        return $true
+    }
+    [void][SeamWin]::EnumWindows($cb, [IntPtr]::Zero)
+    return $script:foundNameOnPid
+}
+
+# -DesktopScope says which read answers 'this process's windows':
+#   All      every desktop of the window station (Get-SeamWinUiWindows), the
+#            default and what every harness that never passed the switch used
+#   Current  only the calling desktop (Get-WinUiWindows)
+function Shot-Pid {
+    param(
+        [uint32]$ProcId,
+        [string]$Prefix,
+        [ValidateSet('All', 'Current')][string]$DesktopScope = 'All',
+        [switch]$ThrowOnMiss,
+        [switch]$LogTitle,
+        [switch]$LogCount
+    )
+    $windows = if ($DesktopScope -eq 'Current') { @(Get-WinUiWindows $ProcId) } else { @(Get-SeamWinUiWindows $ProcId) }
     $i = 0
-    foreach ($w in @(Get-SeamWinUiWindows $ProcId)) {
+    foreach ($w in $windows) {
         $safe = ConvertTo-ShotSlug $w.Title
         Shot $w.Hwnd64 ("{0}-{1}-{2}" -f $Prefix, $i, $safe) `
             -ThrowOnMiss:$ThrowOnMiss -LogTitle:$LogTitle

@@ -228,20 +228,7 @@ $script:Current = $null
 # One scenario body to a row: a throw inside is classified, never silent,
 # and never eats the rest of the run.
 function Invoke-Scenario([string]$Name, [scriptblock]$Body) {
-    if ($script:Current -and $script:Current.Proc.HasExited) {
-        Add-Result $Name $false 'product' "APP_EXIT: the app exited (code $($script:Current.Proc.ExitCode)) before $Name"
-        return
-    }
-    try {
-        $detail = & $Body
-        Add-Result $Name $true 'product' "$detail"
-    }
-    catch {
-        $msg = "$($_.Exception.Message)"
-        if ($_.InvocationInfo) { $msg += " [at $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.PositionMessage -replace '\s+', ' ')]" }
-        $class = if ($msg -like 'PRODUCT_*' -or $msg -like 'APP_EXIT*') { 'product' } else { 'harness' }
-        Add-Result $Name $false $class $msg
-    }
+    Invoke-ResultScenario -Name $Name -Session { $script:Current } -Body $Body
 }
 
 # The session file the debounced persist writes under an owned tree. Poll,

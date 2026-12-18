@@ -124,6 +124,7 @@ param(
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/env-guard.ps1')
 . (Join-Path $PSScriptRoot 'lib/test-config.ps1')
+. (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
 . (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
@@ -342,23 +343,6 @@ $TREE = [System.Windows.Automation.TreeScope]::Descendants
 $CTRL = [System.Windows.Automation.ControlType]
 
 # ---- window and UIA -------------------------------------------------------
-
-function Get-WinUiWindows([uint32]$ProcId) {
-    $hits = [System.Collections.Generic.List[object]]::new()
-    $cb = [FSz+EnumProc]{
-        param($h, $lp)
-        [uint32]$o = 0; [void][FSz]::GetWindowThreadProcessId($h, [ref]$o)
-        if ($o -ne $ProcId -or -not [FSz]::IsWindowVisible($h)) { return $true }
-        if ([FSz]::ClassOf($h) -ne 'WinUIDesktopWin32WindowClass') { return $true }
-        $hwnd64 = $h.ToInt64()
-        $rc = [FSz]::RectOf($hwnd64)
-        if ($null -eq $rc) { return $true }
-        $hits.Add([pscustomobject]@{ Hwnd64 = $hwnd64; Title = [FSz]::TitleOf($h); Area = ($rc.W * $rc.Hh) })
-        return $true
-    }
-    [void][FSz]::EnumWindows($cb, [IntPtr]::Zero)
-    return $hits | Sort-Object Area -Descending
-}
 
 function Test-SplashVisible([int]$ProcId) {
     $script:splashSeen = $false
