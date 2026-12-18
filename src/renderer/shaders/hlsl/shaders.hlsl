@@ -93,9 +93,8 @@ uint2 unpack_grid_size()
     return uint2(grid_size_packed & 0xFFFFu, (grid_size_packed >> 16u) & 0xFFFFu);
 }
 
-// padding_extend is currently unused: CellBgPS clamps to the nearest edge
-// cell because the blend state does not reliably composite transparent
-// pixels on non-extended padding.
+// Each flag lets CellBgPS extend the matching edge cell's background into the
+// padding beyond it; without it a pixel outside the grid is transparent.
 bool padding_extend_left()  { return (padding_extend_packed & EXTEND_LEFT)  != 0u; }
 bool padding_extend_right() { return (padding_extend_packed & EXTEND_RIGHT) != 0u; }
 bool padding_extend_up()    { return (padding_extend_packed & EXTEND_UP)    != 0u; }
@@ -268,23 +267,30 @@ float4 CellBgPS(FullScreenVSOut input) : SV_TARGET
 
     uint2 gs = unpack_grid_size();
 
-    // Clamp out-of-bounds grid positions to the nearest edge cell.
+    // Outside the grid, return transparent and let the bg_color pass show
+    // through, unless padding_extend names this edge: then clamp to the edge
+    // cell, which extends its background into the padding. This is Metal's
+    // rule (cell_bg_fragment), and it is what window-padding-color = extend
+    // and = extend-always mean.
     //
-    // Metal and OpenGL return transparent here (unless padding_extend is
-    // set) and rely on alpha blending to let the bg_color pass show
-    // through.  The blend state does not reliably composite
-    // transparent pixels, so we always clamp to the edge cell.  This
-    // also avoids a visible color mismatch when the terminal sets per-
-    // cell backgrounds (e.g. cmd.exe) that differ from bg_color.
-    if (grid_pos.x < 0)
-        grid_pos.x = 0;
-    else if (grid_pos.x >= (int)gs.x)
-        grid_pos.x = (int)gs.x - 1;
+    // A transparent pixel is an exact no-op under this pipeline's blend state
+    // (premultiplied alpha: src*ONE + dst*INV_SRC_ALPHA, so 0 + dst*1), the
+    // same path every cell with the default background already takes. The
+    // unconditional clamp this replaces was carried over from DX11, whose
+    // blend state did not composite transparent pixels reliably; DX12's does,
+    // and the clamp made every window behave as extend-always on all four
+    // edges, whatever window-padding-color said.
+    if (grid_pos.x < 0) {
+        if (padding_extend_left()) grid_pos.x = 0; else return float4(0.0, 0.0, 0.0, 0.0);
+    } else if (grid_pos.x >= (int)gs.x) {
+        if (padding_extend_right()) grid_pos.x = (int)gs.x - 1; else return float4(0.0, 0.0, 0.0, 0.0);
+    }
 
-    if (grid_pos.y < 0)
-        grid_pos.y = 0;
-    else if (grid_pos.y >= (int)gs.y)
-        grid_pos.y = (int)gs.y - 1;
+    if (grid_pos.y < 0) {
+        if (padding_extend_up()) grid_pos.y = 0; else return float4(0.0, 0.0, 0.0, 0.0);
+    } else if (grid_pos.y >= (int)gs.y) {
+        if (padding_extend_down()) grid_pos.y = (int)gs.y - 1; else return float4(0.0, 0.0, 0.0, 0.0);
+    }
 
     uint idx = (uint)grid_pos.y * gs.x + (uint)grid_pos.x;
     float4 bg = load_color(cell_bg_colors[idx]);

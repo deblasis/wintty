@@ -384,6 +384,15 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     internal (ushort Cols, ushort Rows, uint WidthPx, uint HeightPx) SpawnSize { get; private set; }
 
     /// <summary>
+    /// The grid the surface last derived from the panel's laid-out pixel
+    /// size, with its cell pixel metrics. Unlike SpawnSize this follows every
+    /// layout resize; unlike the current terminal grid it stays the layout's
+    /// grid while a program (DECCOLM) has forced the terminal grid wider than
+    /// the window.
+    /// </summary>
+    private (ushort Columns, ushort Rows, uint CellWidthPx, uint CellHeightPx)? _layoutGrid;
+
+    /// <summary>
     /// Schedule an immediate repaint of this surface. Used by the
     /// <c>config_change</c> action handler so a live config/theme reload
     /// presents a fresh frame: libghostty re-resolves default-colored cells,
@@ -714,7 +723,12 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     /// only path, as it is for keys WinUI 3 strips a scancode from).
     /// Non-extended keys only: the seam cannot know IsExtendedKey.
     /// </summary>
-    internal bool TestSeamKeyDown(Windows.System.VirtualKey key, GhosttyMods mods, GhosttyInputAction action, bool extended = false)
+    internal bool TestSeamKeyDown(
+        Windows.System.VirtualKey key,
+        GhosttyMods mods,
+        GhosttyInputAction action,
+        bool extended = false,
+        uint unshiftedCodepoint = 0)
     {
         // OnKeyDown's first statement: an arm left over from a consumed
         // close elsewhere must not decide this key's character's fate.
@@ -724,7 +738,9 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
             (uint)key,
             MAP_VIRTUAL_KEY_TYPE.MAPVK_VK_TO_VSC);
         if (extended) scancode |= 0xE000;
-        return SendKeyCore(scancode, action, mods);
+        if (_surface.Handle == IntPtr.Zero) return false;
+
+        return NativeMethods.SurfaceKey(_surface, BuildKey(scancode, action, mods, unshiftedCodepoint));
     }
 
     /// <summary>
@@ -784,6 +800,35 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     }
 
     /// <summary>
+    /// The pointer at the pane's centre, for the test seam: the same libghostty call a real
+    /// PointerMoved reaches, with modifiers passed explicitly (no key is held). No OS input is
+    /// synthesized and nothing is focused. Returns false when the surface is gone.
+    /// </summary>
+    internal bool TestSeamMousePos(double x, double y, GhosttyMods mods)
+    {
+        if (_surface.Handle == IntPtr.Zero || ActualWidth <= 0 || ActualHeight <= 0) return false;
+        NoteActivity();
+        NativeMethods.SurfaceMousePos(
+            _surface,
+            Math.Clamp(x, 1, ActualWidth - 1),
+            Math.Clamp(y, 1, ActualHeight - 1),
+            mods);
+        return true;
+    }
+
+    /// <summary>
+    /// A mouse button transition at the pane's centre, for the test seam: the same position and
+    /// button calls a real pointer event reaches libghostty with, modifiers passed explicitly. No OS
+    /// input is synthesized and nothing is focused. Returns false when the surface is gone.
+    /// </summary>
+    internal bool TestSeamMouseButton(GhosttyMouseState state, GhosttyMouseButton button, GhosttyMods mods)
+    {
+        if (!TestSeamMousePos(ActualWidth / 2, ActualHeight / 2, mods)) return false;
+        NativeMethods.SurfaceMouseButton(_surface, state, button, mods);
+        return true;
+    }
+
+    /// <summary>
     /// The viewport as libghostty last reported it (total rows, the first
     /// visible row, visible rows), so a driver can see a scroll happen.
     /// </summary>
@@ -808,11 +853,64 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     internal bool TestSeamCharacter(char ch) =>
         _surface.Handle != IntPtr.Zero && HandleCharacter(ch);
 
+    /// <summary>
+    /// The seam's focus change: the same state setter OnGotFocus and OnLostFocus call, so the
+    /// surface sees a real focus transition and the terminal's focus-reporting mode (1004)
+    /// answers it with CSI O / CSI I. Null when the surface is gone. A change writes to the
+    /// terminal's pty, so the seam gates this op behind its input opt-in.
+    /// </summary>
+    internal bool? TestSeamSetFocus(bool focused)
+    {
+        if (_surface.Handle == IntPtr.Zero) return null;
+        SetFocusState(focused);
+        return _focused;
+    }
+
     /// <summary>The keys this surface is armed for right now.</summary>
     internal ConsumedCloseChars TestSeamConsumedCloseArm => _consumedCloseArm.Armed;
 
     /// <summary>The panel's composition scale, so a driver can say which display scale it measured at.</summary>
     internal double TestSeamCompositionScale => Panel.CompositionScaleX;
+
+    /// <summary>
+    /// The surface's current device-pixel size and composition scale, for
+    /// resize_window: the request arrives in logical pixels, so the window
+    /// delta is the requested size times this scale minus the current pixels.
+    /// </summary>
+    internal (int WidthPx, int HeightPx, double ScaleX, double ScaleY) SurfacePixelMetrics()
+    {
+        var sx = Panel.CompositionScaleX > 0 ? Panel.CompositionScaleX : 1.0;
+        var sy = Panel.CompositionScaleY > 0 ? Panel.CompositionScaleY : 1.0;
+        var (w, h) = SurfacePixelSize.FromDips(Panel.ActualWidth, Panel.ActualHeight, sx, sy);
+        return ((int)w, (int)h, sx, sy);
+    }
+
+    /// <summary>
+    /// The grid the surface last derived from the panel's laid-out size, with
+    /// the cell pixel metrics that produced it. Used by resize_window to map
+    /// a requested surface pixel size back to the grid it names.
+    /// </summary>
+    internal (ushort Columns, ushort Rows, uint CellWidthPx, uint CellHeightPx)? LayoutGridMetrics => _layoutGrid;
+
+    /// <summary>
+    /// Re-deliver a program's resize_window request to libghostty when the
+    /// window itself already has the remembered outer size and must not move:
+    /// push the requested surface pixel size and immediately the panel's real
+    /// size. Surface.resize coalesces its IO resizes, so the terminal grid is
+    /// resized from the request (e.g. back to 74 columns after DECCOLM forced
+    /// 80) while the surface ends on the panel's true size. No-op without a
+    /// surface or a complete request.
+    /// </summary>
+    internal void NudgeSurfaceResize(int requestedWidthPx, int requestedHeightPx)
+    {
+        if (_surface.Handle == IntPtr.Zero) return;
+        if (requestedWidthPx <= 0 || requestedHeightPx <= 0) return;
+        var (w, h) = SurfacePixelSize.FromDips(
+            Panel.ActualWidth, Panel.ActualHeight,
+            Panel.CompositionScaleX, Panel.CompositionScaleY);
+        NativeMethods.SurfaceSetSize(_surface, (uint)requestedWidthPx, (uint)requestedHeightPx);
+        NativeMethods.SurfaceSetSize(_surface, w, h);
+    }
 
     /// <summary>
     /// The hook's implementation: when the surface-fault seam op has armed a
@@ -2361,6 +2459,15 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
         // block here, never touch draw_mutex, and never do GPU work on
         // the UI thread.
         NativeMethods.SurfaceSetSize(_surface, w, h);
+
+        // SurfaceSetSize recalculates the grid synchronously, so this read
+        // is the grid the panel's current layout produced (padding included,
+        // as libghostty computed it).
+        var grid = NativeMethods.SurfaceSize(_surface);
+        if (grid.Columns > 0 && grid.Rows > 0 && grid.CellWidthPx > 0 && grid.CellHeightPx > 0)
+        {
+            _layoutGrid = (grid.Columns, grid.Rows, grid.CellWidthPx, grid.CellHeightPx);
+        }
     }
 
     private void OnCompositionScaleChanged(SwapChainPanel sender, object args)
@@ -3275,6 +3382,14 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     /// left to the core's scancode backfill.
     /// </summary>
     private GhosttyInputKey BuildKey(uint scancode, GhosttyInputAction action, GhosttyMods mods)
+        => BuildKey(scancode, action, mods, 0);
+
+    /// <summary>
+    /// The same key with the character the key itself produces. The real path leaves it zero and
+    /// sends the typed text as its own event; the encoder needs the character to decide a
+    /// key report from text per mode (modifyOtherKeys, DECKPAM), so the test seam names it.
+    /// </summary>
+    private GhosttyInputKey BuildKey(uint scancode, GhosttyInputAction action, GhosttyMods mods, uint unshiftedCodepoint)
     {
         return new GhosttyInputKey
         {
@@ -3283,7 +3398,7 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
             ConsumedMods = GhosttyMods.None,
             Keycode = scancode,
             Text = IntPtr.Zero,
-            UnshiftedCodepoint = 0,
+            UnshiftedCodepoint = unshiftedCodepoint,
             Composing = (byte)(_imeForwarder.Composing ? 1 : 0),
         };
     }

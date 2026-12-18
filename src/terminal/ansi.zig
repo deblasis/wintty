@@ -94,6 +94,7 @@ pub const ModifyKeyFormat = lib.Enum(
         "other_keys_none",
         "other_keys_numeric_except",
         "other_keys_numeric",
+        "other_keys_all",
     },
 );
 

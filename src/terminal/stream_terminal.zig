@@ -693,6 +693,29 @@ pub const Handler = struct {
             .insert_columns => self.terminal.insertColumns(value),
             .delete_columns => self.terminal.deleteColumns(value),
             .delete_lines => self.terminal.deleteLines(value),
+            .scroll_left => self.terminal.scrollLeft(value),
+            .scroll_right => self.terminal.scrollRight(value),
+            .select_attribute_change_extent => self.terminal.setAttributeChangeExtent(value),
+            .fill_rectangle => try self.terminal.fillRectangle(value),
+            .erase_rectangle => self.terminal.eraseRectangle(value, false),
+            .selective_erase_rectangle => self.terminal.eraseRectangle(value, true),
+            .copy_rectangle => try self.terminal.copyRectangle(value),
+            .change_rectangle_attributes => try self.terminal.changeRectangleAttributes(value, false),
+            .push_sgr => self.terminal.pushSgr(value),
+            .pop_sgr => try self.terminal.popSgr(),
+            .reverse_rectangle_attributes => try self.terminal.changeRectangleAttributes(value, true),
+            .push_colors => self.terminal.pushColors(value),
+            .pop_colors => _ = self.terminal.popColors(value),
+            .report_colors => {
+                const report = self.terminal.reportColors();
+                var buf: [32]u8 = undefined;
+                var writer: std.Io.Writer = .fixed(&buf);
+                writer.print(
+                    "\x1b[?{d};{d}#Q",
+                    .{ report.used, report.last },
+                ) catch unreachable;
+                self.writePty(buf[0..writer.end]);
+            },
             .scroll_up => try self.terminal.scrollUp(value),
             .scroll_down => self.terminal.scrollDown(value),
             .horizontal_tab => self.horizontalTab(value),
@@ -745,8 +768,10 @@ pub const Handler = struct {
             .kitty_keyboard_set_not => self.terminal.screens.active.kitty_keyboard.set(.not, value.flags),
             .modify_key_format => {
                 self.terminal.flags.modify_other_keys_2 = false;
+                self.terminal.flags.modify_other_keys_3 = false;
                 switch (value) {
                     .other_keys_numeric => self.terminal.flags.modify_other_keys_2 = true,
+                    .other_keys_all => self.terminal.flags.modify_other_keys_3 = true,
                     else => {},
                 }
             },
@@ -833,14 +858,24 @@ pub const Handler = struct {
             .dcs_put => try self.dcsPut(value),
             .dcs_unhook => try self.dcsUnhook(),
 
-            // Have no terminal-modifying effect
-            .title_push,
-            .title_pop,
+            .title_push => try self.titlePush(value),
+            .title_pop => try self.titlePop(value),
             // libghostty-vt embedders without a kitty graphics renderer
             // drop iTerm2 inline images. termio's StreamHandler is where
             // the image gets decoded and dispatched to the renderer.
             .iterm2_image_transmit,
             .iterm2_multipart_image,
+            // The three below are parsed and dropped. `Effects` has no
+            // callback for them, so this handler cannot tell an embedder
+            // one arrived, and `write_pty` only carries bytes out. A
+            // libghostty-vt embedder is silent on these queries; the app
+            // answers them in termio's StreamHandler. Adding a callback
+            // would be an addition to the library's ABI.
+            .iterm2_report_capabilities,
+            .kitty_desktop_notification,
+            .app_report,
+            .locale,
+            .font_window_size,
             => {},
         }
     }
@@ -873,6 +908,11 @@ pub const Handler = struct {
 
     fn dcsCommand(self: *Handler, cmd: *dcs.Command) !void {
         switch (cmd.*) {
+            // XTGETXRES asks for a fact the app holds; an embedder has
+            // none to give, so the library drops it the way it drops the
+            // app-report queries.
+            .xtgetxres => {},
+
             .decrqss => |request| {
                 var response: [
                     dcs.Command.DECRQSS.max_response_bytes + 1
@@ -1965,6 +2005,16 @@ pub const Handler = struct {
         func(self);
     }
 
+    fn titlePush(self: *Handler, value: u16) !void {
+        try self.terminal.pushTitle(value);
+    }
+
+    fn titlePop(self: *Handler, value: u16) !void {
+        if (!try self.terminal.popTitle(value)) return;
+        const func = self.effects.title_changed orelse return;
+        func(self);
+    }
+
     fn reportPwd(self: *Handler, url_raw: []const u8) !void {
         // Prevent DoS attacks by limiting url length. Headroom for
         // Linux PATH_MAX (4096) plus URI scheme/host and percent-encoding.
@@ -2179,16 +2229,28 @@ pub const Handler = struct {
                             .foreground => self.terminal.colors.foreground.set(set.color),
                             .background => self.terminal.colors.background.set(set.color),
                             .cursor => self.terminal.colors.cursor.set(set.color),
+                            .highlight_background => {
+                                self.terminal.flags.dirty.reply_colors = true;
+                                self.terminal.colors.highlight_background.set(set.color);
+                            },
+                            .highlight_foreground => {
+                                self.terminal.flags.dirty.reply_colors = true;
+                                self.terminal.colors.highlight_foreground.set(set.color);
+                            },
                             .pointer_foreground,
                             .pointer_background,
                             .tektronix_foreground,
                             .tektronix_background,
-                            .highlight_background,
                             .tektronix_cursor,
-                            .highlight_foreground,
                             => {},
                         },
-                        .special => {},
+                        .special => |special| switch (special) {
+                            .bold => {
+                                self.terminal.flags.dirty.reply_colors = true;
+                                self.terminal.colors.bold.set(set.color);
+                            },
+                            .underline, .blink, .reverse, .italic => {},
+                        },
                     }
                 },
 
@@ -2201,16 +2263,28 @@ pub const Handler = struct {
                         .foreground => self.terminal.colors.foreground.reset(),
                         .background => self.terminal.colors.background.reset(),
                         .cursor => self.terminal.colors.cursor.reset(),
+                        .highlight_background => {
+                            self.terminal.flags.dirty.reply_colors = true;
+                            self.terminal.colors.highlight_background.reset();
+                        },
+                        .highlight_foreground => {
+                            self.terminal.flags.dirty.reply_colors = true;
+                            self.terminal.colors.highlight_foreground.reset();
+                        },
                         .pointer_foreground,
                         .pointer_background,
                         .tektronix_foreground,
                         .tektronix_background,
-                        .highlight_background,
                         .tektronix_cursor,
-                        .highlight_foreground,
                         => {},
                     },
-                    .special => {},
+                    .special => |special| switch (special) {
+                        .bold => {
+                            self.terminal.flags.dirty.reply_colors = true;
+                            self.terminal.colors.bold.reset();
+                        },
+                        .underline, .blink, .reverse, .italic => {},
+                    },
                 },
 
                 .reset_palette => {
@@ -2229,7 +2303,10 @@ pub const Handler = struct {
                     try writeXtermColorReport(writer, target, c, terminator);
                 },
 
-                .reset_special => {},
+                .reset_special => {
+                    self.terminal.flags.dirty.reply_colors = true;
+                    self.terminal.colors.bold.reset();
+                },
             }
         }
 
@@ -2252,25 +2329,22 @@ pub const Handler = struct {
                 try c.encodeRgb16(writer);
                 try writer.writeAll(terminator.string());
             },
-            .dynamic => |dynamic| switch (dynamic) {
-                .foreground,
-                .background,
-                .cursor,
-                => {
-                    try writer.print("\x1b]{d};", .{@backingInt(dynamic)});
-                    try c.encodeRgb16(writer);
-                    try writer.writeAll(terminator.string());
-                },
-                .pointer_foreground,
-                .pointer_background,
-                .tektronix_foreground,
-                .tektronix_background,
-                .highlight_background,
-                .tektronix_cursor,
-                .highlight_foreground,
-                => {},
+            // Every dynamic colour answers with its own number; which ones
+            // have a value is `colorForXterm`'s decision, not this's.
+            .dynamic => |dynamic| {
+                try writer.print("\x1b]{d};", .{@backingInt(dynamic)});
+                try c.encodeRgb16(writer);
+                try writer.writeAll(terminator.string());
             },
-            .special => {},
+            // OSC 5 answers with the special's own index. `colorForXterm`
+            // returns none for the specials this build draws without a
+            // colour of their own, and the query arm skips those, so only
+            // a special that has a colour reaches here.
+            .special => |special| {
+                try writer.print("\x1b]5;{d};", .{@backingInt(special)});
+                try c.encodeRgb16(writer);
+                try writer.writeAll(terminator.string());
+            },
         }
     }
 
@@ -2951,6 +3025,146 @@ test "tabs" {
     const str = try t.plainString(testing.allocator);
     defer testing.allocator.free(str);
     try testing.expectEqualStrings("A       B", str);
+}
+
+// The three tab rows on terminfo.dev, each replayed as the bytes the probe
+// sends. The tests above call the tab methods directly; these go through
+// the stream, so a break in the wiring between `CSI g`, `CSI H`, HT,
+// `CSI I` and `CSI Z` is caught here and not only at the probe.
+// Filter: -Dtest-filter="terminfo tab".
+
+test "terminfo tab: TBC clears all stops, then a tab reaches the right margin" {
+    // text.tbc's bytes. Its fixture clears every stop and then sets exactly
+    // two, at columns 9 and 17 (`ESC H` at each), so the stops after it are
+    // {9, 17}. The probe's criterion nevertheless asks three tabs to land on
+    // 9, 17 and 25. Nothing sets a stop at 25, so no terminal can satisfy
+    // it: replayed on terminfo.dev's own reference terminal the third tab
+    // reaches the right margin, and the row reports itself inconclusive.
+    // This test pins the terminal's correct behaviour for those bytes, not
+    // the criterion. Do not "fix" the terminal to reach column 25.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 80, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[3g\x1b[1;9H\x1bH\x1b[1;17H\x1bH\x1b[1;1H");
+
+    // Two owned stops. With none further right, the third tab runs to the
+    // last column.
+    for ([_]usize{ 9, 17, 80 }) |col| {
+        s.nextSlice("\t");
+        try testing.expectEqual(col - 1, t.screens.active.cursor.x);
+        try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    }
+
+    // `CSI 3 g` again, home, one tab: no stops remain, so it reaches the
+    // last column. Landing on 9 or 17 would mean the clear did nothing.
+    s.nextSlice("\x1b[3g\x1b[1;1H\t");
+    try testing.expectEqual(@as(usize, 79), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+}
+
+test "terminfo tab: CHT moves two stops from column 1 to column 17" {
+    // text.cht: `CSI 2 I` from column 1, with stops at 9 and 17, reaches 17.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 80, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[3g\x1b[1;9H\x1bH\x1b[1;17H\x1bH\x1b[1;1H");
+    s.nextSlice("\x1b[2I");
+    try testing.expectEqual(@as(usize, 16), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+}
+
+test "terminfo tab: CBT moves back one stop from column 21 to column 17" {
+    // text.cbt: `CSI Z` from column 21, with stops at 9 and 17, reaches 17.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 80, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[3g\x1b[1;9H\x1bH\x1b[1;17H\x1bH\x1b[1;21H");
+    s.nextSlice("\x1b[Z");
+    try testing.expectEqual(@as(usize, 16), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+}
+
+// The two CUP rows on terminfo.dev, replayed through the stream. The
+// clamping itself is pinned above at the method level for origin mode
+// with a scroll region; these are the probe's shapes, which have neither.
+// Filter: -Dtest-filter="terminfo cup".
+
+test "terminfo cup: an out-of-range CUP clamps to the last cell" {
+    // cursor.cup-boundaries. Home, the last cell, home again, then a
+    // target far past the grid: every one must land where the probe
+    // requires, and the last must clamp rather than wrap or scroll.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    const cursor = &t.screens.active.cursor;
+
+    s.nextSlice("\x1b[1;1H");
+    try testing.expectEqual(@as(usize, 0), cursor.x);
+    try testing.expectEqual(@as(usize, 0), cursor.y);
+
+    s.nextSlice("\x1b[24;80H");
+    try testing.expectEqual(@as(usize, 79), cursor.x);
+    try testing.expectEqual(@as(usize, 23), cursor.y);
+
+    s.nextSlice("\x1b[1;1H");
+    try testing.expectEqual(@as(usize, 0), cursor.x);
+    try testing.expectEqual(@as(usize, 0), cursor.y);
+
+    // The probe's target is at least 999, and at least one past the grid.
+    s.nextSlice("\x1b[999;999H");
+    try testing.expectEqual(@as(usize, 79), cursor.x);
+    try testing.expectEqual(@as(usize, 23), cursor.y);
+
+    // A clamped cursor must not have scrolled the screen or armed a wrap.
+    try testing.expect(!cursor.pending_wrap);
+}
+
+test "terminfo cup: with a scroll region and origin mode, CUP 1;1 is the region's top" {
+    // cursor.cup-scroll-region. The probe's terminal path is a pixel
+    // capture of labelled rows, which this cannot replay; what it can pin
+    // is the state that capture depends on. DECSTBM rows 5-15, DECOM on:
+    // CUP 1;1 goes to physical row 4 and CUP 11;1 to the region's bottom.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    const cursor = &t.screens.active.cursor;
+
+    s.nextSlice("\x1b[5;15r");
+    s.nextSlice("\x1b[?6h");
+    s.nextSlice("\x1b[1;1H");
+    try testing.expectEqual(@as(usize, 4), cursor.y);
+    try testing.expectEqual(@as(usize, 0), cursor.x);
+
+    s.nextSlice("\x1b[11;1H");
+    try testing.expectEqual(@as(usize, 14), cursor.y);
+    try testing.expectEqual(@as(usize, 0), cursor.x);
+
+    // Past the region's height clamps to its bottom, not the screen's.
+    s.nextSlice("\x1b[99;1H");
+    try testing.expectEqual(@as(usize, 14), cursor.y);
+
+    // The probe's own cleanup: DECOM off, region reset, and home is
+    // physical again.
+    s.nextSlice("\x1b[?6l");
+    s.nextSlice("\x1b[r");
+    s.nextSlice("\x1b[1;1H");
+    try testing.expectEqual(@as(usize, 0), cursor.y);
+    try testing.expectEqual(@as(usize, 0), cursor.x);
 }
 
 test "modes" {
@@ -3656,6 +3870,272 @@ test "OSC color query responses" {
         "\x1b]12;rgb:0101/0202/0303\x07",
         S.last_response.?,
     );
+}
+
+test "XTREPORTCOLORS: the library answers with the palette stack's numbers" {
+    // terminfo.dev's xtreportcolors row sends CSI # R and accepts
+    // CSI [?]<entry>;<count>#Q. xterm's reply carries the DEC-private
+    // `?`; the two numbers are its `used` and `last`.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    const S = struct {
+        var last_response: ?[:0]const u8 = null;
+
+        fn reset() void {
+            if (last_response) |old| testing.allocator.free(old);
+            last_response = null;
+        }
+
+        fn writePty(_: *Handler, data: []const u8) void {
+            reset();
+            last_response = testing.allocator.dupeSentinel(u8, data, 0) catch @panic("OOM");
+        }
+    };
+    S.last_response = null;
+    defer S.reset();
+
+    var handler: Handler = .init(&t);
+    handler.effects.write_pty = &S.writePty;
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[#R");
+    try testing.expectEqualStrings("\x1b[?0;0#Q", S.last_response.?);
+
+    s.nextSlice("\x1b[#P");
+    s.nextSlice("\x1b[#R");
+    try testing.expectEqualStrings("\x1b[?1;1#Q", S.last_response.?);
+
+    s.nextSlice("\x1b[#Q");
+    s.nextSlice("\x1b[#R");
+    try testing.expectEqualStrings("\x1b[?0;1#Q", S.last_response.?);
+}
+
+test "OSC 17 and 19: an unset highlight colour is not reported" {
+    // terminfo.dev's osc17-highlight-bg and osc19-highlight-fg query
+    // these. The library has no built-in highlight colour: one comes from
+    // the embedding app's configuration, and this bare terminal has none,
+    // so an unset one has no colour to report. Not the background and not
+    // the foreground, which are given values first so a borrowed answer
+    // would show. The renderer does draw a selection with these once an
+    // app sets them; that is why the reply must be the app's own value.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    const S = struct {
+        var last_response: ?[:0]const u8 = null;
+
+        fn reset() void {
+            if (last_response) |old| testing.allocator.free(old);
+            last_response = null;
+        }
+
+        fn writePty(_: *Handler, data: []const u8) void {
+            reset();
+            last_response = testing.allocator.dupeSentinel(u8, data, 0) catch @panic("OOM");
+        }
+    };
+    S.last_response = null;
+    defer S.reset();
+
+    var handler: Handler = .init(&t);
+    handler.effects.write_pty = &S.writePty;
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]11;rgb:0a/0b/0c\x1b\\");
+    s.nextSlice("\x1b]10;rgb:0d/0e/0f\x1b\\");
+    S.reset();
+
+    // Both terminfo.dev's form and the string-terminated one.
+    s.nextSlice("\x1b]17;?\x07");
+    s.nextSlice("\x1b]19;?\x07");
+    s.nextSlice("\x1b]17;?\x1b\\");
+    s.nextSlice("\x1b]19;?\x1b\\");
+    try testing.expect(S.last_response == null);
+
+    // The lookup behind the report, asked directly for every target
+    // this build stores no color for.
+    try testing.expect(t.colorForXterm(.{ .dynamic = .highlight_background }) == null);
+    try testing.expect(t.colorForXterm(.{ .dynamic = .highlight_foreground }) == null);
+}
+
+test "OSC 17 and 19: a set highlight colour reports its own value, and a reset returns it to silence" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    const S = struct {
+        var last_response: ?[:0]const u8 = null;
+
+        fn reset() void {
+            if (last_response) |old| testing.allocator.free(old);
+            last_response = null;
+        }
+
+        fn writePty(_: *Handler, data: []const u8) void {
+            reset();
+            last_response = testing.allocator.dupeSentinel(u8, data, 0) catch @panic("OOM");
+        }
+    };
+    S.last_response = null;
+    defer S.reset();
+
+    var handler: Handler = .init(&t);
+    handler.effects.write_pty = &S.writePty;
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]11;rgb:0a/0b/0c\x1b\\");
+    s.nextSlice("\x1b]10;rgb:0d/0e/0f\x1b\\");
+
+    // Set, then ask: the set value, not the foreground or background.
+    // Each reply ends the way its query did.
+    s.nextSlice("\x1b]17;rgb:11/22/33\x1b\\");
+    s.nextSlice("\x1b]17;?\x07");
+    try testing.expectEqualStrings("\x1b]17;rgb:1111/2222/3333\x07", S.last_response.?);
+
+    s.nextSlice("\x1b]19;rgb:44/55/66\x1b\\");
+    s.nextSlice("\x1b]19;?\x1b\\");
+    try testing.expectEqualStrings("\x1b]19;rgb:4444/5555/6666\x1b\\", S.last_response.?);
+
+    // OSC 117 / 119 clear them. They have no default of their own, so
+    // the queries are silent again, with the foreground and background
+    // still set: a reset does not fall back to either.
+    s.nextSlice("\x1b]117\x1b\\");
+    s.nextSlice("\x1b]119\x1b\\");
+    S.reset();
+    s.nextSlice("\x1b]17;?\x1b\\");
+    s.nextSlice("\x1b]19;?\x1b\\");
+    try testing.expect(S.last_response == null);
+
+    // Setting one leaves the other alone.
+    s.nextSlice("\x1b]17;rgb:11/22/33\x1b\\");
+    s.nextSlice("\x1b]19;?\x07");
+    try testing.expect(S.last_response == null);
+    s.nextSlice("\x1b]17;?\x07");
+    try testing.expectEqualStrings("\x1b]17;rgb:1111/2222/3333\x07", S.last_response.?);
+}
+
+test "OSC 5: a special colour is not reported" {
+    // terminfo.dev's osc5-special-color. In xterm a special colour is an
+    // overridable resource (`colorBD`, `colorRV`, ...) and OSC 5 reports
+    // the color assigned to it. This build has no such resources: the
+    // attributes are drawn without a color of their own, and a reversed
+    // cell is the foreground and background swapped. So every one of the
+    // five is silent, and in particular reverse is not answered with the
+    // foreground it does not draw with. The foreground is set first, so
+    // a stand-in answer would show.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    const S = struct {
+        var last_response: ?[:0]const u8 = null;
+
+        fn reset() void {
+            if (last_response) |old| testing.allocator.free(old);
+            last_response = null;
+        }
+
+        fn writePty(_: *Handler, data: []const u8) void {
+            reset();
+            last_response = testing.allocator.dupeSentinel(u8, data, 0) catch @panic("OOM");
+        }
+    };
+    S.last_response = null;
+    defer S.reset();
+
+    var handler: Handler = .init(&t);
+    handler.effects.write_pty = &S.writePty;
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]10;rgb:0d/0e/0f\x1b\\");
+    S.reset();
+
+    // xterm numbers the special colours from 0: bold, underline, blink,
+    // reverse, italic. Both terminfo.dev's form (BEL) and the string
+    // terminated one, one query at a time so a reply has nowhere to hide.
+    for ([_][]const u8{
+        "\x1b]5;0;?\x07",
+        "\x1b]5;1;?\x07",
+        "\x1b]5;2;?\x07",
+        "\x1b]5;3;?\x07",
+        "\x1b]5;4;?\x07",
+        "\x1b]5;0;?\x1b\\",
+        "\x1b]5;3;?\x1b\\",
+    }) |query| {
+        s.nextSlice(query);
+        try testing.expect(S.last_response == null);
+    }
+
+    // The lookup behind the report, for every special colour the target
+    // can name.
+    for (std.enums.values(@FieldType(osc_color.Target, "special"))) |special| {
+        try testing.expect(t.colorForXterm(.{ .special = special }) == null);
+    }
+}
+
+test "OSC 5: a set bold colour reports its own value, and a reset returns it to silence" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    const S = struct {
+        var last_response: ?[:0]const u8 = null;
+
+        fn reset() void {
+            if (last_response) |old| testing.allocator.free(old);
+            last_response = null;
+        }
+
+        fn writePty(_: *Handler, data: []const u8) void {
+            reset();
+            last_response = testing.allocator.dupeSentinel(u8, data, 0) catch @panic("OOM");
+        }
+    };
+    S.last_response = null;
+    defer S.reset();
+
+    var handler: Handler = .init(&t);
+    handler.effects.write_pty = &S.writePty;
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    // A program sets index 0, then asks: the reply carries the colour it
+    // set, in terminfo.dev's form and in the string-terminated one.
+    s.nextSlice("\x1b]5;0;rgb:11/22/33\x1b\\");
+    s.nextSlice("\x1b]5;0;?\x07");
+    try testing.expectEqualStrings("\x1b]5;0;rgb:1111/2222/3333\x07", S.last_response.?);
+
+    S.reset();
+    s.nextSlice("\x1b]5;0;?\x1b\\");
+    try testing.expectEqualStrings("\x1b]5;0;rgb:1111/2222/3333\x1b\\", S.last_response.?);
+
+    // The other specials have no colour of their own, and a set bold
+    // does not lend itself to them.
+    for ([_][]const u8{ "\x1b]5;1;?\x07", "\x1b]5;3;?\x07" }) |query| {
+        S.reset();
+        s.nextSlice(query);
+        try testing.expect(S.last_response == null);
+    }
+
+    // OSC 105;0 resets just bold, and the query is silent again.
+    S.reset();
+    s.nextSlice("\x1b]105;0\x1b\\");
+    s.nextSlice("\x1b]5;0;?\x07");
+    try testing.expect(S.last_response == null);
+
+    // Set again, then reset the whole special table with a bare OSC 105.
+    s.nextSlice("\x1b]5;0;rgb:44/55/66\x1b\\");
+    S.reset();
+    s.nextSlice("\x1b]105\x1b\\");
+    s.nextSlice("\x1b]5;0;?\x07");
+    try testing.expect(S.last_response == null);
+    try testing.expect(t.colorForXterm(.{ .special = .bold }) == null);
 }
 
 test "kitty color protocol set palette" {
@@ -8053,4 +8533,555 @@ test "semantic prompt redraw=0 keeps a marked prompt line across resize" {
     try testing.expect(
         std.mem.indexOf(u8, contents2, "C:\\Users\\Alessandro>") == null,
     );
+}
+
+test "OSC 30001 pushes and OSC 30101 pops the colour the screen draws with" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // Set A, push, set B: the stack holds A, the screen draws B.
+    s.nextSlice("\x1b]10;rgb:12/34/56\x1b\\");
+    s.nextSlice("\x1b]30001\x1b\\");
+    s.nextSlice("\x1b]10;rgb:aa/bb/cc\x1b\\");
+    try testing.expectEqual(@as(u8, 0xaa), t.colors.foreground.get().?.r);
+
+    // Pop restores A, as XTPOPCOLORS does.
+    s.nextSlice("\x1b]30101\x1b\\");
+    const fg = t.colors.foreground.get().?;
+    try testing.expectEqual(@as(u8, 0x12), fg.r);
+    try testing.expectEqual(@as(u8, 0x34), fg.g);
+    try testing.expectEqual(@as(u8, 0x56), fg.b);
+}
+
+test "OSC 30101 with an empty stack changes nothing" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]10;rgb:12/34/56\x1b\\");
+    s.nextSlice("\x1b]30101\x1b\\");
+    try testing.expectEqual(@as(u8, 0x12), t.colors.foreground.get().?.r);
+}
+
+test "OSC 30001 with a payload is not the stack push" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]10;rgb:12/34/56\x1b\\");
+    s.nextSlice("\x1b]30001;1\x1b\\");
+    s.nextSlice("\x1b]10;rgb:aa/bb/cc\x1b\\");
+    // Nothing was pushed, so a pop restores nothing and B stays.
+    s.nextSlice("\x1b]30101\x1b\\");
+    try testing.expectEqual(@as(u8, 0xaa), t.colors.foreground.get().?.r);
+}
+
+test "CSI > 4 sets modifyOtherKeys mode 2 and mode 3 from the bytes" {
+    // The parser-to-flag path for both modes, driven by the real sequences. Mode 3 is the one
+    // the terminfo suite asks for; before it had an arm, CSI > 4;3 fell to the default and the
+    // mode was lost, so a plain key kept typing its character.
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[>4;2m");
+    try testing.expect(t.flags.modify_other_keys_2);
+    try testing.expect(!t.flags.modify_other_keys_3);
+
+    // Mode 3 replaces mode 2 rather than joining it.
+    s.nextSlice("\x1b[>4;3m");
+    try testing.expect(!t.flags.modify_other_keys_2);
+    try testing.expect(t.flags.modify_other_keys_3);
+
+    // And either mode is cleared the way the others are.
+    s.nextSlice("\x1b[>4m");
+    try testing.expect(!t.flags.modify_other_keys_2);
+    try testing.expect(!t.flags.modify_other_keys_3);
+}
+
+/// One active-screen cell's codepoint, by column and row in the area the
+/// cursor addresses.
+fn screenCell(t: *Terminal, x: u32, y: u32) u21 {
+    const at = t.screens.active.pages.getCell(
+        .{ .active = .{ .x = @intCast(x), .y = @intCast(y) } },
+    ) orelse @panic("screen cell out of bounds");
+    return at.cell.codepoint();
+}
+
+/// Whether an active-screen cell carries the inverse attribute.
+fn screenInverse(t: *Terminal, x: u32, y: u32) bool {
+    const at = t.screens.active.pages.getCell(
+        .{ .active = .{ .x = @intCast(x), .y = @intCast(y) } },
+    ) orelse @panic("screen cell out of bounds");
+    return at.style().flags.inverse;
+}
+
+/// Whether an active-screen cell was written while DECSCA protected it.
+fn screenProtected(t: *Terminal, x: u32, y: u32) bool {
+    const at = t.screens.active.pages.getCell(
+        .{ .active = .{ .x = @intCast(x), .y = @intCast(y) } },
+    ) orelse @panic("screen cell out of bounds");
+    return at.cell.protected;
+}
+
+test "DEC editing: SL and SR scroll the scrolling region horizontally" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 9, .rows = 4 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HABCDEFGHI\x1b[2;1HJKLMNOPQR");
+    s.nextSlice("\x1b[1;1H\x1b[2 @");
+    try testing.expectEqual(@as(u21, 'C'), screenCell(&t, 0, 0));
+    try testing.expectEqual(@as(u21, 'D'), screenCell(&t, 1, 0));
+    try testing.expectEqual(@as(u21, 'I'), screenCell(&t, 6, 0));
+    try testing.expectEqual(@as(u21, 0), screenCell(&t, 7, 0));
+    try testing.expectEqual(@as(u21, 0), screenCell(&t, 8, 0));
+    try testing.expectEqual(@as(u21, 'L'), screenCell(&t, 0, 1));
+    try testing.expectEqual(@as(u21, 'R'), screenCell(&t, 6, 1));
+    try testing.expectEqual(@as(u21, 0), screenCell(&t, 8, 1));
+
+    // SR shifts the other way: the vacated columns are on the left and
+    // the last two columns of the seed fall off the row.
+    s.nextSlice("\x1b[1;1HABCDEFGHI\x1b[2;1HJKLMNOPQR");
+    s.nextSlice("\x1b[1;1H\x1b[2 A");
+    try testing.expectEqual(@as(u21, 0), screenCell(&t, 0, 0));
+    try testing.expectEqual(@as(u21, 0), screenCell(&t, 1, 0));
+    try testing.expectEqual(@as(u21, 'A'), screenCell(&t, 2, 0));
+    try testing.expectEqual(@as(u21, 'G'), screenCell(&t, 8, 0));
+    try testing.expectEqual(@as(u21, 'J'), screenCell(&t, 2, 1));
+    try testing.expectEqual(@as(u21, 'P'), screenCell(&t, 8, 1));
+}
+
+test "DEC editing: DECFRA fills a rectangle in the current rendition" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 6, .rows = 3 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HaaaaaZ\x1b[2;1HbbbbbY\x1b[3;1HcccccX");
+    s.nextSlice("\x1b[1;1H\x1b[88;1;1;3;5$x");
+    var y: u32 = 0;
+    while (y < 3) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 5) : (x += 1) {
+            try testing.expectEqual(@as(u21, 'X'), screenCell(&t, x, y));
+        }
+    }
+    // The right flank is outside the rectangle and keeps its cell.
+    try testing.expectEqual(@as(u21, 'Z'), screenCell(&t, 5, 0));
+    try testing.expectEqual(@as(u21, 'Y'), screenCell(&t, 5, 1));
+    try testing.expectEqual(@as(u21, 'X'), screenCell(&t, 5, 2));
+}
+
+test "DEC editing: DECERA erases a rectangle to blanks" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 6, .rows = 3 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HaaaaaZ\x1b[2;1HbbbbbY\x1b[3;1HcccccX");
+    s.nextSlice("\x1b[1;1H\x1b[1;1;3;5$z");
+    var y: u32 = 0;
+    while (y < 3) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 5) : (x += 1) {
+            try testing.expectEqual(@as(u21, 0), screenCell(&t, x, y));
+        }
+    }
+    try testing.expectEqual(@as(u21, 'Z'), screenCell(&t, 5, 0));
+    try testing.expectEqual(@as(u21, 'Y'), screenCell(&t, 5, 1));
+    try testing.expectEqual(@as(u21, 'X'), screenCell(&t, 5, 2));
+}
+
+test "DEC editing: DECSERA keeps DECSCA-protected cells" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 8, .rows = 2 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // P is written protected (DECSCA 1); the rest of the row is not.
+    s.nextSlice("\x1b[1;1H\x1b[1\"qP\x1b[0\"qABCDZ");
+    s.nextSlice("\x1b[1;1;1;5${");
+    try testing.expectEqual(@as(u21, 'P'), screenCell(&t, 0, 0));
+    try testing.expect(screenProtected(&t, 0, 0));
+    var x: u32 = 1;
+    while (x < 5) : (x += 1) {
+        try testing.expectEqual(@as(u21, 0), screenCell(&t, x, 0));
+    }
+    try testing.expectEqual(@as(u21, 'Z'), screenCell(&t, 5, 0));
+}
+
+test "DEC editing: DECCRA copies a rectangle and keeps the source" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 14, .rows = 7 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HABCDE........." ++
+        "\x1b[2;1HFGHIJ........." ++
+        "\x1b[5;1H.........12345" ++
+        "\x1b[6;1H.........67890");
+    s.nextSlice("\x1b[1;1H\x1b[1;1;2;5;1;5;10$v");
+    try testing.expectEqual(@as(u21, 'A'), screenCell(&t, 9, 4));
+    try testing.expectEqual(@as(u21, 'E'), screenCell(&t, 13, 4));
+    try testing.expectEqual(@as(u21, 'F'), screenCell(&t, 9, 5));
+    try testing.expectEqual(@as(u21, 'J'), screenCell(&t, 13, 5));
+    // The source rectangle is untouched.
+    try testing.expectEqual(@as(u21, 'A'), screenCell(&t, 0, 0));
+    try testing.expectEqual(@as(u21, 'J'), screenCell(&t, 4, 1));
+    // The destination's own leading dots survive beside the copy.
+    try testing.expectEqual(@as(u21, '.'), screenCell(&t, 8, 4));
+}
+
+test "DEC editing: DECCRA reads the source before an overlapping write" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 6, .rows = 2 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HABCD");
+    s.nextSlice("\x1b[1;1H\x1b[1;1;1;4;1;1;3;1$v");
+    const text = try t.plainStringUnwrapped(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("ABABCD", text);
+}
+
+test "DEC editing: DECCARA changes attributes inside a rectangle only" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 6, .rows = 3 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[1;1HaaaaaZ\x1b[2;1HbbbbbY\x1b[3;1HcccccX");
+    s.nextSlice("\x1b[1;1H\x1b[2*x\x1b[1;1;3;5;7$r");
+    var y: u32 = 0;
+    while (y < 3) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 5) : (x += 1) {
+            try testing.expect(screenInverse(&t, x, y));
+        }
+    }
+    try testing.expectEqual(@as(u21, 'a'), screenCell(&t, 0, 0));
+    try testing.expect(!screenInverse(&t, 5, 0));
+    try testing.expect(!screenInverse(&t, 5, 1));
+    try testing.expect(!screenInverse(&t, 5, 2));
+}
+
+test "DEC editing: DECRARA reverses attributes inside a rectangle only" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 6, .rows = 3 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    s.nextSlice("\x1b[0m\x1b[1;1H\x1b[7maaaaa\x1b[0mZ" ++
+        "\x1b[2;1H\x1b[7mbbbbb\x1b[0mY" ++
+        "\x1b[3;1H\x1b[7mccccc\x1b[0mX");
+    s.nextSlice("\x1b[1;1H\x1b[2*x\x1b[1;1;3;5;7$t");
+    var y: u32 = 0;
+    while (y < 3) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 5) : (x += 1) {
+            try testing.expect(!screenInverse(&t, x, y));
+        }
+    }
+    // The characters stay; only the rendition changed.
+    try testing.expectEqual(@as(u21, 'a'), screenCell(&t, 0, 0));
+    try testing.expectEqual(@as(u21, 'c'), screenCell(&t, 0, 2));
+    try testing.expectEqual(@as(u21, 'Z'), screenCell(&t, 5, 0));
+}
+
+test "DEC editing: DECSACE selects the extent DECCARA applies over" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 8, .rows = 2 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    const paint = "\x1b[0m\x1b[1;1Habcdefgh\x1b[2;1Hijklmnop";
+    s.nextSlice(paint);
+    s.nextSlice("\x1b[2*x\x1b[1;2;2;3;7$r");
+    // The rectangle extent marks exactly its corners.
+    try testing.expect(!screenInverse(&t, 0, 0));
+    try testing.expect(screenInverse(&t, 1, 0));
+    try testing.expect(screenInverse(&t, 2, 0));
+    try testing.expect(!screenInverse(&t, 3, 0));
+    try testing.expect(screenInverse(&t, 1, 1));
+    try testing.expect(!screenInverse(&t, 3, 1));
+
+    // The default stream extent runs in reading order: to the end of the
+    // first line, the whole second line, up to the second corner.
+    s.nextSlice("\x1b[0*x" ++ paint);
+    s.nextSlice("\x1b[1;2;2;3;7$r");
+    try testing.expect(!screenInverse(&t, 0, 0));
+    try testing.expect(screenInverse(&t, 1, 0));
+    try testing.expect(screenInverse(&t, 7, 0));
+    try testing.expect(screenInverse(&t, 0, 1));
+    try testing.expect(screenInverse(&t, 2, 1));
+    try testing.expect(!screenInverse(&t, 3, 1));
+}
+
+/// Whether the cursor's pen carries an SGR attribute, by the code the
+/// attribute is set with (1 bold, 2 faint, 3 italic, 4 underline, 5 blink,
+/// 7 inverse, 8 invisible, 9 strikethrough).
+fn penAttribute(t: *Terminal, code: u8) bool {
+    const flags = t.screens.active.cursor.style.flags;
+    return switch (code) {
+        1 => flags.bold,
+        2 => flags.faint,
+        3 => flags.italic,
+        4 => flags.underline != .none,
+        5 => flags.blink,
+        7 => flags.inverse,
+        8 => flags.invisible,
+        9 => flags.strikethrough,
+        else => false,
+    };
+}
+
+test "XTPUSHSGR saves the pen at push time and XTPOPSGR restores it" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // The oracle's pop fixture: bold, push, reset, italic, pop. Bold is
+    // restored; the italic set after the push does not survive the pop.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[#{");
+    try testing.expect(penAttribute(&t, 1));
+    s.nextSlice("\x1b[0m\x1b[3m");
+    try testing.expect(!penAttribute(&t, 1) and penAttribute(&t, 3));
+    s.nextSlice("\x1b[#}");
+    try testing.expect(penAttribute(&t, 1));
+    try testing.expect(!penAttribute(&t, 3));
+
+    // The oracle's push fixture: bold and italic, push, reset, pop. Both
+    // come back, so the push saved the pen as it was at push time.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[3m\x1b[#{\x1b[0m");
+    try testing.expect(!penAttribute(&t, 1) and !penAttribute(&t, 3));
+    s.nextSlice("\x1b[#}");
+    try testing.expect(penAttribute(&t, 1) and penAttribute(&t, 3));
+}
+
+test "XTPUSHSGR saves and restores the colours, and nests" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    const Color = @import("style.zig").Style.Color;
+    const fg = struct {
+        fn of(term: *Terminal) Color {
+            return term.screens.active.cursor.style.fg_color;
+        }
+    }.of;
+
+    // Red, push, blue, push, green: the stack holds two pens, and each pop
+    // brings back the one pushed at its own depth.
+    s.nextSlice("\x1b[0m\x1b[31m\x1b[#{\x1b[34m\x1b[#{\x1b[32m");
+    try testing.expectEqual(Color.palette(2), fg(&t));
+    s.nextSlice("\x1b[#}");
+    try testing.expectEqual(Color.palette(4), fg(&t));
+    s.nextSlice("\x1b[#}");
+    try testing.expectEqual(Color.palette(1), fg(&t));
+}
+
+test "XTPUSHSGR parameters limit what the pop restores" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // Bold and italic, push naming bold only, reset, italic. The pop
+    // restores bold and leaves the italic set after the push alone.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[3m\x1b[1#{\x1b[0m\x1b[3m");
+    s.nextSlice("\x1b[#}");
+    try testing.expect(penAttribute(&t, 1));
+    try testing.expect(penAttribute(&t, 3));
+
+    // A pop with nothing pushed leaves the pen as it is.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[#}");
+    try testing.expect(penAttribute(&t, 1));
+}
+
+test "XTPUSHSGR and XTPOPSGR answer xterm's aliases, CSI Pm # p and CSI # q" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // xterm documents CSI Pm # p and CSI # q as aliases for CSI Pm # { and
+    // CSI # }, "used to work around language limitations of C#". They push
+    // and pop the same stack: bold pushed through one form comes back through
+    // the other.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[1#p\x1b[0m");
+    try testing.expect(!penAttribute(&t, 1));
+    s.nextSlice("\x1b[#}");
+    try testing.expect(penAttribute(&t, 1));
+
+    s.nextSlice("\x1b[0m\x1b[3m\x1b[#{\x1b[0m");
+    try testing.expect(!penAttribute(&t, 3));
+    s.nextSlice("\x1b[#q");
+    try testing.expect(penAttribute(&t, 3));
+
+    // The bare aliases, with no parameter, name every attribute.
+    s.nextSlice("\x1b[0m\x1b[1m\x1b[3m\x1b[#p\x1b[0m");
+    s.nextSlice("\x1b[#q");
+    try testing.expect(penAttribute(&t, 1) and penAttribute(&t, 3));
+}
+
+test "XTPUSHSGR past the bound does not overflow the depth counter" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // xterm keeps ten entries and lets its depth counter run past them: a
+    // push past the bound stores nothing, and the matching pop restores
+    // nothing. The counter must still be a number afterwards. Far more
+    // pushes than any integer width could hold on a small type, so an
+    // overflow shows as the panic it is rather than as a wrong value.
+    s.nextSlice("\x1b[0m\x1b[1m");
+    for (0..300) |_| s.nextSlice("\x1b[#{");
+    // Widen before comparing, so the assertion compiles on whatever integer
+    // width the counter has: the overflow is the test's subject, and a
+    // literal that does not fit the type would stop the build instead.
+    try testing.expect(@as(u32, t.saved_sgr.used) == 300);
+
+    // Reset the pen, then pop the 290 empty entries: each restores nothing,
+    // so the pen stays reset and the ten stored entries stay underneath.
+    s.nextSlice("\x1b[0m");
+    for (0..290) |_| s.nextSlice("\x1b[#}");
+    try testing.expect(!penAttribute(&t, 1));
+    try testing.expectEqual(@as(u32, 10), t.saved_sgr.used);
+
+    // The next pop reaches the stored entries, each of which holds the bold
+    // pen from push time, and the last one leaves the stack empty.
+    for (0..9) |_| s.nextSlice("\x1b[#}");
+    try testing.expect(penAttribute(&t, 1));
+    try testing.expectEqual(@as(u32, 1), t.saved_sgr.used);
+    s.nextSlice("\x1b[#}");
+    try testing.expectEqual(@as(u32, 0), t.saved_sgr.used);
+}
+
+test "XTPUSHSGR depth saturates instead of wrapping" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // A program can push without limit, so no integer width is wide enough
+    // on its own. Past the type's maximum the depth stops counting. It must
+    // not wrap: a depth of 0 would hide the stored entries from the next
+    // pop, and a depth below the bound would restore one never pushed.
+    const cap = std.math.maxInt(@TypeOf(t.saved_sgr.used));
+    const push = "\x1b[#{";
+    // One slice is one push: count pushes, not bytes.
+    for (0..@as(usize, cap) + 1) |_| s.nextSlice(push);
+    try testing.expectEqual(cap, t.saved_sgr.used);
+    try testing.expectEqual(cap, t.saved_sgr.last);
+}
+
+test "XTWINOPS CSI 22/23 t push and pop the window title" {
+    const S = struct {
+        var changed: usize = 0;
+        fn titleChanged(_: *Handler) void {
+            changed += 1;
+        }
+    };
+    S.changed = 0;
+
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var handler: Handler = .init(&t);
+    handler.effects.title_changed = &S.titleChanged;
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]2;first\x07");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    const afterSet = S.changed;
+
+    // CSI 22;0 t pushes the title; CSI 23;0 t restores it and tells the window.
+    s.nextSlice("\x1b[22;0t");
+    s.nextSlice("\x1b]2;second\x07");
+    try testing.expectEqualStrings("second", t.getTitle().?);
+    try testing.expectEqual(afterSet + 1, S.changed);
+    s.nextSlice("\x1b[23;0t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    try testing.expectEqual(afterSet + 2, S.changed);
+
+    // Last in, first out.
+    s.nextSlice("\x1b[22;0t");
+    s.nextSlice("\x1b]2;second\x07");
+    s.nextSlice("\x1b[22;0t");
+    s.nextSlice("\x1b]2;third\x07");
+    s.nextSlice("\x1b[23;0t");
+    try testing.expectEqualStrings("second", t.getTitle().?);
+    s.nextSlice("\x1b[23;0t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+
+    // A pop with nothing pushed changes nothing and does not notify the
+    // window; PS=2 names the window title the same way.
+    const beforeEmpty = S.changed;
+    s.nextSlice("\x1b[23;0t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    try testing.expectEqual(beforeEmpty, S.changed);
+    s.nextSlice("\x1b[22;2t");
+    s.nextSlice("\x1b]2;second\x07");
+    s.nextSlice("\x1b[23;2t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+}
+
+test "XTWINOPS: the third parameter names the stack slot" {
+    const S = struct {
+        var changed: usize = 0;
+        fn titleChanged(_: *Handler) void {
+            changed += 1;
+        }
+    };
+    S.changed = 0;
+
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var handler: Handler = .init(&t);
+    handler.effects.title_changed = &S.titleChanged;
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]2;first\x07");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+
+    // CSI 22;2;5 t stores the title in slot 5 directly; the ordinary stack
+    // depth does not move.
+    s.nextSlice("\x1b[22;2;5t");
+    try testing.expectEqual(@as(u8, 0), t.title_stack.used);
+
+    s.nextSlice("\x1b]2;second\x07");
+    try testing.expectEqualStrings("second", t.getTitle().?);
+    const beforePops = S.changed;
+
+    // CSI 23;2;5 t restores slot 5 and leaves it stored, so a second pop
+    // restores it again and tells the window both times.
+    s.nextSlice("\x1b[23;2;5t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    try testing.expectEqual(beforePops + 1, S.changed);
+
+    s.nextSlice("\x1b[23;2;5t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    try testing.expectEqual(beforePops + 2, S.changed);
+
+    // A plain pop still sees an empty stack.
+    const beforeEmpty = S.changed;
+    s.nextSlice("\x1b[23;0t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    try testing.expectEqual(beforeEmpty, S.changed);
 }

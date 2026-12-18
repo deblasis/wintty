@@ -86,6 +86,10 @@ public class GhosttyStructHeaderParityTests
         AssertLayoutMatchesHeader<GhosttyActionInitialSize>("ghostty_action_initial_size_s");
 
     [Fact]
+    public void ResizeWindow_Layout_Matches_Header() =>
+        AssertLayoutMatchesHeader<GhosttyActionResizeWindow>("ghostty_action_resize_window_s");
+
+    [Fact]
     public void ResizeSplit_Layout_Matches_Header() =>
         AssertLayoutMatchesHeader<GhosttyActionResizeSplit>("ghostty_action_resize_split_s");
 

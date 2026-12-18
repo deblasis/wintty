@@ -87,6 +87,14 @@ internal struct GhosttyCells
     public byte CursorInViewport;
 }
 
+// Mirrors ghostty_history_s: the primary screen's row counts.
+[StructLayout(LayoutKind.Sequential)]
+internal struct GhosttyHistory
+{
+    public ulong TotalLines;
+    public ulong ScreenLines;
+}
+
 // Mirrors ghostty_point_s.
 [StructLayout(LayoutKind.Sequential)]
 internal struct GhosttyPoint
@@ -814,6 +822,20 @@ internal static partial class NativeMethods
     [LibraryImport(Dll, EntryPoint = "ghostty_surface_free_cells")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
     private static partial void SurfaceFreeCellsNative(GhosttySurface surface, ref GhosttyCells cells);
+
+    [LibraryImport(Dll, EntryPoint = "ghostty_surface_read_history")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+    private static partial byte SurfaceReadHistoryNative(GhosttySurface surface, out GhosttyHistory history);
+
+    /// <summary>
+    /// Read the primary screen's total and screen row counts. Returns null
+    /// when the surface has no live terminal or the native read refused.
+    /// </summary>
+    internal static (ulong TotalLines, ulong ScreenLines)? SurfaceReadHistory(GhosttySurface surface)
+    {
+        if (SurfaceReadHistoryNative(surface, out var history) == 0) return null;
+        return (history.TotalLines, history.ScreenLines);
+    }
 
     /// <summary>
     /// Read the viewport cells (codepoint + resolved fg/bg) for a surface. Copies

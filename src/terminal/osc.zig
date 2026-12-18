@@ -22,6 +22,111 @@ pub const semantic_prompt = parsers.semantic_prompt;
 pub const program_status = parsers.program_status;
 pub const hierarchical_context = parsers.hierarchical_context;
 
+/// A query whose answer is a fact about the app rather than the terminal
+/// state. It names which fact was asked for; the surface answers it.
+///
+/// A struct with a `kind`, not a bare enum: a bare payload on `Command`
+/// is a struct or union, and the inspector encodes one by walking its
+/// fields.
+///
+/// The reply ends the way the request did, like every other reply in
+/// this terminal (see `Terminator`), so the request's last byte rides
+/// along: a program that ends with BEL may be reading for BEL.
+pub const AppReport = struct {
+    kind: Kind,
+    terminator: Terminator = .st,
+
+    pub const Kind = enum {
+        /// OSC 776: cell size in pixels, and the font ascent.
+        cell_size,
+        /// OSC 7770: font size in points.
+        font_size,
+        /// OSC 702: application name and version.
+        version,
+
+        pub const C = LibEnum(.c, &.{ "cell_size", "font_size", "version" });
+
+        pub fn cval(self: Kind) Kind.C {
+            return @enumFromInt(@intFromEnum(self));
+        }
+    };
+
+    /// The same payload across the C ABI. The stream action that carries
+    /// this is an `extern union` under the C target, which can hold only
+    /// extern-compatible types; a payload with slices could not be one,
+    /// so it names a `C` that can. Naming one is a choice, not a rule:
+    /// the layout helper lays a payload out as its own type when it has
+    /// none, which is what a payload of plain integers needs.
+    pub const C = extern struct {
+        kind: Kind.C,
+        terminator: Terminator.C,
+    };
+
+    pub fn cval(self: AppReport) C {
+        return .{ .kind = self.kind.cval(), .terminator = self.terminator.cval() };
+    }
+};
+
+/// OSC 701: rxvt-unicode's locale query. The parser only records that it
+/// was asked; the surface answers with the locale it runs under.
+pub const Locale = struct {
+    terminator: Terminator = .st,
+
+    /// The same payload across the C ABI. The stream action that carries
+    /// this is an `extern union` under the C target, which can hold only
+    /// extern-compatible types.
+    pub const C = extern struct {
+        terminator: Terminator.C,
+    };
+
+    pub fn cval(self: Locale) C {
+        return .{ .terminator = self.terminator.cval() };
+    }
+};
+
+/// OSC 7777: mintty's font and window size query. The number is also
+/// this build's private prompt report, so only the body `?` reaches this
+/// command; the surface answers with the font size.
+pub const FontWindowSize = struct {
+    terminator: Terminator = .st,
+
+    /// The same payload across the C ABI; see `Locale.C`.
+    pub const C = extern struct {
+        terminator: Terminator.C,
+    };
+
+    pub fn cval(self: FontWindowSize) C {
+        return .{ .terminator = self.terminator.cval() };
+    }
+};
+
+/// An OSC 1337 Capabilities query, with the terminator the request used.
+///
+/// The reply ends the way the request did: a program that ends with ST
+/// may be reading for ST and never consume a BEL. That is already this
+/// terminal's rule for the colour queries and OSC 99 (see `Terminator`),
+/// and the request's last byte is the only place it can be learned from.
+pub const Iterm2ReportCapabilities = struct {
+    terminator: Terminator = .st,
+
+    /// Across the C ABI. The stream action that carries this is an
+    /// `extern union` under the C target, which can hold only
+    /// extern-compatible types, so the payload names a `C` that can be.
+    pub const C = extern struct {
+        terminator: Terminator.C,
+    };
+
+    pub fn cval(self: Iterm2ReportCapabilities) C {
+        return .{ .terminator = self.terminator.cval() };
+    }
+};
+
+/// The parser that recognises these queries and the encoder that writes
+/// their replies. Pub for the surface, which encodes the reply.
+pub const app_report = parsers.app_report;
+pub const locale = parsers.locale;
+pub const font_window = parsers.font_window;
+
 const log = std.log.scoped(.osc);
 
 pub const Command = union(Key) {
@@ -204,6 +309,41 @@ pub const Command = union(Key) {
     /// terminal supports the protocol. See `ProgramStatus`.
     program_status: ProgramStatus,
 
+    /// iTerm2 OSC 1337 Capabilities query. Bare key, no payload; the
+    /// terminal replies with `OSC 1337;Capabilities=<list>`. The reply
+    /// ends the way the request did, so the request's terminator rides
+    /// along.
+    ///
+    /// New payloads go last. A tag's number across the C ABI is its
+    /// index in the `Key` list below, and `union(Key)` requires this
+    /// union's fields in the list's order: Zig refuses a union whose
+    /// field order differs from its tag enum's, at compile time. So the
+    /// two cannot drift apart. What nothing else guards is the list
+    /// itself: a key added anywhere but its end renumbers every key
+    /// after it, and the pin below turns that into a compile error on
+    /// every target rather than a silently shifted ABI.
+    iterm2_report_capabilities: Iterm2ReportCapabilities,
+
+    /// A query whose answer is a fact about the app, not the terminal
+    /// state: cell metrics, font size, or the app version. The parser
+    /// only names which one was asked for; the surface answers it.
+    app_report: AppReport,
+
+    /// rxvt-unicode's locale query (OSC 701). The surface answers it.
+    locale: Locale,
+
+    /// mintty's font and window size query (OSC 7777). The surface
+    /// answers it.
+    font_window_size: FontWindowSize,
+
+    /// kitty's colour stack push (OSC 30001). No payload: the sequence itself
+    /// saves the current dynamic colours and the whole ANSI table.
+    kitty_color_stack_push: void,
+
+    /// kitty's colour stack pop (OSC 30101). No payload: restores the most
+    /// recently pushed colours. The same stack XTPUSHCOLORS uses.
+    kitty_color_stack_pop: void,
+
     pub const SemanticPrompt = parsers.semantic_prompt.Command;
     pub const HierarchicalContext = parsers.hierarchical_context.Command;
 
@@ -377,8 +517,30 @@ pub const Command = union(Key) {
             "prompt_report",
             "unknown",
             "program_status",
+            "iterm2_report_capabilities",
+            "app_report",
+            "locale",
+            "font_window_size",
+            "kitty_color_stack_push",
+            "kitty_color_stack_pop",
         },
     );
+
+    // The ABI's own record: `program_status` is the last key the header
+    // numbered before the Capabilities and app-report queries were
+    // added, and `include/ghostty/vt/osc.h` gives it 32. A key inserted
+    // anywhere above it in the list shifts every number after it, and
+    // the header parity test catches that only from the build root, in
+    // the C test binary. This fails every build of every target first.
+    comptime {
+        assert(@intFromEnum(Key.program_status) == 32);
+        assert(@intFromEnum(Key.iterm2_report_capabilities) == 33);
+        assert(@intFromEnum(Key.app_report) == 34);
+        assert(@intFromEnum(Key.locale) == 35);
+        assert(@intFromEnum(Key.font_window_size) == 36);
+        assert(@intFromEnum(Key.kitty_color_stack_push) == 37);
+        assert(@intFromEnum(Key.kitty_color_stack_pop) == 38);
+    }
 
     /// An OSC sequence whose number this parser does not implement. For
     /// the sequence `ESC ] 7400;status=busy BEL`, `content` is
@@ -627,6 +789,11 @@ pub const Parser = struct {
         @"750",
         @"7501",
         @"77",
+        @"70",
+        @"701",
+        @"702",
+        @"776",
+        @"7770",
         @"99",
         @"104",
         @"105",
@@ -646,6 +813,11 @@ pub const Parser = struct {
         @"1337",
         @"7777",
         @"5522",
+        @"3000",
+        @"30001",
+        @"301",
+        @"3010",
+        @"30101",
     };
 
     pub fn init(alloc: ?Allocator) Parser {
@@ -716,6 +888,12 @@ pub const Parser = struct {
             .iterm2_image_transmit,
             .iterm2_multipart_image,
             .iterm2_report_cell_size,
+            .iterm2_report_capabilities,
+            .app_report,
+            .locale,
+            .kitty_color_stack_push,
+            .kitty_color_stack_pop,
+            .font_window_size,
             .prompt_report,
             .unknown,
             .program_status,
@@ -1172,13 +1350,37 @@ pub const Parser = struct {
 
             .@"30" => switch (c) {
                 '0' => self.state = .@"300",
+                '1' => self.state = .@"301",
                 else => self.unknownOrInvalid(c),
             },
 
             .@"300" => switch (c) {
+                '0' => self.state = .@"3000",
                 '8' => self.state = .@"3008",
                 else => self.unknownOrInvalid(c),
             },
+
+            // OSC 30001 (kitty colour stack push) and OSC 30101 (pop) carry no
+            // payload: the number IS the whole sequence, so any further byte
+            // before the terminator makes it unknown.
+            .@"3000" => switch (c) {
+                '1' => self.state = .@"30001",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"30001" => self.unknownOrInvalid(c),
+
+            .@"301" => switch (c) {
+                '0' => self.state = .@"3010",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"3010" => switch (c) {
+                '1' => self.state = .@"30101",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"30101" => self.unknownOrInvalid(c),
 
             .@"3008" => switch (c) {
                 ';' => self.captureTrailing(.fixed),
@@ -1297,9 +1499,29 @@ pub const Parser = struct {
 
             .@"7" => switch (c) {
                 ';' => self.captureTrailing(.fixed),
+                '0' => self.state = .@"70",
                 '2' => self.state = .@"72",
                 '5' => self.state = .@"75",
                 '7' => self.state = .@"77",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"70" => switch (c) {
+                '1' => self.state = .@"701",
+                '2' => self.state = .@"702",
+                else => self.unknownOrInvalid(c),
+            },
+
+            // The body is `;?` or a locale at most, so the fixed buffer
+            // is the bound.
+            .@"701" => switch (c) {
+                ';' => self.captureTrailing(.fixed),
+                else => self.unknownOrInvalid(c),
+            },
+
+            // The body is `;?` at most, so the fixed buffer is the bound.
+            .@"702" => switch (c) {
+                ';' => self.captureTrailing(.fixed),
                 else => self.unknownOrInvalid(c),
             },
 
@@ -1330,14 +1552,31 @@ pub const Parser = struct {
             },
 
             .@"77" => switch (c) {
+                '6' => self.state = .@"776",
                 '7' => self.state = .@"777",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"776" => switch (c) {
+                ';' => self.captureTrailing(.fixed),
                 else => self.unknownOrInvalid(c),
             },
 
             .@"777" => switch (c) {
                 ';' => self.captureTrailing(.fixed),
+                // Three digits so far: 7777 is the private shell-prompt
+                // report, 7770 mintty's font size. They differ in the
+                // fourth. mintty also defines 7777, for font and window
+                // size; that meaning is not answered here, because the
+                // number is the prompt report in this terminal.
                 '7' => self.state = .@"7777",
+                '0' => self.state = .@"7770",
                 else => self.state = .invalid,
+            },
+
+            .@"7770" => switch (c) {
+                ';' => self.captureTrailing(.fixed),
+                else => self.unknownOrInvalid(c),
             },
 
             // Deliberately fixed rather than allocating: OSC 7777 arrives on
@@ -1467,12 +1706,16 @@ pub const Parser = struct {
             .@"3",
             .@"30",
             .@"300",
+            .@"3000",
+            .@"301",
+            .@"3010",
             .@"55",
             .@"552",
             .@"6",
             .@"75",
             .@"750",
             .@"77",
+            .@"70",
             => bridge: {
                 self.unknownOrInvalid(null);
                 if (self.state == .invalid) break :bridge null;
@@ -1515,6 +1758,17 @@ pub const Parser = struct {
 
             .@"8" => parsers.hyperlink.parse(self, terminator_ch),
 
+            // kitty's colour stack: the number is the whole sequence.
+            .@"30001" => command: {
+                self.command = .{ .kitty_color_stack_push = {} };
+                break :command &self.command;
+            },
+
+            .@"30101" => command: {
+                self.command = .{ .kitty_color_stack_pop = {} };
+                break :command &self.command;
+            },
+
             .@"9" => parsers.osc9.parse(self, terminator_ch),
 
             .@"21" => parsers.kitty_color.parse(self, terminator_ch),
@@ -1546,9 +1800,23 @@ pub const Parser = struct {
 
             .@"777" => parsers.rxvt_extension.parse(self, terminator_ch),
 
-            .@"7777" => parsers.prompt_report.parse(self, terminator_ch),
+            // The number is mintty's font/window query when the body is
+            // `?`, and this build's private prompt report for any other
+            // body (a letter kind followed by hex).
+            .@"7777" => if (self.capture) |*cap|
+                if (std.mem.eql(u8, cap.trailing(), "?"))
+                    parsers.font_window.parse(self, terminator_ch)
+                else
+                    parsers.prompt_report.parse(self, terminator_ch)
+            else
+                parsers.prompt_report.parse(self, terminator_ch),
+
+            .@"701" => parsers.locale.parse(self, terminator_ch),
 
             .@"1337" => parsers.iterm2.parse(self, terminator_ch),
+            .@"702" => parsers.app_report.parse(self, .version, terminator_ch),
+            .@"776" => parsers.app_report.parse(self, .cell_size, terminator_ch),
+            .@"7770" => parsers.app_report.parse(self, .font_size, terminator_ch),
 
             .@"5522" => parsers.kitty_clipboard_protocol.parse(self, terminator_ch),
         };

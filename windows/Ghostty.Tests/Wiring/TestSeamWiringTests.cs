@@ -304,14 +304,37 @@ public class TestSeamWiringTests
         // delivered, so it belongs behind the same opt-in.
         // The settle-final-grace and settle-fallback ops are the seventh and
         // eighth for the same reason: they move when text is sent, not what.
+        // The mouse-pos/mouse block is the ninth (pre-existing; this canary had
+        // been left one read short of the source), and surface-focus the tenth:
+        // a focus change reaches the terminal's focus-reporting mode (CSI O /
+        // CSI I on the pty), the same shell-visible class as a keystroke's report.
+        // notification-control is the eleventh: it asks the real toast sink for an
+        // observer control notification, an outward effect like the others. clipboard-answer is
+        // the twelfth: it decides a clipboard security prompt for the next OSC 52 read.
         //
         // And nothing else in the seam consults it, so the gate is exactly
-        // those eight reads wide and cannot have quietly become the gate for
+        // those twelve reads wide and cannot have quietly become the gate for
         // everything.
         var mentions = source.Root.DescendantNodes()
             .OfType<IdentifierNameSyntax>()
             .Count(i => i.Identifier.ValueText == "_inputAllowed");
-        Assert.Equal(9, mentions); // the one write, the eight reads
+        Assert.Equal(13, mentions); // the one write, the twelve reads
+    }
+
+    /// <summary>
+    /// An observer skips the settling layout pass because it changed nothing
+    /// on screen; notification-control shows a real toast, so it is not one.
+    /// The named read-only ops stay classified as observers.
+    /// </summary>
+    [Fact]
+    public void ObserverClassification_DoesNotIncludeTheMutatingNotificationControlOp()
+    {
+        var seam = ShellSource.Load("Testing.TestSeam.cs");
+        var isObserver = seam.Method("IsObserver").ToString();
+        Assert.DoesNotContain("\"notification-control\"", isObserver);
+        Assert.Contains("\"notification-log\"", isObserver);
+        Assert.Contains("\"notification-info\"", isObserver);
+        Assert.Contains("\"clipboard-grants\"", isObserver);
     }
 
     /// <summary>

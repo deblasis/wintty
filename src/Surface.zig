@@ -32,6 +32,7 @@ const Command = @import("Command.zig");
 const terminal = @import("terminal/main.zig");
 const configpkg = @import("config.zig");
 const Duration = configpkg.Config.Duration;
+const build_config = @import("build_config.zig");
 const input = @import("input.zig");
 const App = @import("App.zig");
 const internal_os = @import("os/main.zig");
@@ -1285,6 +1286,53 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             }, .unlocked);
         },
 
+        .app_report => |report| {
+            // The reply reports what this surface actually uses: cell
+            // metrics in backing pixels, the font size in points, the
+            // version this binary was built as, and its name. The
+            // library bounds the reply for a name of at most
+            // `max_name_bytes`; this build's name must fit that, or the
+            // reply would be cut short and still sent.
+            comptime {
+                assert(build_config.term_program.len <= terminal.osc.app_report.max_name_bytes);
+            }
+
+            // No cell yet, so no metrics to report and no reply. The
+            // rule is the library's, with its test beside it.
+            if (!terminal.osc.app_report.hasCellMetrics(
+                self.size.cell.width,
+                self.size.cell.height,
+            )) return;
+
+            var buf: [terminal.osc.app_report.max_reply_bytes]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&buf);
+            try terminal.osc.app_report.encode(
+                &writer,
+                report.kind,
+                appReportValues(self.size.cell, self.font_metrics, self.font_size.points),
+                report.terminator,
+            );
+
+            // `writePtyInput` copies the bytes into the message. The
+            // buffer above is gone when this returns, and the io thread
+            // reads the message after that.
+            self.writePtyInput(writer.buffered());
+        },
+
+        .font_window_size => |query| {
+            // mintty's OSC 7777 answers with the font size in points,
+            // the same value OSC 7770 reports, ended the way the request
+            // was.
+            var buf: [32]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&buf);
+            try terminal.osc.font_window.encode(
+                &writer,
+                self.font_size.points,
+                query.terminator,
+            );
+            self.writePtyInput(writer.buffered());
+        },
+
         .resize_window => |size| try self.resizeWindow(size),
 
         .color_change => |change| color_change: {
@@ -2036,6 +2084,51 @@ test "restartOffered truth table" {
     try std.testing.expect(!restartOffered(true, true, false, false));
     try std.testing.expect(!restartOffered(true, true, true, true));
     try std.testing.expect(restartOffered(true, true, true, false));
+}
+
+/// The facts an app-report reply carries, as this surface holds them.
+///
+/// Pure so the field order can be tested without a Surface. Width, height
+/// and ascent are all `u32`, so a swap among them compiles, and the
+/// library's own tests take the values as given: nothing else would see
+/// it. This is also the one place the grid's bottom-relative baseline is
+/// turned into rxvt's top-relative ascent, saturating so a baseline at or
+/// past the cell bottom reports no ascent rather than a wrapped number.
+fn appReportValues(
+    cell: rendererpkg.CellSize,
+    metrics: font.Metrics,
+    font_points: f32,
+) terminal.osc.app_report.Values {
+    return .{
+        .cell_width = cell.width,
+        .cell_height = cell.height,
+        .cell_ascent = metrics.cell_height -| metrics.cell_baseline,
+        .font_points = font_points,
+        .version = build_config.version,
+        .name = build_config.term_program,
+    };
+}
+
+test "app report values: width, height and ascent land in their own fields" {
+    var metrics: font.Metrics = std.mem.zeroes(font.Metrics);
+    metrics.cell_width = 9;
+    metrics.cell_height = 18;
+    metrics.cell_baseline = 5;
+
+    // Three different numbers, so any two of the three swapped is caught.
+    const values = appReportValues(.{ .width = 11, .height = 23 }, metrics, 13.5);
+    try std.testing.expectEqual(@as(u32, 11), values.cell_width);
+    try std.testing.expectEqual(@as(u32, 23), values.cell_height);
+    try std.testing.expectEqual(@as(u32, 13), values.cell_ascent); // 18 - 5
+    try std.testing.expectEqual(@as(f32, 13.5), values.font_points);
+}
+
+test "app report values: a baseline past the cell bottom reports no ascent" {
+    var metrics: font.Metrics = std.mem.zeroes(font.Metrics);
+    metrics.cell_height = 18;
+    metrics.cell_baseline = 20;
+    const values = appReportValues(.{ .width = 9, .height = 18 }, metrics, 13);
+    try std.testing.expectEqual(@as(u32, 0), values.cell_ascent);
 }
 
 /// Whether a surface whose child exited (normally, past the abnormal-exit
@@ -7898,12 +7991,13 @@ fn completeClipboardPaste(
         self.alloc.free(v);
     };
 
-    for (vecs) |vec| if (vec.len > 0) {
-        self.queueIo(try termio.Message.writeReq(
-            self.alloc,
-            vec,
-        ), .unlocked);
-    };
+    // One logical paste is one write: the bracketed prefix, payload and suffix
+    // must reach the PTY together, not as separate writes a console host can
+    // deliver across separate child reads.
+    self.queueIo(try termio.Message.writeReqVecs(
+        self.alloc,
+        &vecs,
+    ), .unlocked);
 }
 
 /// Send a Kitty clipboard-protocol paste event when mode 5522 is enabled.

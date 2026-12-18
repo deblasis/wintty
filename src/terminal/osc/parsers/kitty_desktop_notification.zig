@@ -16,6 +16,13 @@ const log = std.log.scoped(.kitty_desktop_notification);
 
 pub const MAX_PLAIN_PAYLOAD_BYTES = 2048;
 pub const MAX_ENCODED_PAYLOAD_BYTES = 4096;
+/// Most metadata (the `key=value` pairs before the `;`) an OSC 99 may
+/// carry. The payload has its own bounds; without one here the metadata
+/// is limited only by the parser's general capture ceiling, and a
+/// `p=?` query echoes its `i=` back, so a program would size that reply.
+/// A UUID is 36 bytes; no legitimate notification needs anywhere near
+/// this much.
+pub const MAX_METADATA_BYTES = 1024;
 
 pub const OSC = struct {
     /// The raw metadata that was received. It can be parsed by using the `readOption` method.
@@ -24,6 +31,18 @@ pub const OSC = struct {
     payload: []const u8,
     /// The terminator that was used in case we need to send a response.
     terminator: Terminator,
+
+    /// Not encoded for C in any way. The stream action that carries it
+    /// is an `extern union` under the C target, which can hold only
+    /// extern-compatible types, and this payload is borrowed slices,
+    /// which have no such layout. So it names an empty `C`, as the
+    /// other parsed OSCs with borrowed data do; across the ABI it is a
+    /// tag and no data.
+    pub const C = void;
+
+    pub fn cval(_: OSC) C {
+        return {};
+    }
 
     /// Decode an option from the metadata.
     pub fn readOption(self: OSC, comptime key: Option) key.Type() {
@@ -303,6 +322,14 @@ pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
     const metadata = data[0..payload_start];
     const payload = data[payload_start + 1 .. data.len];
 
+    if (metadata.len > MAX_METADATA_BYTES) {
+        log.warn(
+            "metadata is too large: size={d} max={d}",
+            .{ metadata.len, MAX_METADATA_BYTES },
+        );
+        parser.state = .invalid;
+        return null;
+    }
     const max_payload_bytes: usize = if (Option.e.read(metadata))
         MAX_ENCODED_PAYLOAD_BYTES
     else

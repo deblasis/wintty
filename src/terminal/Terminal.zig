@@ -29,6 +29,7 @@ const Tabstops = @import("Tabstops.zig");
 const color = @import("color.zig");
 const mouse = @import("mouse.zig");
 const Stream = @import("stream_terminal.zig").Stream;
+const stream = @import("stream.zig");
 
 const size = @import("size.zig");
 const pagepkg = @import("page.zig");
@@ -67,6 +68,10 @@ height_px: u32 = 0,
 /// The current scrolling region.
 scrolling_region: ScrollingRegion,
 
+/// The attribute change extent selected by DECSACE (CSI Ps * x): 2 is
+/// the exact rectangle, the default and every other value the stream.
+attribute_change_extent: u16 = 0,
+
 /// The last reported pwd, if any.
 pwd: std.ArrayList(u8),
 
@@ -75,6 +80,16 @@ title: std.ArrayList(u8),
 
 /// The color state for this terminal.
 colors: Colors,
+
+/// xterm's SGR stack: the rendition XTPUSHSGR saves and XTPOPSGR restores.
+saved_sgr: SgrStack = .{},
+
+/// xterm's palette stack: the colours XTPUSHCOLORS saves and
+/// XTPOPCOLORS restores.
+saved_colors: ColorStack = .{},
+
+/// xterm's title stack: XTWINOPS CSI 22/23 t push and pop the window title.
+title_stack: TitleStack = .{},
 
 /// The previous printed character. This is used for the repeat previous
 /// char CSI (ESC [ <n> b).
@@ -112,6 +127,10 @@ flags: packed struct {
     // This is set via ESC[4;2m. Any other modify key mode just sets
     // this to false and we act in mode 1 by default.
     modify_other_keys_2: bool = false,
+
+    // This is set via ESC[>4;3m: mode 2's reports plus the unmodified keys.
+    // Any other modify key mode sets it to false with the flag above.
+    modify_other_keys_3: bool = false,
 
     /// The mouse event mode and format. These are set to the last
     /// set mode in modes. You can't get the right event/format to use
@@ -173,19 +192,201 @@ pub const Colors = struct {
     cursor: color.DynamicRGB,
     palette: color.DynamicPalette,
 
+    // OSC 5's bold colour. The renderer draws bold text with it when a
+    // program sets one, and the answer path reports it. The app
+    // initialises it from `bold-color` (see Termio); an embedder without
+    // one is silent rather than inventing a colour.
+    bold: color.DynamicRGB,
+
+    // OSC 17 / OSC 19. The renderer draws a selection with one a program
+    // sets and otherwise uses its configured selection colours; the app
+    // initialises these from that configuration so the answer path and
+    // the drawing carry one value. An unset one is not reported: an
+    // embedder without a highlight colour has none to report.
+    highlight_background: color.DynamicRGB,
+    highlight_foreground: color.DynamicRGB,
+
     pub const default: Colors = .{
         .background = .unset,
         .foreground = .unset,
         .cursor = .unset,
         .palette = .default,
+        .bold = .unset,
+        .highlight_background = .unset,
+        .highlight_foreground = .unset,
     };
+};
+
+/// The palette stack xterm's XTPUSHCOLORS, XTPOPCOLORS and
+/// XTREPORTCOLORS use. Ten entries, xterm's own limit (`MAX_SAVED_SGR`).
+///
+/// An entry is a value copy of the palette and of the dynamic colours a
+/// push saves, so a pop restores what the screen drew with. The palette's
+/// `original` pointer is deliberately not saved: it belongs to the
+/// terminal and can be replaced independently of a saved entry.
+pub const ColorStack = struct {
+    pub const max: usize = 10;
+
+    pub const Entry = struct {
+        palette: color.Palette,
+        mask: color.PaletteMask,
+        background: color.DynamicRGB,
+        foreground: color.DynamicRGB,
+        cursor: color.DynamicRGB,
+        bold: color.DynamicRGB,
+        highlight_background: color.DynamicRGB,
+        highlight_foreground: color.DynamicRGB,
+    };
+
+    /// The report's two numbers: how many entries are stored, and the
+    /// highest number ever stored (xterm's `used` and `last`).
+    pub const Report = struct { used: u8, last: u8 };
+
+    entries: [max]Entry = undefined,
+    stored: [max]bool = @splat(false),
+    used: u8 = 0,
+    last: u8 = 0,
+
+    fn capture(colors: *const Colors) Entry {
+        return .{
+            .palette = colors.palette.current,
+            .mask = colors.palette.mask,
+            .background = colors.background,
+            .foreground = colors.foreground,
+            .cursor = colors.cursor,
+            .bold = colors.bold,
+            .highlight_background = colors.highlight_background,
+            .highlight_foreground = colors.highlight_foreground,
+        };
+    }
+
+    /// XTPUSHCOLORS. No parameter (or 0) pushes onto the stack; a
+    /// parameter of 1 through 10 stores into that slot without pushing.
+    /// xterm's source takes the slot as `value - 1`, sets `used` to the
+    /// parameter, and moves `last` only on a push.
+    pub fn push(self: *ColorStack, colors: *const Colors, value: u16) void {
+        const slot: usize = if (value == 0) self.used else @as(usize, value) - 1;
+        if (slot >= max) return;
+        self.entries[slot] = capture(colors);
+        self.stored[slot] = true;
+        if (value == 0) {
+            self.used += 1;
+            if (self.last < self.used) self.last = self.used;
+        } else {
+            self.used = @intCast(value);
+        }
+    }
+
+    /// XTPOPCOLORS. Restores the top entry, or the slot a parameter
+    /// names, and returns whether a saved palette was restored. xterm
+    /// sets `used` to the slot it restored.
+    pub fn pop(self: *ColorStack, colors: *Colors, value: u16) bool {
+        const slot: usize = if (value == 0) blk: {
+            if (self.used == 0) return false;
+            break :blk self.used - 1;
+        } else @as(usize, value) - 1;
+        if (slot >= max or !self.stored[slot]) return false;
+        const entry = self.entries[slot];
+        colors.palette.current = entry.palette;
+        colors.palette.mask = entry.mask;
+        colors.background = entry.background;
+        colors.foreground = entry.foreground;
+        colors.cursor = entry.cursor;
+        colors.bold = entry.bold;
+        colors.highlight_background = entry.highlight_background;
+        colors.highlight_foreground = entry.highlight_foreground;
+        self.used = @intCast(slot);
+        return true;
+    }
+};
+
+/// The SGR stack XTPUSHSGR (`CSI Pm # {`) pushes and XTPOPSGR (`CSI # }`)
+/// pops. Each entry is the cursor's rendition at push time plus the mask
+/// of the attributes the pop may restore, so a push that names bold only
+/// brings bold back and leaves everything set since alone. xterm keeps
+/// ten (its `MAX_SAVED_SGR`), as its colour stack does.
+pub const SgrStack = struct {
+    pub const max: usize = 10;
+
+    /// The attributes a push names; `csi.SgrMask` is the one definition,
+    /// so the parser's payload and the stack cannot drift apart.
+    pub const Mask = csi.SgrMask;
+
+    pub const Entry = struct {
+        style: style.Style,
+        mask: Mask,
+    };
+
+    entries: [max]Entry = undefined,
+    stored: [max]bool = @splat(false),
+    /// The depth, and the highest depth ever reached. xterm lets its depth
+    /// run past the bound: a push past it stores nothing and the matching
+    /// pop restores nothing. A program can push without limit, so the
+    /// counters saturate at their maximum instead of wrapping: a wrapped
+    /// depth would make a later pop restore an entry that was never pushed.
+    /// The counters stop at 65,535: a program pushing further keeps the
+    /// stack safe (no wrap, no out-of-bounds) and only differs from xterm's
+    /// unbounded int in the depth it reports for pops past that point.
+    used: u16 = 0,
+    /// The highest number of entries ever used.
+    last: u16 = 0,
+
+    /// XTPUSHSGR: save the cursor's rendition under the mask.
+    pub fn push(self: *SgrStack, pen: style.Style, mask: Mask) void {
+        if (self.used < max) {
+            self.entries[self.used] = .{ .style = pen, .mask = mask };
+            self.stored[self.used] = true;
+        }
+        // Test the limit before adding: `@min(used + 1, max)` would overflow
+        // in the addition when used is already max, before @min sees it.
+        if (self.used < std.math.maxInt(@TypeOf(self.used))) self.used += 1;
+        self.last = @max(self.last, self.used);
+    }
+
+    /// XTPOPSGR: the top entry's rendition over the current one, taking
+    /// only its masked attributes. Null when nothing is pushed, or when the
+    /// entry was a push past the bound that stored nothing.
+    pub fn pop(self: *SgrStack, current: style.Style) ?style.Style {
+        if (self.used == 0) return null;
+        self.used -= 1;
+        if (self.used >= max or !self.stored[self.used]) return null;
+        self.stored[self.used] = false;
+        const entry = self.entries[self.used];
+        var result = current;
+        const cf = &result.flags;
+        const sf = entry.style.flags;
+        if (entry.mask.bold) cf.bold = sf.bold;
+        if (entry.mask.faint) cf.faint = sf.faint;
+        if (entry.mask.italic) cf.italic = sf.italic;
+        if (entry.mask.underline) cf.underline = sf.underline;
+        if (entry.mask.blink) cf.blink = sf.blink;
+        if (entry.mask.inverse) cf.inverse = sf.inverse;
+        if (entry.mask.invisible) cf.invisible = sf.invisible;
+        if (entry.mask.strikethrough) cf.strikethrough = sf.strikethrough;
+        if (entry.mask.double_underline) cf.underline = sf.underline;
+        if (entry.mask.foreground) result.fg_color = entry.style.fg_color;
+        if (entry.mask.background) result.bg_color = entry.style.bg_color;
+        return result;
+    }
 };
 
 /// Returns the current color for an xterm OSC color target.
 ///
-/// Unsupported dynamic and special colors return null. The cursor color
-/// follows xterm-style reporting and falls back to the foreground color when
-/// no explicit cursor color is set.
+/// A target without a color returns null, which the report paths turn
+/// into silence: a reply reports only a color this terminal has.
+///
+/// The cursor color falls back to the foreground when unset, which is
+/// xterm's own rule. The highlight colors (OSC 17 and 19) and the bold
+/// color (OSC 5) have no built-in fallback here: an embedder that draws
+/// with one initialises it (the app does, from its configuration), and a
+/// program that sets one overrides it. An unset one is not reported.
+///
+/// The other special colors (underline, blink, reverse, italic) are in
+/// xterm overridable resources, `colorUL` and the like, and OSC 5 reports
+/// the color assigned to that resource. This build has no such
+/// resources: those attributes are drawn without a color of their own,
+/// and a reversed cell is the foreground and background swapped. So there
+/// is no color to report, and the answer is null.
 pub fn colorForXterm(self: *const Terminal, target: osc.color.Target) ?color.RGB {
     return switch (target) {
         .palette => |i| self.colors.palette.current[i],
@@ -194,17 +395,175 @@ pub fn colorForXterm(self: *const Terminal, target: osc.color.Target) ?color.RGB
             .background => self.colors.background.get(),
             .cursor => self.colors.cursor.get() orelse
                 self.colors.foreground.get(),
+            .highlight_background => self.colors.highlight_background.get(),
+            .highlight_foreground => self.colors.highlight_foreground.get(),
             .pointer_foreground,
             .pointer_background,
             .tektronix_foreground,
             .tektronix_background,
-            .highlight_background,
             .tektronix_cursor,
-            .highlight_foreground,
             => null,
         },
-        .special => null,
+        .special => |special| switch (special) {
+            .bold => self.colors.bold.get(),
+            .underline, .blink, .reverse, .italic => null,
+        },
     };
+}
+
+/// XTPUSHCOLORS: save the colours the screen draws with. No parameter
+/// (or 0) pushes onto the stack; 1 through 10 stores into that slot.
+pub fn pushColors(self: *Terminal, value: u16) void {
+    self.saved_colors.push(&self.colors, value);
+}
+
+/// XTPOPCOLORS: restore saved colours. Returns whether a saved palette
+/// was restored, so a caller can tell a pop that changed nothing.
+pub fn popColors(self: *Terminal, value: u16) bool {
+    if (!self.saved_colors.pop(&self.colors, value)) return false;
+    self.flags.dirty.palette = true;
+    self.flags.dirty.reply_colors = true;
+    return true;
+}
+
+/// XTREPORTCOLORS: the two numbers its reply carries.
+pub fn reportColors(self: *const Terminal) ColorStack.Report {
+    return .{ .used = self.saved_colors.used, .last = self.saved_colors.last };
+}
+
+/// XTPUSHSGR: save the cursor's rendition, limited to the attributes `mask`
+/// names, onto the SGR stack.
+pub fn pushSgr(self: *Terminal, mask: SgrStack.Mask) void {
+    self.saved_sgr.push(self.screens.active.cursor.style, mask);
+}
+
+/// XTPOPSGR: restore the rendition the last push saved, and pop it. A pop
+/// with nothing pushed leaves the pen as it is.
+pub fn popSgr(self: *Terminal) !void {
+    const restored = self.saved_sgr.pop(self.screens.active.cursor.style) orelse return;
+    const screen: *Screen = self.screens.active;
+    const old_style = screen.cursor.style;
+    screen.cursor.style = restored;
+    screen.manualStyleUpdate() catch |err| {
+        log.warn("popSgr error updating style err={}", .{err});
+        screen.cursor.style = old_style;
+        screen.manualStyleUpdate() catch unreachable;
+        return err;
+    };
+}
+
+/// XTWINOPS CSI 22/23 t: xterm's title stack. A push saves a copy of the
+/// window title; a pop restores the most recent, last in first out. The
+/// stack is bounded at the SGR stack's depth, and a push past the bound is
+/// dropped.
+pub const TitleStack = struct {
+    pub const max: usize = 10;
+
+    entries: [max]?[]u8 = @splat(null),
+    used: u8 = 0,
+
+    /// The slot a numbered XTWINOPS 22/23 parameter addresses: xterm's
+    /// parameters 1 through 10 name the ten saved titles directly, wrapping
+    /// past ten as xterm's `which %= MAX_SAVED_TITLES`. Zero (or the absent
+    /// parameter) is the ordinary stack.
+    fn slot(param: u16) ?usize {
+        if (param == 0) return null;
+        return (@as(usize, param) - 1) % max;
+    }
+
+    pub fn deinit(self: *TitleStack, alloc: Allocator) void {
+        for (self.entries) |entry| if (entry) |saved| alloc.free(saved);
+        self.* = .{};
+    }
+
+    pub fn push(self: *TitleStack, alloc: Allocator, title: []const u8) !void {
+        if (self.used >= max) return;
+        const copy = try alloc.dupe(u8, title);
+        // A numbered push may have stored a title in the slot the stack is
+        // about to take; replacing it must not leak the earlier copy.
+        if (self.entries[self.used]) |old| alloc.free(old);
+        self.entries[self.used] = copy;
+        self.used += 1;
+    }
+
+    /// Store a copy of `title` in `index` without moving the ordinary stack
+    /// depth: the numbered XTWINOPS 22 t form.
+    pub fn pushAt(self: *TitleStack, alloc: Allocator, slot_index: usize, title: []const u8) !void {
+        const copy = try alloc.dupe(u8, title);
+        if (self.entries[slot_index]) |old| alloc.free(old);
+        self.entries[slot_index] = copy;
+    }
+
+    /// The title stored in `index`, without removing it: the numbered
+    /// XTWINOPS 23 t form leaves the saved title in place.
+    pub fn at(self: *TitleStack, slot_index: usize) ?[]u8 {
+        return self.entries[slot_index];
+    }
+
+    pub fn pop(self: *TitleStack) ?[]u8 {
+        if (self.used == 0) return null;
+        self.used -= 1;
+        const saved = self.entries[self.used];
+        self.entries[self.used] = null;
+        return saved;
+    }
+};
+
+/// XTWINOPS 22 t: push the title the window currently shows, or with a
+/// numbered parameter store it directly in that stack slot.
+pub fn pushTitle(self: *Terminal, stack_param: u16) !void {
+    const title = self.getTitle() orelse "";
+    if (TitleStack.slot(stack_param)) |slot_index| {
+        try self.title_stack.pushAt(self.gpa(), slot_index, title);
+    } else {
+        try self.title_stack.push(self.gpa(), title);
+    }
+}
+
+/// XTWINOPS 23 t: restore the most recently pushed title, or with a numbered
+/// parameter the title in that stack slot (which stays stored). Returns
+/// whether a title was restored, so a caller can tell the window.
+pub fn popTitle(self: *Terminal, stack_param: u16) !bool {
+    if (TitleStack.slot(stack_param)) |slot_index| {
+        const saved = self.title_stack.at(slot_index) orelse return false;
+        try self.setTitle(saved);
+        return true;
+    }
+    const saved = self.title_stack.pop() orelse return false;
+    defer self.gpa().free(saved);
+    try self.setTitle(saved);
+    return true;
+}
+
+test "XTPUSHCOLORS and XTPOPCOLORS save and restore the colours the screen draws with" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    try testing.expectEqual(ColorStack.Report{ .used = 0, .last = 0 }, t.reportColors());
+
+    const saved = color.RGB{ .r = 0x11, .g = 0x22, .b = 0x33 };
+    t.colors.palette.set(1, saved);
+    t.colors.foreground.set(saved);
+    t.pushColors(0);
+    try testing.expectEqual(ColorStack.Report{ .used = 1, .last = 1 }, t.reportColors());
+
+    const changed = color.RGB{ .r = 0xaa, .g = 0xbb, .b = 0xcc };
+    t.colors.palette.set(1, changed);
+    t.colors.foreground.set(changed);
+    try testing.expect(t.popColors(0));
+    try testing.expectEqual(saved, t.colors.palette.current[1]);
+    try testing.expectEqual(saved, t.colors.foreground.get().?);
+    try testing.expectEqual(ColorStack.Report{ .used = 0, .last = 1 }, t.reportColors());
+
+    // A pop with nothing stored changes nothing.
+    try testing.expect(!t.popColors(0));
+
+    // The numbered form stores into that slot without pushing: a
+    // parameter of 3 stores at index 2 and reports three stored.
+    t.pushColors(3);
+    try testing.expectEqual(ColorStack.Report{ .used = 3, .last = 1 }, t.reportColors());
+    try testing.expect(t.popColors(3));
+    try testing.expectEqual(ColorStack.Report{ .used = 2, .last = 1 }, t.reportColors());
 }
 
 /// Returns the current color for a Kitty color protocol key.
@@ -248,6 +607,12 @@ pub const Dirty = packed struct {
     /// glyphs can affect already-visible PUA cells, so this requires a full
     /// render-state rebuild.
     glyph_glossary: bool = false,
+
+    /// Set when a colour OSC 5, 17 or 19 reports is set or reset: the bold
+    /// colour and the selection's background and foreground. Cells already
+    /// on screen are drawn with these, so the reply would describe a screen
+    /// that is not there until every row is rebuilt.
+    reply_colors: bool = false,
 };
 
 /// Scrolling region is the area of the screen designated where scrolling
@@ -398,6 +763,7 @@ pub fn deinit(self: *Terminal, alloc: Allocator) void {
     self.colors.palette.deinit(alloc);
     self.pwd.deinit(alloc);
     self.title.deinit(alloc);
+    self.title_stack.deinit(alloc);
     self.glyph_glossary.deinit(alloc);
     if (self.kitty_dnd) |dnd| dnd.destroy(alloc);
     self.* = undefined;
@@ -547,6 +913,106 @@ pub fn setScrollbackMaxLines(self: *Terminal, max: ?usize) void {
     // Lowering the limit can drop old history, along with any
     // placements attached to it.
     if (comptime build_options.kitty_graphics) primary.kitty_images.markDirty();
+}
+
+/// The PRIMARY screen's row counts, for a scrollback reader.
+///
+/// `total_lines` is every row the primary page list represents and
+/// `screen_lines` is its viewport height, so `total_lines - screen_lines`
+/// is the retained history. Read by key, never through `screens.active`:
+/// a caller asking about primary history while the alternate screen is
+/// shown must get the primary's count, not the alternate's. The alternate
+/// screen never retains scrollback (see `setScrollbackMaxBytes`), which is
+/// exactly the property a reader of this struct is meant to detect.
+pub const ScrollbackReading = struct {
+    total_lines: usize,
+    screen_lines: usize,
+};
+
+pub fn scrollbackReading(self: *const Terminal) ScrollbackReading {
+    const primary = self.screens.get(.primary).?;
+    return .{
+        .total_lines = primary.pages.total_rows,
+        .screen_lines = primary.pages.rows,
+    };
+}
+
+// Drives the probe's own sequence through the VT stream and requires the
+// primary history count to be stable across an alternate-screen excursion
+// that overflows the alternate screen. A terminal that let alternate
+// lines into primary history, or that ignored 1049 and scrolled the
+// primary, grows `total_lines` and fails here. Seeds and reads on a clear
+// screen, so the first read is the seed's history and nothing older.
+test "Terminal: scrollbackReading keeps primary history stable across a 1049 overflow" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 5 });
+    defer t.deinit(alloc);
+
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        // Seed: clear, then push more lines than the screen holds.
+        s.nextSlice("\x1b[2J\x1b[H");
+        for (0..8) |_| s.nextSlice("seed\r\n");
+    }
+
+    const before = t.scrollbackReading();
+    try testing.expectEqual(@as(usize, 5), before.screen_lines);
+    // Eight seeds on a five-row screen leave the cursor on a blank bottom
+    // row, so four lines scrolled off (8 - 5 + 1): history grew, and it is
+    // non-zero so the excursion below has something to disturb.
+    try testing.expectEqual(@as(usize, 4), before.total_lines - before.screen_lines);
+
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        // The excursion: enter 1049, overflow the alternate screen well past
+        // its height, leave. Every one of these lines is a candidate to leak.
+        s.nextSlice("\x1b[?1049h\x1b[H");
+        for (0..20) |_| s.nextSlice("overflow\r\n");
+        s.nextSlice("\x1b[?1049l");
+    }
+
+    try testing.expectEqual(.primary, t.screens.active_key);
+    const after = t.scrollbackReading();
+    try testing.expectEqual(before.screen_lines, after.screen_lines);
+    // The row's claim: alternate-screen lines did not leak into primary history.
+    try testing.expectEqual(before.total_lines, after.total_lines);
+}
+
+// The reader must not report a negative or fractional history, whatever
+// the page list holds: a caller computes `total - screen` from it.
+test "Terminal: scrollbackReading never reports fewer total than screen lines" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 10, .rows = 4 });
+    defer t.deinit(alloc);
+
+    // Every state a reader can be asked about, with the counts it must
+    // report: the reader subtracts screen from total to size the history.
+    // Empty: nothing in history, so total is the screen and a reader's
+    // `total - screen` is zero, not negative.
+    var r = t.scrollbackReading();
+    try testing.expectEqual(@as(usize, 4), r.screen_lines);
+    try testing.expectEqual(r.screen_lines, r.total_lines);
+
+    // Six lines into a four-row screen leave the cursor on a blank bottom
+    // row, so three lines scrolled off (6 - 4 + 1) and history holds them.
+    try t.printString("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n");
+    r = t.scrollbackReading();
+    try testing.expectEqual(@as(usize, 4), r.screen_lines);
+    try testing.expectEqual(@as(usize, 3), r.total_lines - r.screen_lines);
+    try testing.expectEqual(@as(usize, 7), r.total_lines);
+
+    // An alternate screen that overflows adds nothing to primary history:
+    // the reading is the primary's, unchanged while the alt screen is shown.
+    try t.switchScreenMode(.@"1049", true);
+    try t.printString("alt\r\nalt\r\nalt\r\nalt\r\nalt\r\n");
+    const while_alt = t.scrollbackReading();
+    try testing.expectEqual(.alternate, t.screens.active_key);
+    try testing.expectEqual(@as(usize, 7), while_alt.total_lines);
+    try testing.expectEqual(@as(usize, 4), while_alt.screen_lines);
 }
 
 /// Print UTF-8 encoded string to the terminal.
@@ -4647,6 +5113,505 @@ pub fn eraseDisplay(
     }
 }
 
+/// The bounds a rectangular screen operation may address: the whole page,
+/// or the scrolling region's margins in origin mode (xterm's getMinRow and
+/// friends).
+const RectangleBounds = struct {
+    min_row: usize,
+    max_row: usize,
+    min_col: usize,
+    max_col: usize,
+};
+
+fn rectangleBounds(self: *const Terminal) RectangleBounds {
+    if (self.modes.get(.origin)) {
+        return .{
+            .min_row = self.scrolling_region.top,
+            .max_row = self.scrolling_region.bottom,
+            .min_col = self.scrolling_region.left,
+            .max_col = self.scrolling_region.right,
+        };
+    }
+    return .{
+        .min_row = 0,
+        .max_row = self.rows - 1,
+        .min_col = 0,
+        .max_col = self.cols - 1,
+    };
+}
+
+/// Resolve one one-based rectangle coordinate to a zero-based row or
+/// column. An omitted or zero parameter takes the first allowed line or
+/// column; any other value counts from the page's edge, or from the
+/// margin in origin mode, and is clipped to the allowed bounds.
+fn rectangleIndex(
+    self: *const Terminal,
+    raw: u16,
+    min: usize,
+    max: usize,
+    margin: usize,
+) usize {
+    var v: usize = if (raw == 0)
+        min + 1
+    else
+        @as(usize, raw) + if (self.modes.get(.origin)) margin else 0;
+    if (v < min + 1) v = min + 1;
+    if (v > max + 1) v = max + 1;
+    return v - 1;
+}
+
+const ResolvedRectangle = struct {
+    top: usize,
+    left: usize,
+    bottom: usize,
+    right: usize,
+};
+
+/// Resolve all four corners. Null when the rectangle is upside down or
+/// empty, which makes the whole sequence do nothing.
+fn resolveRectangle(self: *const Terminal, raw: stream.Action.Rectangle) ?ResolvedRectangle {
+    const bounds = self.rectangleBounds();
+    const top = self.rectangleIndex(
+        raw.top,
+        bounds.min_row,
+        bounds.max_row,
+        self.scrolling_region.top,
+    );
+    const bottom = self.rectangleIndex(
+        raw.bottom,
+        bounds.min_row,
+        bounds.max_row,
+        self.scrolling_region.top,
+    );
+    const left = self.rectangleIndex(
+        raw.left,
+        bounds.min_col,
+        bounds.max_col,
+        self.scrolling_region.left,
+    );
+    const right = self.rectangleIndex(
+        raw.right,
+        bounds.min_col,
+        bounds.max_col,
+        self.scrolling_region.left,
+    );
+    if (top > bottom or left > right) return null;
+    return .{ .top = top, .left = left, .bottom = bottom, .right = right };
+}
+
+/// DECSACE (CSI Ps * x): select the extent DECCARA and DECRARA change.
+/// Only 2 is the exact rectangle; the default and every other value are
+/// the reading-order stream.
+pub fn setAttributeChangeExtent(self: *Terminal, value: u16) void {
+    self.attribute_change_extent = value;
+}
+
+/// SL (CSI Ps SP @): scroll the scrolling region's content `count`
+/// columns left (default 1). The cursor is not moved.
+pub fn scrollLeft(self: *Terminal, count: u16) void {
+    self.scrollHorizontal(@max(1, count), true);
+}
+
+/// SR (CSI Ps SP A): scroll the scrolling region's content `count`
+/// columns right (default 1). The cursor is not moved.
+pub fn scrollRight(self: *Terminal, count: u16) void {
+    self.scrollHorizontal(@max(1, count), false);
+}
+
+fn scrollHorizontal(self: *Terminal, count: usize, comptime left: bool) void {
+    const region = self.scrolling_region;
+    if (region.right < region.left) return;
+    const width = region.right - region.left + 1;
+    const n = @min(count, width);
+    if (n == 0) return;
+
+    var y: usize = region.top;
+    while (y <= region.bottom) : (y += 1) {
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = region.left, .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const cells = page.getCells(rac.row);
+        if (cells.len < region.right + 1) continue;
+
+        // The region edge and the seam the shift opens each split a wide
+        // character straddling them; clear those pairs first.
+        self.screens.active.splitRowEdge(page, rac.row, cells, region.left, .left, false);
+        self.screens.active.splitRowEdge(page, rac.row, cells, region.right + 1, .right, false);
+        const keep = width - n;
+        const seam = if (left) region.left + n else region.left + keep;
+        self.screens.active.splitRowEdge(page, rac.row, cells, seam, .left, false);
+
+        if (keep > 0) {
+            page.pauseIntegrityChecks(true);
+            if (left) {
+                var k: usize = 0;
+                while (k < keep) : (k += 1) {
+                    page.swapCells(&cells[region.left + k], &cells[region.left + k + n]);
+                }
+            } else {
+                var k: usize = keep;
+                while (k > 0) {
+                    k -= 1;
+                    page.swapCells(&cells[region.left + k], &cells[region.left + k + n]);
+                }
+            }
+            page.pauseIntegrityChecks(false);
+        }
+        if (left) {
+            self.screens.active.clearCells(page, rac.row, cells[region.left + keep .. region.right + 1]);
+        } else {
+            self.screens.active.clearCells(page, rac.row, cells[region.left .. region.left + n]);
+        }
+        rac.row.dirty = true;
+    }
+}
+
+/// DECERA and DECSERA: erase a rectangle to blanks. A DECSERA (selective)
+/// leaves the cells written while DECSCA protected them; DECERA erases
+/// every character.
+pub fn eraseRectangle(self: *Terminal, raw: stream.Action.Rectangle, comptime selective: bool) void {
+    const rect = self.resolveRectangle(raw) orelse return;
+    var y = rect.top;
+    while (y <= rect.bottom) : (y += 1) {
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = 0, .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const cells = page.getCells(rac.row);
+        if (cells.len <= rect.right) continue;
+        self.screens.active.splitRowEdge(page, rac.row, cells, rect.left, .left, selective);
+        self.screens.active.splitRowEdge(page, rac.row, cells, rect.right + 1, .right, selective);
+        if (selective) {
+            self.screens.active.clearUnprotectedCells(page, rac.row, cells[rect.left .. rect.right + 1]);
+        } else {
+            self.screens.active.clearCells(page, rac.row, cells[rect.left .. rect.right + 1]);
+        }
+        rac.row.dirty = true;
+    }
+}
+
+/// DECFRA: fill a rectangle with a character in the current rendition.
+pub fn fillRectangle(self: *Terminal, value: stream.Action.RectangleFill) !void {
+    // The fill character must be printable: DEC STD 070 allows 32..126
+    // and 160..255, and xterm also takes any printable code point above
+    // 255. Anything else, or a missing character, does nothing.
+    if (value.character < 32 or (value.character > 126 and value.character < 160)) return;
+    const rect = self.resolveRectangle(value.rectangle) orelse return;
+    const cursor = &self.screens.active.cursor;
+    const ch: u21 = @intCast(value.character);
+    var y = rect.top;
+    while (y <= rect.bottom) : (y += 1) {
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = 0, .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const cells = page.getCells(rac.row);
+        if (cells.len <= rect.right) continue;
+        self.screens.active.splitRowEdge(page, rac.row, cells, rect.left, .left, false);
+        self.screens.active.splitRowEdge(page, rac.row, cells, rect.right + 1, .right, false);
+        const range = cells[rect.left .. rect.right + 1];
+        self.screens.active.clearCells(page, rac.row, range);
+        // Styles are page-scoped: intern the cursor's rendition in this
+        // row's page and let every filled cell hold a reference.
+        const style_id: style.Id = if (cursor.style.default())
+            style.default_id
+        else blk: {
+            const id = try page.styles.add(page.memory, cursor.style);
+            page.styles.useMultiple(page.memory, id, @intCast(range.len));
+            page.styles.release(page.memory, id);
+            break :blk id;
+        };
+        const template: Cell = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = ch } },
+            .style_id = style_id,
+            .wide = .narrow,
+            .protected = false,
+            .hyperlink = false,
+            .semantic_content = .output,
+        };
+        for (range) |*cell| cell.* = template;
+        if (style_id != style.default_id) rac.row.styled = true;
+        rac.row.blank = false;
+        rac.row.dirty = true;
+    }
+}
+
+/// One source cell captured for DECCRA: the cell value, its style as a
+/// value (style IDs are page-specific), its grapheme codepoints, and the
+/// hyperlink it belongs to with the page that owns it.
+const RectangleCell = struct {
+    cell: Cell = .{},
+    style: style.Style = .{},
+    grapheme: []const u21 = &.{},
+    hyperlink: ?hyperlink.Id = null,
+    hyperlink_page: ?*Page = null,
+};
+
+/// DECCRA: copy a rectangle of the screen to another place. The source is
+/// read in full before anything is written, so an overlapping destination
+/// still gets the source as it was; what of the destination falls off the
+/// page is clipped. The cursor is not moved.
+pub fn copyRectangle(self: *Terminal, value: stream.Action.RectangleCopy) !void {
+    const source = self.resolveRectangle(value.source) orelse return;
+    const bounds = self.rectangleBounds();
+    const target_top = self.rectangleIndex(
+        value.target_top,
+        bounds.min_row,
+        bounds.max_row,
+        self.scrolling_region.top,
+    );
+    const target_left = self.rectangleIndex(
+        value.target_left,
+        bounds.min_col,
+        bounds.max_col,
+        self.scrolling_region.left,
+    );
+    const dest_high = @min(
+        source.bottom - source.top + 1,
+        bounds.max_row + 1 - target_top,
+    );
+    const dest_wide = @min(
+        source.right - source.left + 1,
+        bounds.max_col + 1 - target_left,
+    );
+    if (dest_high == 0 or dest_wide == 0) return;
+    const high = source.bottom - source.top + 1;
+    const wide = source.right - source.left + 1;
+
+    const alloc = self.screens.active.alloc;
+
+    // Count the grapheme codepoints so one buffer holds them all: the
+    // copy may overwrite the cells they are read from before it writes
+    // them back.
+    var grapheme_total: usize = 0;
+    {
+        var y = source.top;
+        while (y <= source.bottom) : (y += 1) {
+            const pin = self.screens.active.pages.pin(
+                .{ .active = .{ .x = @intCast(source.left), .y = @intCast(y) } },
+            ) orelse continue;
+            const rac = pin.rowAndCell();
+            const row_cells = pin.node.page().getCells(rac.row);
+            if (row_cells.len <= source.right) continue;
+            for (row_cells[source.left .. source.right + 1]) |*cell| {
+                if (pin.grapheme(cell)) |cps| grapheme_total += cps.len;
+            }
+        }
+    }
+
+    const cells = try alloc.alloc(RectangleCell, high * wide);
+    defer alloc.free(cells);
+    for (cells) |*item| item.* = .{};
+    const grapheme_buf = try alloc.alloc(u21, grapheme_total);
+    defer alloc.free(grapheme_buf);
+    defer for (cells) |item| {
+        if (item.hyperlink) |id| item.hyperlink_page.?.hyperlink_set.release(
+            item.hyperlink_page.?.memory,
+            id,
+        );
+    };
+
+    // Snapshot the source before touching the destination.
+    var used: usize = 0;
+    var j: usize = 0;
+    while (j < high) : (j += 1) {
+        const y = source.top + j;
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = @intCast(source.left), .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const row_cells = page.getCells(rac.row);
+        if (row_cells.len <= source.right) continue;
+        for (row_cells[source.left .. source.right + 1], 0..) |*cell, k| {
+            // A rectangle that starts or ends inside a wide glyph has
+            // only half of it; the copy writes a blank there instead of
+            // a dangling spacer.
+            if ((k == 0 and cell.wide == .spacer_tail) or
+                (k == wide - 1 and cell.wide == .wide))
+            {
+                continue;
+            }
+            var item: RectangleCell = .{ .cell = cell.* };
+            if (cell.style_id != style.default_id) {
+                item.style = page.styles.get(page.memory, cell.style_id).*;
+            }
+            if (pin.grapheme(cell)) |cps| {
+                @memcpy(grapheme_buf[used..][0..cps.len], cps);
+                item.grapheme = grapheme_buf[used..][0..cps.len];
+                used += cps.len;
+            }
+            if (page.lookupHyperlink(cell)) |id| {
+                page.hyperlink_set.use(page.memory, id);
+                item.hyperlink = id;
+                item.hyperlink_page = page;
+            }
+            cells[j * wide + k] = item;
+        }
+    }
+
+    // Write the snapshot into the destination, clipping to the page.
+    j = 0;
+    while (j < dest_high) : (j += 1) {
+        const y = target_top + j;
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = 0, .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const row_cells = page.getCells(rac.row);
+        const right = target_left + dest_wide - 1;
+        if (row_cells.len <= right) continue;
+
+        // Clear the destination, half a wide glyph at its edges
+        // included, then write the snapshot into it.
+        self.screens.active.splitRowEdge(page, rac.row, row_cells, target_left, .left, false);
+        self.screens.active.splitRowEdge(page, rac.row, row_cells, right + 1, .right, false);
+        self.screens.active.clearCells(page, rac.row, row_cells[target_left .. right + 1]);
+
+        var styled = false;
+        var k: usize = 0;
+        while (k < dest_wide) : (k += 1) {
+            const item = cells[j * wide + k];
+            const cell = &row_cells[target_left + k];
+            // A wide head clipped at the right edge would leave its tail
+            // outside the page; the blank the clear left stays there.
+            if (k == dest_wide - 1 and item.cell.wide == .wide) continue;
+            var cell_value = item.cell;
+            cell_value.style_id = if (item.style.default())
+                style.default_id
+            else
+                try page.styles.add(page.memory, item.style);
+            if (item.grapheme.len > 0) cell_value.content_tag = .codepoint;
+            cell.* = cell_value;
+            if (item.grapheme.len > 0) try page.setGraphemes(rac.row, cell, item.grapheme);
+            if (item.hyperlink) |id| {
+                const source_page = item.hyperlink_page.?;
+                const dest_id: hyperlink.Id = if (source_page == page) blk: {
+                    page.hyperlink_set.use(page.memory, id);
+                    break :blk id;
+                } else blk: {
+                    const entry = source_page.hyperlink_set.get(source_page.memory, id);
+                    const dup = try entry.dupe(source_page, page);
+                    break :blk try page.hyperlink_set.addContext(
+                        page.memory,
+                        dup,
+                        .{ .page = page },
+                    );
+                };
+                try page.setHyperlink(rac.row, cell, dest_id);
+            }
+            if (cell_value.style_id != style.default_id) styled = true;
+        }
+        if (styled) rac.row.styled = true;
+        rac.row.blank = false;
+        rac.row.dirty = true;
+    }
+}
+
+/// Apply one SGR attribute code from DECCARA (set or clear) or DECRARA
+/// (reverse) to a cell's style. Codes the command does not define are
+/// ignored. Only the attribute flags change: colours are untouched, and
+/// so is the current rendition later text is written in.
+fn rectangleAttribute(s: *style.Style, code: u16, comptime reverse: bool) void {
+    if (reverse) {
+        switch (code) {
+            0 => {
+                s.flags.bold = !s.flags.bold;
+                s.flags.underline = if (s.flags.underline == .none) .single else .none;
+                s.flags.blink = !s.flags.blink;
+                s.flags.inverse = !s.flags.inverse;
+                s.flags.invisible = !s.flags.invisible;
+            },
+            1 => s.flags.bold = !s.flags.bold,
+            4 => s.flags.underline = if (s.flags.underline == .none) .single else .none,
+            5 => s.flags.blink = !s.flags.blink,
+            7 => s.flags.inverse = !s.flags.inverse,
+            8 => s.flags.invisible = !s.flags.invisible,
+            else => {},
+        }
+    } else {
+        switch (code) {
+            0 => {
+                s.flags.bold = false;
+                s.flags.underline = .none;
+                s.flags.blink = false;
+                s.flags.inverse = false;
+                s.flags.invisible = false;
+            },
+            1 => s.flags.bold = true,
+            4 => s.flags.underline = .single,
+            5 => s.flags.blink = true,
+            7 => s.flags.inverse = true,
+            8 => s.flags.invisible = true,
+            22 => s.flags.bold = false,
+            24 => s.flags.underline = .none,
+            25 => s.flags.blink = false,
+            27 => s.flags.inverse = false,
+            28 => s.flags.invisible = false,
+            else => {},
+        }
+    }
+}
+
+/// DECCARA and DECRARA: change or reverse the attributes of the cells in
+/// a rectangle. In the default stream extent the span runs in reading
+/// order from the first corner to the end of its line, across every line
+/// between, to the second corner, and skips cells nothing has been
+/// written to; DECSACE 2 makes it the exact rectangle and lets empty
+/// cells in it take the change.
+pub fn changeRectangleAttributes(
+    self: *Terminal,
+    value: stream.Action.RectangleAttributes,
+    comptime reverse: bool,
+) !void {
+    if (value.attributes.len == 0) return;
+    const rect = self.resolveRectangle(value.rectangle) orelse return;
+    const exact = self.attribute_change_extent == 2;
+    var y = rect.top;
+    while (y <= rect.bottom) : (y += 1) {
+        const pin = self.screens.active.pages.pin(
+            .{ .active = .{ .x = 0, .y = @intCast(y) } },
+        ) orelse continue;
+        const rac = pin.rowAndCell();
+        const page = pin.node.page();
+        const cells = page.getCells(rac.row);
+        if (cells.len == 0) continue;
+        const left = if (exact or y == rect.top) rect.left else 0;
+        const right = if (exact or y == rect.bottom) rect.right else self.cols - 1;
+        if (left > right or cells.len <= right) continue;
+        var x = left;
+        while (x <= right) : (x += 1) {
+            const cell = &cells[x];
+            // The stream extent skips cells nothing has been written to;
+            // the exact rectangle takes every cell, empty ones included.
+            const written = !cell.isEmpty() or cell.style_id != style.default_id;
+            if (!exact and !written) continue;
+            const old_id = cell.style_id;
+            const old_style: style.Style = if (old_id == style.default_id)
+                .{}
+            else
+                page.styles.get(page.memory, old_id).*;
+            var s = old_style;
+            for (value.attributes) |code| rectangleAttribute(&s, code, reverse);
+            if (s.eql(old_style)) continue;
+            const new_id = if (s.default())
+                style.default_id
+            else
+                try page.styles.add(page.memory, s);
+            if (old_id != style.default_id) page.styles.release(page.memory, old_id);
+            cell.style_id = new_id;
+            rac.row.styled = true;
+            rac.row.dirty = true;
+        }
+    }
+}
+
 /// Resets all margins and fills the whole screen with the character 'E'
 ///
 /// Sets the cursor to the top left corner.
@@ -5992,10 +6957,12 @@ pub fn fullReset(self: *Terminal) void {
         .xt_checksum = self.default_xt_checksum,
     };
     self.modes.reset();
+    self.attribute_change_extent = 0;
     self.tabstops.reset(TABSTOP_INTERVAL);
     self.previous_char = null;
     self.pwd.clearRetainingCapacity();
     self.title.clearRetainingCapacity();
+    self.title_stack.deinit(self.gpa());
     self.glyph_glossary.clearAndFree(self.gpa());
     // A reset only interrupts an in-progress chunked OSC 72 command;
     // drag and drop registration survives, matching kitty.
@@ -6056,6 +7023,7 @@ pub fn softReset(self: *Terminal) void {
 
     self.status_display = .main;
     self.flags.modify_other_keys_2 = false;
+    self.flags.modify_other_keys_3 = false;
     self.flags.xt_checksum = self.default_xt_checksum;
     self.setCursorStyle(.default);
 

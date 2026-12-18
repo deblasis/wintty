@@ -130,6 +130,33 @@ pub const Message = union(enum) {
         };
     }
 
+    /// Return one write request containing all slices in `vecs` concatenated
+    /// in order. Use this when one logical write (a bracketed paste frame) must
+    /// not be split into separate PTY writes that a console host can deliver
+    /// across separate child reads.
+    pub fn writeReqVecs(alloc: Allocator, vecs: []const []const u8) !Message {
+        var total: usize = 0;
+        for (vecs) |vec| total += vec.len;
+        if (total <= WriteReq.Small.Max) {
+            var small: WriteReq.Small = .{};
+            var offset: usize = 0;
+            for (vecs) |vec| {
+                @memcpy(small.data[offset..][0..vec.len], vec);
+                offset += vec.len;
+            }
+            small.len = @intCast(total);
+            return .{ .write_small = small };
+        }
+        const buf = try alloc.alloc(u8, total);
+        errdefer alloc.free(buf);
+        var offset: usize = 0;
+        for (vecs) |vec| {
+            @memcpy(buf[offset..][0..vec.len], vec);
+            offset += vec.len;
+        }
+        return .{ .write_alloc = .{ .alloc = alloc, .data = buf } };
+    }
+
     /// Whether handling this message results in a write to the pty.
     pub fn writesToPty(self: Message) bool {
         return switch (self) {
@@ -193,4 +220,32 @@ test "io message variants are all accounted for by the push give-up path" {
     // for it. Neither is a one-shot the way `.child_exited` is.
     const fields = comptime meta_compat.unionFields(Message);
     try std.testing.expectEqual(@as(usize, 21), fields.len);
+}
+
+test "writeReqVecs combines slices into one write message" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // A bracketed paste frame fits in the inline message: one write, one
+    // frame, no chance for a console host to deliver the suffix separately.
+    const small_vecs = [_][]const u8{ "\x1b[200~", "nonce", "\x1b[201~" };
+    const small = try Message.writeReqVecs(alloc, &small_vecs);
+    try testing.expect(small == .write_small);
+    try testing.expectEqualStrings(
+        "\x1b[200~nonce\x1b[201~",
+        small.write_small.data[0..small.write_small.len],
+    );
+
+    // A larger payload is copied into one allocated message rather than
+    // split into per-slice messages.
+    const ten = "0123456789";
+    const large_vecs = [_][]const u8{ ten, ten, ten, ten, ten };
+    var large = try Message.writeReqVecs(alloc, &large_vecs);
+    defer large.deinit();
+    try testing.expect(large == .write_alloc);
+    try testing.expectEqual(@as(usize, 50), large.write_alloc.data.len);
+    try testing.expectEqualStrings(
+        "01234567890123456789012345678901234567890123456789",
+        large.write_alloc.data,
+    );
 }

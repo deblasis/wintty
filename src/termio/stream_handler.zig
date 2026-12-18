@@ -14,6 +14,7 @@ const termio = @import("../termio.zig");
 const terminal = @import("../terminal/main.zig");
 const terminfo = @import("../terminfo/main.zig");
 const iterm2_parser = @import("../terminal/osc/parsers/iterm2.zig");
+const kitty_notification_parser = @import("../terminal/osc/parsers/kitty_desktop_notification.zig");
 const conpty_handshake = @import("conpty_handshake.zig");
 const posix = std.posix;
 
@@ -39,14 +40,24 @@ const log_validate = std.log.scoped(.validate_transport);
 /// in depth against a future caller that is not the parser.
 const color_report_limit = 64 * 1024;
 
+/// The largest grid a program's XTWINOPS 8 (`CSI 8 ; rows ; cols t`) may ask
+/// for: 500 rows and 500 columns, 250,000 cells. The grid is moved in the
+/// terminal before the host has answered, and a host that declines never
+/// moves it back, so this is what stands between one sequence and a grid of
+/// billions of cells: at 40 bytes of renderer cell data per cell, this stays
+/// around ten megabytes instead of the hundreds a 2000x2000 grid takes.
+const max_window_grid = 500;
+
 /// The formats one answer to a color query is built with. Named so that the
 /// stack buffer they are formatted into can be sized against them by the
 /// compiler rather than by an argument in a comment.
 const color_report_fmt = struct {
     const palette_16 = "\x1b]4;{d};rgb:{x:0>4}/{x:0>4}/{x:0>4}";
     const dynamic_16 = "\x1b]{d};rgb:{x:0>4}/{x:0>4}/{x:0>4}";
+    const special_16 = "\x1b]5;{d};rgb:{x:0>4}/{x:0>4}/{x:0>4}";
     const palette_8 = "\x1b]4;{d};rgb:{x:0>2}/{x:0>2}/{x:0>2}";
     const dynamic_8 = "\x1b]{d};rgb:{x:0>2}/{x:0>2}/{x:0>2}";
+    const special_8 = "\x1b]5;{d};rgb:{x:0>2}/{x:0>2}/{x:0>2}";
 
     /// The longest answer any of them can produce, terminator included. A
     /// palette index is a `u8`; a `Dynamic` tag only reaches 19, but it is
@@ -59,8 +70,10 @@ const color_report_fmt = struct {
         break :max @max(
             std.fmt.comptimePrint(palette_16, wide_16).len,
             std.fmt.comptimePrint(dynamic_16, wide_16).len,
+            std.fmt.comptimePrint(special_16, wide_16).len,
             std.fmt.comptimePrint(palette_8, wide_8).len,
             std.fmt.comptimePrint(dynamic_8, wide_8).len,
+            std.fmt.comptimePrint(special_8, wide_8).len,
         ) + terminal.osc.Terminator.st.string().len;
     };
 };
@@ -124,8 +137,26 @@ pub const StreamHandler = struct {
     /// distro/install_root string (freed in deinit).
     osc7: ?internal_os.windows_shell.Osc7Context = null,
 
+    /// The locale this process runs under, as OSC 701 reports it. Filled
+    /// once at construction; empty when the platform has none.
+    locale: [internal_os.i18n.max_locale_bytes]u8 = @splat(0),
+    locale_len: u8 = 0,
+
+    /// The configured scrollback line limit, for XTGETXRES's saveLines
+    /// resource. null when the limit is the byte budget, which has no
+    /// line count to report.
+    save_lines: ?usize = null,
+
     /// The color reporting format for OSC requests.
     osc_color_report_format: configpkg.Config.OSCColorReportFormat,
+
+    /// The three configuration values OSC 5, 17 and 19 are derived from.
+    /// Kept here because a program's OSC 10/11 set changes the terminal's
+    /// foreground or background, and the reply colours that fall back to it
+    /// must be re-derived then; the handler holds no `DerivedConfig`.
+    selection_background: ?configpkg.Config.TerminalColor = null,
+    selection_foreground: ?configpkg.Config.TerminalColor = null,
+    bold_color: ?configpkg.Config.BoldColor = null,
 
     /// The clipboard write access configuration.
     clipboard_write: configpkg.ClipboardAccess,
@@ -137,6 +168,15 @@ pub const StreamHandler = struct {
     /// Whether a program running in the terminal is allowed to put it
     /// into tmux control mode.
     tmux_control_mode: bool,
+
+    /// Whether a program may resize the window (CSI 8 t, and the window
+    /// half of DECCOLM). Mirrors Surface's config gate: the core grid
+    /// follows a resize request synchronously only when the host will
+    /// follow it with the window. The default is the config's default
+    /// (`vt-window-resize-allowed`), so a handler built without a config
+    /// behaves like one built with the default config. The product always
+    /// copies the config value in; only a handler with none reads this.
+    vt_window_resize_allowed: bool = true,
 
     /// Whether the embedder consumes program status reports (OSC 7501).
     /// While false the support query goes unanswered and reports, resets
@@ -336,9 +376,13 @@ pub const StreamHandler = struct {
     /// Change the configuration for this handler.
     pub fn changeConfig(self: *StreamHandler, config: *termio.DerivedConfig) void {
         self.osc_color_report_format = config.osc_color_report_format;
+        self.selection_background = config.selection_background;
+        self.selection_foreground = config.selection_foreground;
+        self.bold_color = config.bold_color;
         self.clipboard_write = config.clipboard_write;
         self.clipboard_write_limit = config.clipboard_write_limit;
         self.tmux_control_mode = config.tmux_control_mode;
+        self.vt_window_resize_allowed = config.vt_window_resize_allowed;
         self.enquiry_response = config.enquiry_response;
         self.xt_checksum_report = config.xt_checksum_report;
         self.terminal.setDefaultCursorStyle(config.cursor_style);
@@ -349,6 +393,48 @@ pub const StreamHandler = struct {
         // 2031 report is sent by Termio.changeConfig. This runs on the io
         // thread, which is the only reader of the termio mailbox, so
         // sending to it here would deadlock if the mailbox were full.
+    }
+
+    /// Re-derive the colours OSC 5, 17 and 19 report after the terminal's
+    /// foreground or background changed.
+    ///
+    /// Uncoloured bold text and selections are drawn with the CURRENT
+    /// foreground and background, so a program's OSC 10/11 set changes what
+    /// those replies must name. Without this the reply kept the configured
+    /// colour while the screen drew the program's.
+    fn rederiveReplyColors(self: *StreamHandler) void {
+        termio.Termio.applyReplyColorsWith(
+            self.selection_background,
+            self.selection_foreground,
+            self.bold_color,
+            &self.terminal.colors,
+        );
+        self.terminal.flags.dirty.reply_colors = true;
+    }
+
+    /// Set the locale OSC 701 reports. The handler owns its copy, so a
+    /// caller's buffer need not outlive this call.
+    pub fn setLocale(self: *StreamHandler, value: []const u8) void {
+        const n = @min(value.len, self.locale.len);
+        @memcpy(self.locale[0..n], value[0..n]);
+        self.locale_len = @intCast(n);
+    }
+
+    /// The locale this handler reports.
+    pub fn localeName(self: *const StreamHandler) []const u8 {
+        return self.locale[0..self.locale_len];
+    }
+
+    /// Answer OSC 701 with the locale this process runs under, ended the
+    /// way the request was. A platform with no locale gets silence
+    /// rather than an invented name.
+    fn answerLocale(self: *StreamHandler, query: terminal.osc.Locale) !void {
+        const locale = self.localeName();
+        if (locale.len == 0) return;
+        var buf: [128]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        terminal.osc.locale.encode(&writer, locale, query.terminator) catch return;
+        self.messageWriter(try termio.Message.writeReq(self.alloc, writer.buffered()));
     }
 
     /// Send a surface message on behalf of the child's output.
@@ -541,7 +627,33 @@ pub const StreamHandler = struct {
             .insert_blanks => self.terminal.insertBlanks(value),
             .insert_columns => self.terminal.insertColumns(value),
             .delete_columns => self.terminal.deleteColumns(value),
+            .push_colors => self.terminal.pushColors(value),
+            .pop_colors => _ = self.terminal.popColors(value),
+            .report_colors => {
+                const report = self.terminal.reportColors();
+                var buf: [32]u8 = undefined;
+                var writer: std.Io.Writer = .fixed(&buf);
+                writer.print(
+                    "\x1b[?{d};{d}#Q",
+                    .{ report.used, report.last },
+                ) catch unreachable;
+                self.messageWriter(try termio.Message.writeReq(
+                    self.alloc,
+                    writer.buffered(),
+                ));
+            },
             .delete_lines => self.terminal.deleteLines(value),
+            .scroll_left => self.terminal.scrollLeft(value),
+            .scroll_right => self.terminal.scrollRight(value),
+            .select_attribute_change_extent => self.terminal.setAttributeChangeExtent(value),
+            .fill_rectangle => try self.terminal.fillRectangle(value),
+            .erase_rectangle => self.terminal.eraseRectangle(value, false),
+            .selective_erase_rectangle => self.terminal.eraseRectangle(value, true),
+            .copy_rectangle => try self.terminal.copyRectangle(value),
+            .change_rectangle_attributes => try self.terminal.changeRectangleAttributes(value, false),
+            .push_sgr => self.terminal.pushSgr(value),
+            .pop_sgr => try self.terminal.popSgr(),
+            .reverse_rectangle_attributes => try self.terminal.changeRectangleAttributes(value, true),
             .scroll_up => try self.terminal.scrollUp(value),
             .scroll_down => self.terminal.scrollDown(value),
             .tab_clear_current => self.terminal.tabClear(.current),
@@ -588,7 +700,22 @@ pub const StreamHandler = struct {
             },
             .request_xt_checksum => self.reportXtChecksum(value),
             .size_report => self.sendSizeReport(value),
-            .resize_window => self.surfaceMessageWriter(.{ .resize_window = value }),
+            .resize_window => {
+                // XTWINOPS 8: when the user allows programs to resize the
+                // window, move the core grid now so size reports and the
+                // terminal agree with the request before the host window
+                // completes the resize (which settles the pty). Zero keeps
+                // that dimension, per the action's contract. The grid is
+                // bounded by max_window_grid; the surface is told the
+                // request as sent, since the window is its decision.
+                if (self.vt_window_resize_allowed) {
+                    try self.terminal.resize(self.alloc, .{
+                        .cols = if (value.columns > 0) @min(value.columns, max_window_grid) else self.terminal.cols,
+                        .rows = if (value.rows > 0) @min(value.rows, max_window_grid) else self.terminal.rows,
+                    });
+                }
+                self.surfaceMessageWriter(.{ .resize_window = value });
+            },
             .xtversion => try self.reportXtversion(),
             .device_attributes => try self.deviceAttributes(value),
             .device_status => try self.deviceStatusReport(value.request),
@@ -647,10 +774,13 @@ pub const StreamHandler = struct {
             .kitty_clipboard => try self.kittyClipboard(value),
             .iterm2_image_transmit => try self.iterm2ImageTransmit(value),
             .iterm2_multipart_image => try self.iterm2MultipartImage(value),
-
-            // Unimplemented
-            .title_push,
-            .title_pop,
+            .iterm2_report_capabilities => try self.iterm2ReportCapabilities(value),
+            .kitty_desktop_notification => try self.kittyDesktopNotification(value),
+            .app_report => self.surfaceMessageWriter(.{ .app_report = value }),
+            .locale => try self.answerLocale(value),
+            .font_window_size => self.surfaceMessageWriter(.{ .font_window_size = value }),
+            .title_push => try self.titlePush(value),
+            .title_pop => try self.titlePop(value),
             .kitty_dnd,
             .osc_unknown,
             => {},
@@ -798,6 +928,47 @@ pub const StreamHandler = struct {
                     const response = map.get(key) orelse continue;
                     self.messageWriter(.{ .write_stable = response });
                 }
+            },
+
+            .xtgetxres => |*req| {
+                // XTGETXRES: `DCS +Q <hex name> ST` asks for one
+                // resource; the reply is `DCS 1+R <hex name>=<hex value>
+                // ST`, or `DCS 0+R <hex name> ST` when there is none.
+                var name_buf: [128]u8 = undefined;
+                const name = req.name(&name_buf) orelse return;
+                const name_hex = req.data.written();
+                var buf: [256]u8 = undefined;
+                var writer: std.Io.Writer = .fixed(&buf);
+                if (std.mem.eql(u8, name, "termName")) {
+                    try terminal.dcs.Command.XTGETXRES.encode(
+                        &writer,
+                        name_hex,
+                        build_config.term_program,
+                    );
+                } else if (std.mem.eql(u8, name, "saveLines")) {
+                    if (self.save_lines) |lines| {
+                        var dec: [32]u8 = undefined;
+                        const value = std.fmt.bufPrint(&dec, "{d}", .{lines}) catch return;
+                        try terminal.dcs.Command.XTGETXRES.encode(
+                            &writer,
+                            name_hex,
+                            value,
+                        );
+                    } else {
+                        try terminal.dcs.Command.XTGETXRES.encode(
+                            &writer,
+                            name_hex,
+                            null,
+                        );
+                    }
+                } else {
+                    try terminal.dcs.Command.XTGETXRES.encode(
+                        &writer,
+                        name_hex,
+                        null,
+                    );
+                }
+                self.messageWriter(try termio.Message.writeReq(self.alloc, writer.buffered()));
             },
 
             .decrqss => |decrqss| {
@@ -1071,10 +1242,39 @@ pub const StreamHandler = struct {
                 };
             },
 
-            .@"132_column" => try self.terminal.deccolm(
-                self.alloc,
-                if (enabled) .@"132_cols" else .@"80_cols",
-            ),
+            .@"132_column" => {
+                try self.terminal.deccolm(
+                    self.alloc,
+                    if (enabled) .@"132_cols" else .@"80_cols",
+                );
+                // DECCOLM applies only when mode 40 is set (deccolm
+                // enforces it). The grid is then 80 or 132 columns, but
+                // the host window has not moved: ask the surface to resize
+                // the window to the same column count so the pty, the
+                // ConPTY console and CSI 18 t follow the grid. Rows stay.
+                //
+                // When the user has not allowed programs to resize the
+                // window, the grid must not move either: the surface would
+                // refuse, leaving a 132-column grid in an 80-column window
+                // that wraps every line. Mode 3 (the DECCOLM flag itself)
+                // still changes, so the program reads the mode it set.
+                if (self.terminal.modes.get(.enable_mode_3) and !self.vt_window_resize_allowed) {
+                    const grid_size = self.size.grid();
+                    self.terminal.resize(
+                        self.alloc,
+                        .{ .cols = grid_size.columns, .rows = grid_size.rows },
+                    ) catch |err| {
+                        log.err("error updating terminal size: {}", .{err});
+                    };
+                    return;
+                }
+                if (self.terminal.modes.get(.enable_mode_3)) {
+                    self.surfaceMessageWriter(.{ .resize_window = .{
+                        .rows = 0,
+                        .columns = if (enabled) 132 else 80,
+                    } });
+                }
+            },
 
             // We need to start a timer to prevent the emulator being hung
             // forever.
@@ -1177,7 +1377,18 @@ pub const StreamHandler = struct {
                 .write_stable = "\x1B[>1;10;0c",
             }),
 
-            else => log.warn("unimplemented device attributes req: {}", .{req}),
+            // DA3 (DECRPTUI): a DCS frame carrying the eight-hex unit
+            // id. The frame belongs to the terminal library's encoder, so
+            // that is what is called: a second copy of it here would be
+            // free to drift, and it already did once on the colour
+            // queries. `writeReq` copies out of the stack buffer.
+            .tertiary => {
+                var buf: [32]u8 = undefined;
+                var writer: std.Io.Writer = .fixed(&buf);
+                try (terminal.device_attributes.Tertiary{}).encode(&writer);
+                const msg = try termio.Message.writeReq(self.alloc, writer.buffered());
+                self.messageWriter(msg);
+            },
         }
     }
 
@@ -1374,6 +1585,15 @@ pub const StreamHandler = struct {
 
         self.seen_title = true;
         self.surfaceMessageWriter(.{ .set_title = buf });
+    }
+
+    fn titlePush(self: *StreamHandler, value: u16) !void {
+        try self.terminal.pushTitle(value);
+    }
+
+    fn titlePop(self: *StreamHandler, value: u16) !void {
+        if (!try self.terminal.popTitle(value)) return;
+        try self.windowTitle(self.terminal.getTitle() orelse "");
     }
 
     inline fn setMouseShape(
@@ -2191,21 +2411,42 @@ pub const StreamHandler = struct {
                             self.terminal.colors.palette.set(i, set.color);
                         },
                         .dynamic => |dynamic| switch (dynamic) {
-                            .foreground => self.terminal.colors.foreground.set(set.color),
-                            .background => self.terminal.colors.background.set(set.color),
+                            .foreground => {
+                                self.terminal.colors.foreground.set(set.color);
+                                self.rederiveReplyColors();
+                            },
+                            .background => {
+                                self.terminal.colors.background.set(set.color);
+                                self.rederiveReplyColors();
+                            },
                             .cursor => self.terminal.colors.cursor.set(set.color),
+                            .highlight_background => {
+                                self.terminal.flags.dirty.reply_colors = true;
+                                self.terminal.colors.highlight_background.set(set.color);
+                            },
+                            .highlight_foreground => {
+                                self.terminal.flags.dirty.reply_colors = true;
+                                self.terminal.colors.highlight_foreground.set(set.color);
+                            },
                             .pointer_foreground,
                             .pointer_background,
                             .tektronix_foreground,
                             .tektronix_background,
-                            .highlight_background,
                             .tektronix_cursor,
-                            .highlight_foreground,
                             => log.info("setting dynamic color {s} not implemented", .{
                                 @tagName(dynamic),
                             }),
                         },
-                        .special => log.info("setting special colors not implemented", .{}),
+                        .special => |special| switch (special) {
+                            .bold => {
+                                self.terminal.flags.dirty.reply_colors = true;
+                                self.terminal.colors.bold.set(set.color);
+                            },
+                            .underline, .blink, .reverse, .italic => log.info(
+                                "setting special color {s} not implemented",
+                                .{@tagName(special)},
+                            ),
+                        },
                     }
 
                     // Notify the surface of the color change
@@ -2230,6 +2471,7 @@ pub const StreamHandler = struct {
                     .dynamic => |dynamic| switch (dynamic) {
                         .foreground => {
                             self.terminal.colors.foreground.reset();
+                            self.rederiveReplyColors();
 
                             if (self.terminal.colors.foreground.default) |c| {
                                 self.surfaceMessageWriter(.{ .color_change = .{
@@ -2240,6 +2482,7 @@ pub const StreamHandler = struct {
                         },
                         .background => {
                             self.terminal.colors.background.reset();
+                            self.rederiveReplyColors();
 
                             if (self.terminal.colors.background.default) |c| {
                                 self.surfaceMessageWriter(.{ .color_change = .{
@@ -2258,18 +2501,38 @@ pub const StreamHandler = struct {
                                 } });
                             }
                         },
+                        // A reset restores the colour the app initialised
+                        // from the selection configuration, which is what
+                        // the renderer draws when no program has set an
+                        // override. Nothing is announced: a highlight
+                        // change is not a change-notification kind.
+                        .highlight_background => {
+                            self.terminal.flags.dirty.reply_colors = true;
+                            self.terminal.colors.highlight_background.reset();
+                        },
+                        .highlight_foreground => {
+                            self.terminal.flags.dirty.reply_colors = true;
+                            self.terminal.colors.highlight_foreground.reset();
+                        },
                         .pointer_foreground,
                         .pointer_background,
                         .tektronix_foreground,
                         .tektronix_background,
-                        .highlight_background,
                         .tektronix_cursor,
-                        .highlight_foreground,
                         => log.warn("resetting dynamic color {s} not implemented", .{
                             @tagName(dynamic),
                         }),
                     },
-                    .special => log.info("resetting special colors not implemented", .{}),
+                    .special => |special| switch (special) {
+                        .bold => {
+                            self.terminal.flags.dirty.reply_colors = true;
+                            self.terminal.colors.bold.reset();
+                        },
+                        .underline, .blink, .reverse, .italic => log.info(
+                            "resetting special color {s} not implemented",
+                            .{@tagName(special)},
+                        ),
+                    },
                 },
 
                 .reset_palette => {
@@ -2288,10 +2551,10 @@ pub const StreamHandler = struct {
                     mask.* = .empty;
                 },
 
-                .reset_special => log.warn(
-                    "resetting all special colors not implemented",
-                    .{},
-                ),
+                .reset_special => {
+                    self.terminal.flags.dirty.reply_colors = true;
+                    self.terminal.colors.bold.reset();
+                },
 
                 .query => |kind| report: {
                     // Fire validation log before the early-return so we capture
@@ -2311,33 +2574,12 @@ pub const StreamHandler = struct {
                         break :report;
                     }
 
-                    const color = switch (kind) {
-                        .palette => |i| self.terminal.colors.palette.current[i],
-                        .dynamic => |dynamic| switch (dynamic) {
-                            .foreground => self.terminal.colors.foreground.get().?,
-                            .background => self.terminal.colors.background.get().?,
-                            .cursor => self.terminal.colors.cursor.get() orelse
-                                self.terminal.colors.foreground.get().?,
-                            .pointer_foreground,
-                            .pointer_background,
-                            .tektronix_foreground,
-                            .tektronix_background,
-                            .highlight_background,
-                            .tektronix_cursor,
-                            .highlight_foreground,
-                            => {
-                                log.info(
-                                    "reporting dynamic color {s} not implemented",
-                                    .{@tagName(dynamic)},
-                                );
-                                break :report;
-                            },
-                        },
-                        .special => {
-                            log.info("reporting special colors not implemented", .{});
-                            break :report;
-                        },
-                    };
+                    // One lookup for both answer paths. `colorForXterm`
+                    // decides what a colour without a value answers, and
+                    // null is silence: a target this terminal has no
+                    // colour for is not reported, here or in the library.
+                    const color = self.terminal.colorForXterm(kind) orelse
+                        break :report;
 
                     // Each answer is built on its own so the shared reply
                     // only ever grows by a whole one. The buffer is sized
@@ -2366,7 +2608,15 @@ pub const StreamHandler = struct {
                                     @as(u16, color.b) * 257,
                                 },
                             ),
-                            .special => unreachable,
+                            .special => |special| try answer.print(
+                                color_report_fmt.special_16,
+                                .{
+                                    @backingInt(special),
+                                    @as(u16, color.r) * 257,
+                                    @as(u16, color.g) * 257,
+                                    @as(u16, color.b) * 257,
+                                },
+                            ),
                         },
 
                         .@"8-bit" => switch (kind) {
@@ -2388,7 +2638,15 @@ pub const StreamHandler = struct {
                                     @as(u16, color.b),
                                 },
                             ),
-                            .special => unreachable,
+                            .special => |special| try answer.print(
+                                color_report_fmt.special_8,
+                                .{
+                                    @backingInt(special),
+                                    @as(u16, color.r),
+                                    @as(u16, color.g),
+                                    @as(u16, color.b),
+                                },
+                            ),
                         },
 
                         .none => unreachable,
@@ -2433,6 +2691,97 @@ pub const StreamHandler = struct {
         self.surfaceMessageWriter(.{
             .desktop_notification = .init(title, body),
         });
+    }
+
+    /// iTerm2 OSC 1337 Capabilities query.
+    ///
+    /// The reply is an EMPTY list: this build advertises none of iTerm2's
+    /// capability codes, a product choice recorded in the batch ledger.
+    /// iTerm2 defines the list as concatenated codes from a fixed table
+    /// (T, Cw, Lr, M, Sc, U, Aw, Uw, Ts, B, F, Gs, Go, Sy, H, No, Sx, P),
+    /// and a code may be present only for a feature the build honours.
+    /// Several of those features exist here (mouse, bracketed paste,
+    /// focus, OSC 8, DECSCUSR), so the empty list under-advertises rather
+    /// than claiming they are absent. Cell-size reporting is a separate
+    /// iTerm2 escape (`OSC 1337 ; ReportCellSize`) and has no entry in the
+    /// table; `ReportCellSize` was sent here before, and by the table's
+    /// grammar it reads as three unknown features, so it advertised
+    /// nothing a client could use. Its absence implies the feature is not
+    /// advertised.
+    ///
+    /// The reply ends the way the request did: a program that ends with ST
+    /// may be reading for ST and never consume a BEL.
+    fn iterm2ReportCapabilities(
+        self: *StreamHandler,
+        query: terminal.osc.Iterm2ReportCapabilities,
+    ) !void {
+        var buf: [64]u8 = undefined;
+        const reply = try std.mem.print(
+            &buf,
+            "\x1b]1337;Capabilities={s}",
+            .{query.terminator.string()},
+        );
+        const msg = try termio.Message.writeReq(self.alloc, reply);
+        self.messageWriter(msg);
+    }
+
+    /// Kitty desktop notifications (OSC 99).
+    ///
+    /// Two things arrive on this one sequence and they are answered
+    /// separately. `p=?` is a capability query: it shows nothing and its
+    /// reply must echo the caller's `i=` identifier, which is what lets a
+    /// program tell its own reply from another's. Any other payload is a
+    /// notification to show.
+    ///
+    /// Scope: plain `p=title` (and `p=body`) payloads are shown. A base64
+    /// payload (`e=1`), icon payloads, and the `d=` done-batching rule are
+    /// logged and dropped rather than half-decoded; they were never
+    /// delivered before either, because the stream discarded this OSC.
+    ///
+    /// The `o=` occasion is honoured: `unfocused` shows only when the
+    /// window lacks keyboard focus, and `invisible` only when it is also
+    /// not visible. Both are the terminal's own flags, written by the
+    /// surface on a focus or visibility change. The capability reply
+    /// lists the occasions implemented, as the spec requires, and
+    /// `o=always` when there are none.
+    fn kittyDesktopNotification(
+        self: *StreamHandler,
+        v: terminal.osc.Command.KittyDesktopNotification,
+    ) !void {
+        switch (v.readOption(.p)) {
+            .query => {
+                // Echoing `i` needs no escaping: `readOption` accepts it
+                // only if every byte is in `valid_identifier_characters`
+                // (letters, digits, `-`, `_`, `+`, `.`) and yields null
+                // otherwise, so a `:`, `;` or terminator cannot be in it.
+                const id = v.readOption(.i) orelse "";
+                const reply = try std.fmt.allocPrint(
+                    self.alloc,
+                    "\x1b]99;i={s}:p=?;p=title:o=always,unfocused,invisible{s}",
+                    .{ id, v.terminator.string() },
+                );
+                // `writeReq` copies the reply, so it is this function's to
+                // free, and the free is registered before the call that can
+                // fail: a failed allocation there must not leak the reply.
+                defer self.alloc.free(reply);
+                const msg = try termio.Message.writeReq(self.alloc, reply);
+                self.messageWriter(msg);
+            },
+
+            .title, .body => {
+                if (v.readOption(.e)) {
+                    log.info("OSC 99 base64 payload not implemented", .{});
+                    return;
+                }
+                if (!occasionHonored(v.readOption(.o), self.terminal.flags)) return;
+                try self.showDesktopNotification(v.payload, "");
+            },
+
+            .alive, .close, .buttons, .icon, .unknown => log.debug(
+                "OSC 99 payload type not implemented: {t}",
+                .{v.readOption(.p)},
+            ),
+        }
     }
 
     /// Send a report to the pty.
@@ -2701,6 +3050,22 @@ pub const StreamHandler = struct {
     }
 };
 
+/// Whether a notification asked for on this occasion is honored now.
+/// The kitty spec: `always` always honors the request; `unfocused` when
+/// the window does not have keyboard focus; `invisible` when it is also
+/// not visible to the user. An unknown visibility is stored as visible,
+/// so an unreadable state errs toward showing.
+fn occasionHonored(
+    occasion: kitty_notification_parser.Occasion,
+    flags: @FieldType(terminal.Terminal, "flags"),
+) bool {
+    return switch (occasion) {
+        .always => true,
+        .unfocused => !flags.focused,
+        .invisible => !flags.focused and !flags.visible,
+    };
+}
+
 /// Everything a `StreamHandler` needs in order to exist, owned by one test.
 ///
 /// The handler below is built with a struct literal that names every field,
@@ -2737,7 +3102,13 @@ const TestHandler = struct {
     handler: StreamHandler,
 
     /// What the surface would have acted on; see `drain`.
-    const Counts = struct { pwd: usize = 0, title: usize = 0 };
+    const Counts = struct {
+        pwd: usize = 0,
+        title: usize = 0,
+        resize_count: usize = 0,
+        resize_rows: u16 = 0,
+        resize_columns: u16 = 0,
+    };
 
     /// `alloc` owns the harness and is also the handler's allocator, so a
     /// path that leaks fails the test.
@@ -2855,11 +3226,37 @@ const TestHandler = struct {
             .surface_message => |sm| switch (sm.message) {
                 .pwd_change => counts.pwd += 1,
                 .set_title => counts.title += 1,
+                .resize_window => |v| {
+                    counts.resize_count += 1;
+                    counts.resize_rows = v.rows;
+                    counts.resize_columns = v.columns;
+                },
                 else => {},
             },
             else => {},
         };
         return counts;
+    }
+
+    /// Drive raw bytes through a stream built the way the SHIPPED app
+    /// builds its own (`Termio.zig`: with an allocator), so an OSC whose
+    /// capture is allocating grows onto the heap exactly as it does in
+    /// the product. `feed` passes no allocator, which caps every capture
+    /// at the parser's fixed 2048-byte buffer; a bound observed only
+    /// through `feed` can be a property of this harness.
+    fn feedAlloc(self: *TestHandler, input: []const u8) void {
+        var stream: terminal.Stream(*StreamHandler) = .init(.{
+            .allocator = self.handler.alloc,
+            .handler = &self.handler,
+        });
+        defer {
+            // Not `stream.deinit`: that calls `handler.deinit` too, and
+            // the handler is the test's to tear down, once. The parser's
+            // own deinit frees the capture and nothing else, and a stream
+            // that ended on its terminator already holds none.
+            stream.parser.osc_parser.deinit();
+        }
+        for (input) |c| stream.next(c);
     }
 
     /// Append to `out` everything the handler has queued for the pty since the
@@ -2878,6 +3275,22 @@ const TestHandler = struct {
             };
             try out.appendSlice(alloc, command.slice());
         }
+    }
+
+    /// Count and discard the desktop notifications the handler has
+    /// queued for the app since the last call. That message is what the
+    /// apprt shows, so a test that asks whether a notification was shown
+    /// reads this rather than inferring it from the parser's state.
+    fn notifications(self: *TestHandler) usize {
+        var n: usize = 0;
+        while (self.app_mailbox.pop(global.io())) |msg| switch (msg) {
+            .surface_message => |sm| switch (sm.message) {
+                .desktop_notification => n += 1,
+                else => {},
+            },
+            else => {},
+        };
+        return n;
     }
 };
 
@@ -2935,6 +3348,760 @@ test "osc7Host requires a host" {
     const uri = try internal_os.uri.parse("file:///tmp", .{});
     var buf: [std.Io.net.HostName.max_len]u8 = undefined;
     try testing.expectError(error.UriMissingHost, osc7Host(uri, &buf));
+}
+
+test "XTGETXRES: the apprt answers termName, and says saveLines has no value" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // terminfo.dev's row asks saveLines first; no line limit is set, so
+    // the honest answer is status 0.
+    th.feedAlloc("\x1bP+Q736176654c696e6573\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1bP0+R736176654c696e6573\x1b\\", answered.items);
+
+    th.feedAlloc("\x1bP+Q7465726d4e616d65\x1b\\");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1bP1+R7465726d4e616d65=77696e747479\x1b\\",
+        answered.items,
+    );
+}
+
+test "OSC 701: the apprt answers with the locale it runs under" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    th.handler.setLocale("en-US");
+    th.feedAlloc("\x1b]701;?\x07");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]701;en-US\x07", answered.items);
+}
+
+test "OSC 701: a platform with no locale answers nothing" {
+    // Silence, not an invented name: the query asks which locale the
+    // terminal runs under.
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    th.handler.setLocale("");
+    th.feedAlloc("\x1b]701;?\x07");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), answered.items.len);
+}
+
+test "OSC 7777: a query reaches the surface with the request's terminator" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    th.feedAlloc("\x1b]7777;?\x1b\\");
+
+    var seen: ?terminal.osc.Terminator = null;
+    while (th.app_mailbox.pop(global.io())) |msg| switch (msg) {
+        .surface_message => |sm| switch (sm.message) {
+            .font_window_size => |query| seen = query.terminator,
+            else => {},
+        },
+        else => {},
+    };
+    // Name a dropped query as a failure. Unwrapping `seen` would crash on
+    // it instead, and a crash reads as a broken test rather than as the
+    // parser having dropped the sequence.
+    try testing.expect(seen != null);
+    try testing.expectEqual(terminal.osc.Terminator.st, seen.?);
+}
+
+test "XTREPORTCOLORS: the apprt answers with the palette stack's numbers" {
+    // The same row through the stream the shipped app builds.
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    th.feedAlloc("\x1b[#R");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b[?0;0#Q", answered.items);
+
+    th.feedAlloc("\x1b[#P");
+    th.feedAlloc("\x1b[#R");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b[?1;1#Q", answered.items);
+
+    th.feedAlloc("\x1b[#Q");
+    th.feedAlloc("\x1b[#R");
+    answered.clearRetainingCapacity();
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b[?0;1#Q", answered.items);
+}
+
+test "OSC 99: the capability query is answered with the caller's identifier" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // The form the capability probe sends: an identifier, `p=?`, and ST.
+    // The reply has to echo the identifier, which is how a program tells
+    // its own reply from another program's, name a payload type it
+    // supports, and, as the spec requires, list the occasions it honours.
+    th.feed("\x1b]99;i=7c1d3a60-1f2e-4b5a-9c8d-0e1f2a3b4c5d:p=?;\x1b\\");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]99;i=7c1d3a60-1f2e-4b5a-9c8d-0e1f2a3b4c5d:p=?;p=title:o=always,unfocused,invisible\x1b\\",
+        answered.items,
+    );
+}
+
+test "OSC 99: the reply ends with the terminator the query used" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // A program that terminates with BEL may not be reading for ST.
+    th.feed("\x1b]99;i=abc:p=?;\x07");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]99;i=abc:p=?;p=title:o=always,unfocused,invisible\x07",
+        answered.items,
+    );
+}
+
+test "OSC 99: an identifier that is not an identifier is not echoed" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // `@` is allowed in a metadata value and refused by the identifier
+    // check, so nothing of it reaches the reply. The identifier is
+    // echoed into a reply a program parses by its structure, so an
+    // unchecked one could add or replace fields.
+    th.feed("\x1b]99;i=a@b:p=?;\x1b\\");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]99;i=:p=?;p=title:o=always,unfocused,invisible\x1b\\",
+        answered.items,
+    );
+}
+
+test "OSC 99: an identifier too long for the parser gets no reply, and the last size under the bound is echoed whole" {
+    // The reply echoes the caller's `i=`, and in the shipped app the OSC
+    // 99 capture is ALLOCATING, so the parser bounds the metadata at
+    // `MAX_METADATA_BYTES`. The payload has its own bound, and for a
+    // query it is empty. Without this bound a program would size this
+    // reply at will, up to the parser's general 8 MiB ceiling.
+    //
+    // Both halves run through `feedAlloc`, the stream the app builds.
+    // Through `feed`, which passes no allocator, the capture stops at the
+    // parser's fixed 2048-byte buffer, and a long identifier is dropped
+    // for a reason that does not exist in the product.
+    const testing = std.testing;
+
+    // Well past the bound: no reply, and so nothing to copy, queue or
+    // split into write nodes on the io thread.
+    {
+        var th: TestHandler = undefined;
+        try th.init(testing.allocator);
+        defer th.deinit(testing.allocator);
+
+        var sequence: std.ArrayList(u8) = .empty;
+        defer sequence.deinit(testing.allocator);
+        try sequence.appendSlice(testing.allocator, "\x1b]99;i=");
+        try sequence.appendNTimes(testing.allocator, 'a', 4096);
+        try sequence.appendSlice(testing.allocator, ":p=?;\x1b\\");
+        th.feedAlloc(sequence.items);
+
+        var answered: std.ArrayList(u8) = .empty;
+        defer answered.deinit(testing.allocator);
+        try th.ptyWrites(&answered, testing.allocator);
+        try testing.expectEqual(@as(usize, 0), answered.items.len);
+    }
+
+    // The bound's edge, from both sides. The metadata is `i=` + the
+    // identifier + `:p=?` and the check is `>`, so the longest identifier
+    // still answered makes the metadata exactly the bound, and one byte
+    // more is refused. The overhead is taken from the literals rather
+    // than counted by hand.
+    const prefix = "i=";
+    const suffix = ":p=?";
+    const longest: usize = kitty_notification_parser.MAX_METADATA_BYTES - prefix.len - suffix.len;
+    for ([_]usize{ longest, longest + 1 }) |id_len| {
+        var th: TestHandler = undefined;
+        try th.init(testing.allocator);
+        defer th.deinit(testing.allocator);
+
+        var sequence: std.ArrayList(u8) = .empty;
+        defer sequence.deinit(testing.allocator);
+        try sequence.appendSlice(testing.allocator, "\x1b]99;" ++ prefix);
+        try sequence.appendNTimes(testing.allocator, 'a', id_len);
+        try sequence.appendSlice(testing.allocator, suffix ++ ";\x1b\\");
+        th.feedAlloc(sequence.items);
+
+        var answered: std.ArrayList(u8) = .empty;
+        defer answered.deinit(testing.allocator);
+        try th.ptyWrites(&answered, testing.allocator);
+        if (id_len != longest) {
+            try testing.expectEqual(@as(usize, 0), answered.items.len);
+            continue;
+        }
+
+        // At the bound: echoed whole, not truncated. A caller uses `i=`
+        // to tell its own reply from another program's, so a cut-down
+        // identifier is worse than none.
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(testing.allocator);
+        try expected.appendSlice(testing.allocator, "\x1b]99;" ++ prefix);
+        try expected.appendNTimes(testing.allocator, 'a', id_len);
+        try expected.appendSlice(testing.allocator, suffix ++ ";p=title:o=always,unfocused,invisible\x1b\\");
+        try testing.expectEqualStrings(expected.items, answered.items);
+    }
+}
+
+test "OSC 99: a reply the PTY copy cannot allocate leaves no leak" {
+    const testing = std.testing;
+    // The reply buffer's free must be registered before the fallible
+    // `writeReq`; a defer placed after that call leaks the reply
+    // when the copy fails. `vt` logs a handler error instead of returning
+    // it, so the proof is the testing allocator's own leak report, not an
+    // error value.
+    //
+    // The stream is built with the testing allocator and only the handler
+    // with the failing one, so nothing the parser captures can be what
+    // gets refused. On the query path `allocPrint` asks the handler's
+    // allocator twice (54 bytes for a writer sized to the format string,
+    // then a larger block as it formats the reply; both observed in a
+    // trace), and the copy `writeReq` makes of the finished reply is the
+    // third. The third is refused. The count and the refused length are
+    // both asserted below, so a path that allocates differently fails
+    // here by name instead of passing without ever having refused the
+    // copy.
+    const CopyFailer = struct {
+        child: std.mem.Allocator,
+        count: usize = 0,
+        refused_len: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            } };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            if (self.count == 3) {
+                self.refused_len = len;
+                return null;
+            }
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resize(
+            ctx: *anyopaque,
+            memory: []u8,
+            alignment: std.mem.Alignment,
+            new_len: usize,
+            ret_addr: usize,
+        ) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remap(
+            ctx: *anyopaque,
+            memory: []u8,
+            alignment: std.mem.Alignment,
+            new_len: usize,
+            ret_addr: usize,
+        ) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    // The handler frees through this field at teardown; put the real
+    // allocator back first.
+    defer th.handler.alloc = testing.allocator;
+
+    var failer: CopyFailer = .{ .child = testing.allocator };
+    th.handler.alloc = failer.allocator();
+
+    const id: [1000]u8 = @splat('a');
+    var sequence: std.ArrayList(u8) = .empty;
+    defer sequence.deinit(testing.allocator);
+    try sequence.appendSlice(testing.allocator, "\x1b]99;i=");
+    try sequence.appendSlice(testing.allocator, &id);
+    try sequence.appendSlice(testing.allocator, ":p=?;\x1b\\");
+
+    // Built as `feedAlloc` builds it, with the capture allocator kept off
+    // the failing one; the deinit is the parser's alone, for the reason
+    // given there.
+    var stream: terminal.Stream(*StreamHandler) = .init(.{
+        .allocator = testing.allocator,
+        .handler = &th.handler,
+    });
+    defer stream.parser.osc_parser.deinit();
+    for (sequence.items) |c| stream.next(c);
+
+    // Exactly three allocations reached the handler's allocator, and the
+    // refused one was as long as the reply: that is the copy.
+    try testing.expectEqual(@as(usize, 3), failer.count);
+    try testing.expectEqual(@as(usize, "\x1b]99;i=".len +
+        id.len +
+        ":p=?;p=title:o=always,unfocused,invisible".len +
+        "\x1b\\".len), failer.refused_len);
+
+    // No reply reached the PTY, and the testing allocator reports no leak
+    // at the end of this test: the reply was freed before the copy failed.
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), answered.items.len);
+}
+
+test "OSC 99: the o= occasion decides whether a notification is shown" {
+    // The kitty spec: `o=unfocused` honours the request only when the
+    // window lacks keyboard focus, and `o=invisible` only when it is also
+    // not visible. The flags are the terminal's own, which the surface
+    // writes on a focus or visibility change; a test sets them directly.
+    const Case = struct { occasion: []const u8, focused: bool, visible: bool, shown: bool };
+    const cases = [_]Case{
+        // A focused window is sent an unfocused-only notification, and
+        // nothing is shown.
+        .{ .occasion = "unfocused", .focused = true, .visible = true, .shown = false },
+        .{ .occasion = "unfocused", .focused = false, .visible = true, .shown = true },
+        .{ .occasion = "unfocused", .focused = false, .visible = false, .shown = true },
+        .{ .occasion = "invisible", .focused = true, .visible = true, .shown = false },
+        .{ .occasion = "invisible", .focused = false, .visible = true, .shown = false },
+        .{ .occasion = "invisible", .focused = false, .visible = false, .shown = true },
+        // The default occasion honours the request whatever the window's
+        // state, so the cases above are the occasion's doing and not the
+        // window's.
+        .{ .occasion = "always", .focused = true, .visible = true, .shown = true },
+        .{ .occasion = "always", .focused = false, .visible = false, .shown = true },
+    };
+
+    const testing = std.testing;
+    for (cases) |case| {
+        var th: TestHandler = undefined;
+        try th.init(testing.allocator);
+        defer th.deinit(testing.allocator);
+        th.term.flags.focused = case.focused;
+        th.term.flags.visible = case.visible;
+
+        var seq: [64]u8 = undefined;
+        const input = try std.fmt.bufPrint(&seq, "\x1b]99;o={s}:p=title;x\x07", .{case.occasion});
+        th.feedAlloc(input);
+
+        // What the apprt would show is the message queued for it, so
+        // that is what is counted: never the parser's own state.
+        const shown = th.notifications();
+        try testing.expectEqual(@as(usize, if (case.shown) 1 else 0), shown);
+    }
+}
+
+test "OSC 1337: the capabilities query is answered with an empty list" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // The form terminfo.dev's osc1337-capabilities sends. The list is
+    // empty because this build honours none of iTerm2's capability codes:
+    // cell-size reporting is a separate escape and has no code.
+    th.feed("\x1b]1337;Capabilities\x07");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]1337;Capabilities=\x07", answered.items);
+}
+
+test "OSC 1337: the reply ends with the terminator the query used" {
+    // A program that ends its request with ST may be reading for ST and
+    // never consume a BEL. The reply ends the way the request did, which
+    // is what this file already does for OSC 99 and the colour queries.
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    th.feed("\x1b]1337;Capabilities\x1b\\");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]1337;Capabilities=\x1b\\", answered.items);
+}
+
+test "OSC 1337: a capabilities reply-shaped sequence is not answered" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // `Capabilities=<list>` is the shape of the reply, not of the query.
+    // Answering it would let one terminal's reply trigger another's. The
+    // empty list is covered too, because that is this build's own reply:
+    // if it were a query, a program echoing the reply would loop.
+    th.feed("\x1b]1337;Capabilities=ReportCellSize\x07");
+    th.feed("\x1b]1337;Capabilities=\x07");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), answered.items.len);
+}
+
+// The colour queries below are the apprt's own report path, which is the
+// one the shipped app answers on. The library has its own tests for its
+// path; these go through `ptyWrites` so what they assert is the bytes a
+// program would receive from this one.
+//
+// Every sequence here goes through `feedAlloc`, the stream the app
+// builds. A colour OSC with a body is captured only when the parser has
+// an allocator, and `feed` passes none: through it every colour set and
+// every numbered colour query is dropped before it reaches the handler.
+// So each test that asserts silence also sets a colour and asks for it,
+// and expects the reply: that is what shows its queries arrived at all.
+
+test "OSC 17 and 19: the apprt answers the configured selection colours, a set one, and a reset back to them" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // What Termio leaves for an unconfigured selection: the selection
+    // background is the foreground, the selection foreground the
+    // background.
+    th.term.colors.foreground = .init(.{ .r = 0x0d, .g = 0x0e, .b = 0x0f });
+    th.term.colors.background = .init(.{ .r = 0x0a, .g = 0x0b, .b = 0x0c });
+    th.term.colors.highlight_background = .init(.{ .r = 0x0d, .g = 0x0e, .b = 0x0f });
+    th.term.colors.highlight_foreground = .init(.{ .r = 0x0a, .g = 0x0b, .b = 0x0c });
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // With no program set, each query answers the configured default,
+    // and each reply ends the way its query did.
+    th.feedAlloc("\x1b]17;?\x07");
+    th.feedAlloc("\x1b]19;?\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]17;rgb:0d0d/0e0e/0f0f\x07\x1b]19;rgb:0a0a/0b0b/0c0c\x1b\\",
+        answered.items,
+    );
+
+    // A program's set overrides it.
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]17;rgb:11/22/33\x1b\\");
+    th.feedAlloc("\x1b]19;rgb:44/55/66\x1b\\");
+    th.feedAlloc("\x1b]17;?\x07");
+    th.feedAlloc("\x1b]19;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]17;rgb:1111/2222/3333\x07\x1b]19;rgb:4444/5555/6666\x07",
+        answered.items,
+    );
+
+    // OSC 117 / 119 restore the configured default, not silence: the app
+    // gave both a value at init.
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]117\x1b\\");
+    th.feedAlloc("\x1b]119\x1b\\");
+    th.feedAlloc("\x1b]17;?\x07");
+    th.feedAlloc("\x1b]19;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]17;rgb:0d0d/0e0e/0f0f\x07\x1b]19;rgb:0a0a/0b0b/0c0c\x07",
+        answered.items,
+    );
+}
+
+test "OSC 5: the apprt answers the configured bold colour, a set one, and a reset back to it" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // What Termio leaves for an unconfigured `bold-color`: the foreground,
+    // because bold text with no colour of its own is drawn in the
+    // foreground. (xterm's `colorBD` is a resource xterm does not draw
+    // with unless OSC 6 is on, and there is no OSC 6 here.)
+    th.term.colors.foreground = .init(.{ .r = 0x0d, .g = 0x0e, .b = 0x0f });
+    th.term.colors.bold = .init(.{ .r = 0x0d, .g = 0x0e, .b = 0x0f });
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // Index 0 is bold; both terminators are answered with the default.
+    th.feedAlloc("\x1b]5;0;?\x07");
+    th.feedAlloc("\x1b]5;0;?\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]5;0;rgb:0d0d/0e0e/0f0f\x07\x1b]5;0;rgb:0d0d/0e0e/0f0f\x1b\\",
+        answered.items,
+    );
+
+    // The other specials have no colour of their own.
+    for ([_][]const u8{
+        "\x1b]5;1;?\x07",
+        "\x1b]5;2;?\x07",
+        "\x1b]5;3;?\x07",
+        "\x1b]5;4;?\x07",
+    }) |query| {
+        answered.clearRetainingCapacity();
+        th.feedAlloc(query);
+        try th.ptyWrites(&answered, testing.allocator);
+        try testing.expectEqual(@as(usize, 0), answered.items.len);
+    }
+
+    // A program's set overrides the default; OSC 105 restores it.
+    th.feedAlloc("\x1b]5;0;rgb:11/22/33\x1b\\");
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]5;0;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]5;0;rgb:1111/2222/3333\x07", answered.items);
+
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]105\x1b\\");
+    th.feedAlloc("\x1b]5;0;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]5;0;rgb:0d0d/0e0e/0f0f\x07", answered.items);
+}
+
+test "OSC 17 and 19: the apprt answers the current colours when unset" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // An unset highlight colour follows the terminal's CURRENT foreground
+    // and background, which is what the renderer draws a selection with.
+    // Before the reply tracked OSC 10/11 it could not disagree with the
+    // screen here; it now must name the colour the screen uses.
+    th.feedAlloc("\x1b]11;rgb:0a/0b/0c\x1b\\");
+    th.feedAlloc("\x1b]10;rgb:0d/0e/0f\x1b\\");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    answered.clearRetainingCapacity();
+
+    // The selection background is the foreground and the selection
+    // foreground the background, each terminated as its query was.
+    th.feedAlloc("\x1b]17;?\x07");
+    th.feedAlloc("\x1b]19;?\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]17;rgb:0d0d/0e0e/0f0f\x07\x1b]19;rgb:0a0a/0b0b/0c0c\x1b\\",
+        answered.items,
+    );
+
+    // A program's set still wins on its own side; the other keeps the
+    // background fallback.
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]17;rgb:11/22/33\x1b\\");
+    th.feedAlloc("\x1b]17;?\x07");
+    th.feedAlloc("\x1b]19;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]17;rgb:1111/2222/3333\x07\x1b]19;rgb:0a0a/0b0b/0c0c\x07",
+        answered.items,
+    );
+}
+
+test "OSC 5: the apprt answers bold with the current foreground and the rest stay silent" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // xterm numbers its special colours from 0: bold, underline, blink,
+    // reverse, italic. Only bold has a colour this build draws with, and
+    // that is the terminal's current foreground: bold text with no colour
+    // of its own is drawn in it. The other four are drawn without a colour
+    // of their own (a reversed cell is the foreground and background
+    // swapped), so they stay silent.
+    th.feedAlloc("\x1b]10;rgb:0d/0e/0f\x1b\\");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+    answered.clearRetainingCapacity();
+
+    // Index 0 answers the foreground, in terminfo.dev's form and in the
+    // string-terminated one.
+    th.feedAlloc("\x1b]5;0;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]5;0;rgb:0d0d/0e0e/0f0f\x07", answered.items);
+
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]5;0;?\x1b\\");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]5;0;rgb:0d0d/0e0e/0f0f\x1b\\", answered.items);
+
+    // Indices 1 to 4 are silent, one at a time so a reply has nowhere to
+    // hide.
+    for (1..5) |i| {
+        answered.clearRetainingCapacity();
+        var query: [16]u8 = undefined;
+        const form = try std.fmt.bufPrint(&query, "\x1b]5;{d};?\x07", .{i});
+        th.feedAlloc(form);
+        try th.ptyWrites(&answered, testing.allocator);
+        try testing.expectEqual(@as(usize, 0), answered.items.len);
+    }
+
+    // A numbered colour query on the same stream does reach the handler
+    // and is answered, so the silence above is the apprt's decision and
+    // not the harness dropping the sequence.
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]10;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]10;rgb:0d0d/0e0e/0f0f\x07", answered.items);
+}
+
+test "OSC 10: a program's new foreground is what OSC 5 and 17 report" {
+    // Uncoloured bold text and selections fall back to the terminal's
+    // CURRENT foreground. Once a program sets OSC 10, that is the
+    // program's colour, so the reply must follow: answering the configured
+    // colour would name one the screen does not draw with.
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // What Termio leaves: a foreground and background, and the derived
+    // colours from no selection or bold configuration.
+    th.term.colors.foreground = .init(.{ .r = 0x0d, .g = 0x0e, .b = 0x0f });
+    th.term.colors.background = .init(.{ .r = 0x0a, .g = 0x0b, .b = 0x0c });
+    termio.Termio.applyReplyColorsWith(null, null, null, &th.term.colors);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    th.feedAlloc("\x1b]10;rgb:aa/bb/cc\x1b\\");
+    th.feedAlloc("\x1b]5;0;?\x07");
+    th.feedAlloc("\x1b]17;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]5;0;rgb:aaaa/bbbb/cccc\x07\x1b]17;rgb:aaaa/bbbb/cccc\x07",
+        answered.items,
+    );
+
+    // And a reset restores the configured foreground for both.
+    answered.clearRetainingCapacity();
+    th.feedAlloc("\x1b]110\x1b\\");
+    th.feedAlloc("\x1b]5;0;?\x07");
+    th.feedAlloc("\x1b]17;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]5;0;rgb:0d0d/0e0e/0f0f\x07\x1b]17;rgb:0d0d/0e0e/0f0f\x07",
+        answered.items,
+    );
+}
+
+test "colour queries: the apprt is silent, not a panic, when no colour is set" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // No foreground and no background at all: neither an override nor a
+    // default. The app's own init always sets both, so this state is not
+    // reached in the shipped app; it is what a library embedder, or a
+    // failed theme, can hand the handler. Each query below used to unwrap
+    // one of them with `.?`, which is a panic rather than silence.
+    th.term.colors.foreground = .unset;
+    th.term.colors.background = .unset;
+    th.term.colors.cursor = .unset;
+    th.term.colors.highlight_background = .unset;
+    th.term.colors.highlight_foreground = .unset;
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // The highlight queries, which used to unwrap the background and the
+    // foreground as fallbacks; the foreground and background themselves;
+    // the cursor, which falls back to the foreground; and a special
+    // colour, which used to unwrap the foreground outright.
+    for ([_][]const u8{
+        "\x1b]17;?\x07",
+        "\x1b]19;?\x07",
+        "\x1b]10;?\x07",
+        "\x1b]11;?\x07",
+        "\x1b]12;?\x07",
+        "\x1b]5;0;?\x07",
+        "\x1b]17;?\x1b\\",
+        "\x1b]10;?\x1b\\",
+    }) |query| {
+        th.feedAlloc(query);
+        try th.ptyWrites(&answered, testing.allocator);
+        try testing.expectEqual(@as(usize, 0), answered.items.len);
+    }
+
+    // The queries do reach the handler: with a foreground set again, it
+    // is answered. So the silence above is the handler's decision and
+    // not a sequence dropped on the way.
+    th.feedAlloc("\x1b]10;rgb:0d/0e/0f\x1b\\");
+    th.feedAlloc("\x1b]10;?\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b]10;rgb:0d0d/0e0e/0f0f\x07", answered.items);
 }
 
 test "kitty clipboard read: targets-only never consumes a one-time grant" {
@@ -3537,6 +4704,32 @@ test "DA1: what the parser answers is what the pty reader sends" {
     th.feed("\x1b[c");
     try th.ptyWrites(&answered, testing.allocator);
     try testing.expectEqualStrings(conpty_handshake.DA1_REPLY, answered.items);
+}
+
+test "DA3: the apprt answers with the library's framed tertiary reply" {
+    // DECRPTUI. The reply is a DCS frame carrying an eight-hex unit id,
+    // not a DA1-shaped answer. All zeros, the conventional emulator
+    // answer: this terminal has no unit id, and the encoder's default is
+    // zero. The frame is owned by the terminal library's encoder; this
+    // pins that the apprt sends exactly what that encoder produces for
+    // this build, so the two answer paths cannot drift apart.
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    th.feed("\x1b[=c");
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+    try th.ptyWrites(&answered, testing.allocator);
+
+    var expected: [40]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&expected);
+    try (terminal.device_attributes.Tertiary{}).encode(&writer);
+    try testing.expectEqualStrings(writer.buffered(), answered.items);
+    try testing.expectEqualStrings("\x1bP!|00000000\x1b\\", answered.items);
 }
 
 test "conpty handshake: a request split at the seam leaves the parser nothing to abort" {
@@ -4168,4 +5361,132 @@ test "tmux active_window notification is handled" {
     try handler.dcsCommand(&pane);
     try testing.expect(!handler.termio_messaged);
     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
+}
+
+test "DECCOLM resizes the grid and asks the surface to follow" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // Mode 40 is required: without it DECCOLM is ignored and no window
+    // resize is requested.
+    th.feed("\x1b[?3h");
+    try testing.expectEqual(@as(usize, 80), th.term.cols);
+    var counts = th.drain();
+    try testing.expectEqual(@as(usize, 0), counts.resize_count);
+
+    // With mode 40 set, each DECCOLM change resizes the grid and asks the
+    // surface to resize its window to the same column count (rows kept).
+    th.feed("\x1b[?40h\x1b[?3l");
+    try testing.expectEqual(@as(usize, 80), th.term.cols);
+    counts = th.drain();
+    try testing.expectEqual(@as(usize, 1), counts.resize_count);
+    try testing.expectEqual(@as(u16, 80), counts.resize_columns);
+    try testing.expectEqual(@as(u16, 0), counts.resize_rows);
+
+    th.feed("\x1b[?3h");
+    try testing.expectEqual(@as(usize, 132), th.term.cols);
+    counts = th.drain();
+    try testing.expectEqual(@as(usize, 1), counts.resize_count);
+    try testing.expectEqual(@as(u16, 132), counts.resize_columns);
+    try testing.expectEqual(@as(u16, 0), counts.resize_rows);
+
+    th.feed("\x1b[?3l");
+    try testing.expectEqual(@as(usize, 80), th.term.cols);
+    counts = th.drain();
+    try testing.expectEqual(@as(usize, 1), counts.resize_count);
+    try testing.expectEqual(@as(u16, 80), counts.resize_columns);
+}
+
+test "DECCOLM with window resize refused leaves the grid at the window's width" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    th.handler.vt_window_resize_allowed = false;
+
+    // The user kept the window size under their own control. A program's
+    // DECCOLM must not move the grid out from under the window it refused
+    // to resize: a 132-column grid in an 80-column window wraps every line
+    // and reports a size the window does not show.
+    th.feed("\x1b[?40h\x1b[?3h");
+    try testing.expectEqual(@as(usize, 80), th.term.cols);
+    const counts = th.drain();
+    try testing.expectEqual(@as(usize, 0), counts.resize_count);
+}
+
+test "XTWINOPS 8 resizes the core grid only when window resize is allowed" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // Refused by config: the surface still sees the request (it owns the
+    // refusal and its log), but the core grid does not move ahead of it.
+    th.handler.vt_window_resize_allowed = false;
+    th.feed("\x1b[8;22;74t");
+    try testing.expectEqual(@as(usize, 80), th.term.cols);
+    try testing.expectEqual(@as(usize, 24), th.term.rows);
+    var counts = th.drain();
+    try testing.expectEqual(@as(usize, 1), counts.resize_count);
+    try testing.expectEqual(@as(u16, 22), counts.resize_rows);
+    try testing.expectEqual(@as(u16, 74), counts.resize_columns);
+
+    // Allowed: the core grid follows the request immediately so size
+    // reports answer with it while the host window resize is in flight.
+    th.handler.vt_window_resize_allowed = true;
+    th.feed("\x1b[8;22;74t");
+    try testing.expectEqual(@as(usize, 74), th.term.cols);
+    try testing.expectEqual(@as(usize, 22), th.term.rows);
+    counts = th.drain();
+    try testing.expectEqual(@as(usize, 1), counts.resize_count);
+    try testing.expectEqual(@as(u16, 22), counts.resize_rows);
+    try testing.expectEqual(@as(u16, 74), counts.resize_columns);
+}
+
+test "XTWINOPS 8 clamps the core grid before the host answers" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    th.handler.vt_window_resize_allowed = true;
+
+    // A pane picks both numbers. The grid is grown here, in the terminal,
+    // before the host has said whether its window can move at all, and a
+    // host that declines (maximized, multi-tab, quick terminal) never
+    // snaps it back. So the request is bounded to 500 in each dimension:
+    // 250,000 cells, a few megabytes with row data, against the billions
+    // the u16 maximum asks for.
+    th.feed("\x1b[8;400;400t");
+    try testing.expectEqual(@as(usize, 400), th.term.rows);
+    try testing.expectEqual(@as(usize, 400), th.term.cols);
+
+    th.feed("\x1b[8;60000;60000t");
+    try testing.expectEqual(@as(usize, 500), th.term.rows);
+    try testing.expectEqual(@as(usize, 500), th.term.cols);
+    try testing.expect(
+        @as(usize, th.term.rows) * @as(usize, th.term.cols) <= 500 * 500,
+    );
+
+    // The surface still sees every request as sent, the clamped one
+    // included: it owns the window, and its refusal or its own clamp is
+    // its decision.
+    const counts = th.drain();
+    try testing.expectEqual(@as(usize, 2), counts.resize_count);
+}
+
+test "a handler built with no config lets a program resize the grid, as the default config does" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // The product always hands the handler its config, so this default is
+    // never the one a user runs. It should still agree with the config's:
+    // a handler that says no where the default says yes makes a test of
+    // the default behaviour test something else.
+    th.feed("\x1b[8;22;74t");
+    try testing.expectEqual(@as(usize, 74), th.term.cols);
+    try testing.expectEqual(@as(usize, 22), th.term.rows);
 }

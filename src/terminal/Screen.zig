@@ -1932,8 +1932,36 @@ pub fn clearUnprotectedCells(
     self.assertIntegrity();
 }
 
-/// Clean up boundary conditions where a cell will become discontiguous with
-/// a neighboring cell because either one of them will be moved and/or cleared.
+/// Clear the wide character that straddles a vertical boundary of a row,
+/// if one does, so a rectangular operation that writes on one side does
+/// not leave half a glyph behind. `x` is the boundary between columns
+/// `x - 1` and `x`, which may be the row's column count.
+///
+/// `inside` names the side the caller writes, so a selective erase can
+/// leave a pair alone when the inner cell is protected: the cell at `x`
+/// for a left edge, the head at `x - 1` for a right edge.
+pub fn splitRowEdge(
+    self: *Screen,
+    page: *Page,
+    row: *Row,
+    cells: []Cell,
+    x: usize,
+    inside: enum { left, right },
+    keep_protected: bool,
+) void {
+    if (x == 0 or x >= cells.len) return;
+    // Only a wide head immediately left of the boundary owns a pair.
+    if (cells[x - 1].wide != .wide) return;
+    const inner = switch (inside) {
+        .left => &cells[x],
+        .right => &cells[x - 1],
+    };
+    if (keep_protected and inner.protected) return;
+    self.clearCells(page, row, cells[x - 1 .. x + 1]);
+}
+
+/// Clean up boundary conditions where a cell will become discontiguous with a
+/// neighboring cell because either one of them will be moved and/or cleared.
 ///
 /// For performance reasons this is specialized to operate on the cursor row.
 ///

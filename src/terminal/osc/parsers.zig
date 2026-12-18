@@ -1,7 +1,10 @@
 const std = @import("std");
 
+pub const app_report = @import("parsers/app_report.zig");
 pub const change_window_icon = @import("parsers/change_window_icon.zig");
+pub const font_window = @import("parsers/font_window.zig");
 pub const hierarchical_context = @import("parsers/hierarchical_context.zig");
+pub const locale = @import("parsers/locale.zig");
 pub const change_window_title = @import("parsers/change_window_title.zig");
 pub const clipboard_operation = @import("parsers/clipboard_operation.zig");
 pub const color = @import("parsers/color.zig");

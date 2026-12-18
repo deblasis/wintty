@@ -305,6 +305,16 @@
     <Compile Include="..\Ghostty\Services\MotionGating.cs" Link="Motion\MotionGating.cs" />
   </ItemGroup>
   <ItemGroup>
+    <!--
+      ToastObservation is plain C# over two Lists with no WinAppSDK surface.
+      ToastObservationWiringTests pins its ledger cap by calling it, and this
+      project cannot reference Ghostty.csproj, so its source is linked in and
+      compiles into the test assembly: the test runs the text the app compiles,
+      not a stub. Empty in a build without TESTSEAM, like the app's copy.
+    -->
+    <Compile Include="..\Ghostty\Notifications\ToastObservation.cs" Link="Notifications\ToastObservation.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <!-- Every shell XAML the explicit items above do not already embed, for the consumed-close census (ConsumedCloseKeyWiringTests): a flyout declared in markup is found the same way one built in code is. Last, so the Exclude sees every earlier item. -->
     <EmbeddedResource Include="..\Ghostty\**\*.xaml" Exclude="@(EmbeddedResource);..\Ghostty\bin\**;..\Ghostty\obj\**" LogicalName="Ghostty.Tests.XamlCensus.%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>

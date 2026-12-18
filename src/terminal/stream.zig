@@ -31,6 +31,23 @@ const log = std.log.scoped(.stream);
 /// do something else.
 const debug = false;
 
+/// The value of CSI parameter `i`, or zero when the sequence did not
+/// give that many parameters.
+fn csiParam(params: []const u16, i: usize) u16 {
+    return if (i < params.len) params[i] else 0;
+}
+
+/// The count argument of a sequence whose only parameter defaults to one
+/// when it is omitted or zero (SL, SR): null when the sequence gave more
+/// parameters than the command takes.
+fn oneIfDefault(params: []const u16) ?u16 {
+    return switch (params.len) {
+        0 => 1,
+        1 => @max(1, params[0]),
+        else => null,
+    };
+}
+
 /// The possible actions that can be emitted by the Stream
 /// function for handling.
 pub const Action = union(Key) {
@@ -152,6 +169,67 @@ pub const Action = union(Key) {
     forward_index,
     insert_columns: usize,
     delete_columns: usize,
+    /// iTerm2 OSC 1337 Capabilities query. Carries the terminator the
+    /// request used so the reply can end the same way; it carries no
+    /// size, so it does not ride the size-report action.
+    ///
+    /// The three payloads below are the newest, and go last. A tag's
+    /// number is its index in the `Key` list, and `union(Key)` requires
+    /// this union's fields in the list's order: Zig refuses a union whose
+    /// field order differs from its tag enum's, at compile time. So the
+    /// two cannot drift apart. What nothing else guards is the list
+    /// itself: a key added anywhere but the end of it renumbers every key
+    /// after it, and this action has no C header to be compared against.
+    /// The pin below the list is the guard.
+    iterm2_report_capabilities: osc.Iterm2ReportCapabilities,
+    /// Kitty desktop notification (OSC 99). Carries the parsed OSC so the
+    /// handler can both show the notification and answer the `p=?`
+    /// capability query, whose reply echoes the caller's `i=` identifier.
+    kitty_desktop_notification: osc.Command.KittyDesktopNotification,
+    /// A query whose answer is a fact about the app rather than the
+    /// terminal (OSC 702/776/7770). The terminal only names which fact was
+    /// requested; the surface answers it, as it does for `size_report`.
+    app_report: osc.AppReport,
+    /// XTPUSHCOLORS (CSI Pm # P): save the colours the screen draws with.
+    /// 0 pushes; 1 through 10 stores into that slot.
+    push_colors: u16,
+    /// XTPOPCOLORS (CSI Pm # Q): restore saved colours.
+    pop_colors: u16,
+    /// XTREPORTCOLORS (CSI # R): answer with the palette stack's numbers.
+    report_colors: void,
+    /// rxvt-unicode's locale query (OSC 701). The surface answers it.
+    locale: osc.Locale,
+    /// mintty's font and window size query (OSC 7777). The surface
+    /// answers it.
+    font_window_size: osc.FontWindowSize,
+    /// SL (CSI Ps SP @): scroll the scrolling region left by Ps columns.
+    scroll_left: u16,
+    /// SR (CSI Ps SP A): scroll the scrolling region right by Ps columns.
+    scroll_right: u16,
+    /// DECSACE (CSI Ps * x): select the extent DECCARA/DECRARA change.
+    select_attribute_change_extent: u16,
+    /// DECFRA (CSI Pch ; Pt ; Pl ; Pb ; Pr $ x): fill a rectangle with a
+    /// character in the current rendition.
+    fill_rectangle: RectangleFill,
+    /// DECERA (CSI Pt ; Pl ; Pb ; Pr $ z): erase a rectangle.
+    erase_rectangle: Rectangle,
+    /// DECSERA (CSI Pt ; Pl ; Pb ; Pr $ {): erase a rectangle, keeping
+    /// the cells DECSCA protected.
+    selective_erase_rectangle: Rectangle,
+    /// DECCRA (CSI Pts ; Pls ; Pbs ; Prs ; Pps ; Ptd ; Pld ; Ppd $ v):
+    /// copy a rectangle.
+    copy_rectangle: RectangleCopy,
+    /// DECCARA (CSI Pt ; Pl ; Pb ; Pr ; Pm $ r): change the attributes of
+    /// a rectangle.
+    change_rectangle_attributes: RectangleAttributes,
+    /// DECRARA (CSI Pt ; Pl ; Pb ; Pr ; Pm $ t): reverse the attributes
+    /// of a rectangle.
+    reverse_rectangle_attributes: RectangleAttributes,
+    /// XTPUSHSGR (CSI Pm # {): push the cursor's rendition, limited to the
+    /// attributes the parameters name, onto the SGR stack.
+    push_sgr: csi.SgrMask,
+    /// XTPOPSGR (CSI # }): pop the SGR stack.
+    pop_sgr,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -266,8 +344,55 @@ pub const Action = union(Key) {
             "forward_index",
             "insert_columns",
             "delete_columns",
+            "iterm2_report_capabilities",
+            "kitty_desktop_notification",
+            "app_report",
+            "push_colors",
+            "pop_colors",
+            "report_colors",
+            "locale",
+            "font_window_size",
+            "scroll_left",
+            "scroll_right",
+            "select_attribute_change_extent",
+            "fill_rectangle",
+            "erase_rectangle",
+            "selective_erase_rectangle",
+            "copy_rectangle",
+            "change_rectangle_attributes",
+            "reverse_rectangle_attributes",
+            "push_sgr",
+            "pop_sgr",
         },
     );
+
+    // `delete_columns` is the last key before the three above were
+    // added, at index 109. There is no C header for this action, so this
+    // count is the only record of the numbering: a key inserted anywhere
+    // above it in the list shifts every number after it, and nothing
+    // else would fail. This fails every build of every target.
+    comptime {
+        assert(@intFromEnum(Key.delete_columns) == 109);
+        assert(@intFromEnum(Key.iterm2_report_capabilities) == 110);
+        assert(@intFromEnum(Key.kitty_desktop_notification) == 111);
+        assert(@intFromEnum(Key.app_report) == 112);
+        assert(@intFromEnum(Key.push_colors) == 113);
+        assert(@intFromEnum(Key.pop_colors) == 114);
+        assert(@intFromEnum(Key.report_colors) == 115);
+        assert(@intFromEnum(Key.locale) == 116);
+        assert(@intFromEnum(Key.font_window_size) == 117);
+        assert(@intFromEnum(Key.scroll_left) == 118);
+        assert(@intFromEnum(Key.scroll_right) == 119);
+        assert(@intFromEnum(Key.select_attribute_change_extent) == 120);
+        assert(@intFromEnum(Key.fill_rectangle) == 121);
+        assert(@intFromEnum(Key.erase_rectangle) == 122);
+        assert(@intFromEnum(Key.selective_erase_rectangle) == 123);
+        assert(@intFromEnum(Key.copy_rectangle) == 124);
+        assert(@intFromEnum(Key.change_rectangle_attributes) == 125);
+        assert(@intFromEnum(Key.reverse_rectangle_attributes) == 126);
+        assert(@intFromEnum(Key.push_sgr) == 127);
+        assert(@intFromEnum(Key.pop_sgr) == 128);
+    }
 
     /// C ABI functions.
     const c_union = lib.TaggedUnion(
@@ -437,6 +562,66 @@ pub const Action = union(Key) {
     pub const Margin = extern struct {
         top_left: u16,
         bottom_right: u16,
+    };
+
+    /// A rectangle's four corners as the sequence carries them, one-based.
+    /// A zero is a corner the sequence omitted (or gave as zero): the
+    /// Terminal resolves it to the edge of the area the command may
+    /// address.
+    pub const Rectangle = extern struct {
+        top: u16 = 0,
+        left: u16 = 0,
+        bottom: u16 = 0,
+        right: u16 = 0,
+
+        /// The four corners starting at parameter `first`.
+        pub fn fromParams(params: []const u16, first: usize) Rectangle {
+            return .{
+                .top = csiParam(params, first),
+                .left = csiParam(params, first + 1),
+                .bottom = csiParam(params, first + 2),
+                .right = csiParam(params, first + 3),
+            };
+        }
+    };
+
+    /// DECFRA: the character to fill with and the rectangle it fills.
+    pub const RectangleFill = extern struct {
+        character: u16 = 0,
+        rectangle: Rectangle = .{},
+    };
+
+    /// DECCRA: the source rectangle and the destination's top-left
+    /// corner. The page numbers the sequence can carry are not kept: one
+    /// page holds the addressable screen.
+    pub const RectangleCopy = extern struct {
+        source: Rectangle = .{},
+        target_top: u16 = 0,
+        target_left: u16 = 0,
+    };
+
+    /// DECCARA and DECRARA: the rectangle and the SGR parameters that
+    /// name the attributes to change. The slice points into the parser's
+    /// own parameter array and is only used during the dispatch.
+    pub const RectangleAttributes = struct {
+        rectangle: Rectangle = .{},
+        attributes: []const u16 = &.{},
+
+        /// The C view of the payload: the action's parameter slice as a
+        /// pointer and length, valid only for the dispatch.
+        pub const C = extern struct {
+            rectangle: Rectangle,
+            attributes: [*]const u16,
+            attributes_len: usize,
+        };
+
+        pub fn cval(self: RectangleAttributes) RectangleAttributes.C {
+            return .{
+                .rectangle = self.rectangle,
+                .attributes = self.attributes.ptr,
+                .attributes_len = self.attributes.len,
+            };
+        }
     };
 
     /// A request to resize the window's text area (CSI 8 t). A value
@@ -1742,6 +1927,19 @@ pub fn Stream(comptime H: type) type {
                             },
                         }),
 
+                        // SR - Scroll Right (ISO 6429). The space
+                        // intermediate separates it from CUU.
+                        1 => if (input.final == 'A' and input.intermediates[0] == ' ') {
+                            const count = oneIfDefault(input.params) orelse {
+                                log.warn("invalid SR command: {f}", .{input});
+                                return;
+                            };
+                            self.handler.vt(.scroll_right, count);
+                        } else log.warn(
+                            "ignoring unimplemented CSI A with intermediates: {s}",
+                            .{input.intermediates},
+                        ),
+
                         else => log.warn(
                             "ignoring unimplemented CSI A with intermediates: {s}",
                             .{input.intermediates},
@@ -2041,10 +2239,51 @@ pub fn Stream(comptime H: type) type {
                         },
                     }),
 
+                    // XTPUSHCOLORS: save the colours the screen draws
+                    // with. No parameter (or 0) pushes; 1 through 10
+                    // stores into that slot (xterm).
+                    1 => switch (input.intermediates[0]) {
+                        '#' => self.handler.vt(
+                            .push_colors,
+                            if (input.params.len > 0) input.params[0] else 0,
+                        ),
+                        else => log.warn(
+                            "ignoring unimplemented CSI P with intermediates: {s}",
+                            .{input.intermediates},
+                        ),
+                    },
+
                     else => log.warn(
                         "ignoring unimplemented CSI P with intermediates: {s}",
                         .{input.intermediates},
                     ),
+                },
+
+                // XTPOPCOLORS: restore colours from the palette stack.
+                'Q' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '#' => self.handler.vt(
+                            .pop_colors,
+                            if (input.params.len > 0) input.params[0] else 0,
+                        ),
+                        else => log.warn(
+                            "ignoring unimplemented CSI Q with intermediates: {s}",
+                            .{input.intermediates},
+                        ),
+                    },
+                    else => log.warn("ignoring unimplemented CSI Q: {f}", .{input}),
+                },
+
+                // XTREPORTCOLORS: report the palette stack's entries.
+                'R' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '#' => self.handler.vt(.report_colors, {}),
+                        else => log.warn(
+                            "ignoring unimplemented CSI R with intermediates: {s}",
+                            .{input.intermediates},
+                        ),
+                    },
+                    else => log.warn("ignoring unimplemented CSI R: {f}", .{input}),
                 },
 
                 // Scroll Up (SD)
@@ -2379,13 +2618,18 @@ pub fn Stream(comptime H: type) type {
                                         .cursor_keys => {},
                                         .function_keys => {},
 
-                                        // We only support the numeric form.
+                                        // We only support the numeric form. Parameter 2 is
+                                        // "other keys, numeric"; 3 is the same with every key
+                                        // reported, modifiers or not (xterm's mode 3). Before
+                                        // this, 3 fell to the default and the mode was lost.
                                         .other_keys_none => switch (input.params[1]) {
                                             2 => format = .other_keys_numeric,
+                                            3 => format = .other_keys_all,
                                             else => {},
                                         },
                                         .other_keys_numeric_except => {},
                                         .other_keys_numeric => {},
+                                        .other_keys_all => {},
                                     }
                                 }
 
@@ -2483,6 +2727,16 @@ pub fn Stream(comptime H: type) type {
                             break :decrqm;
                         }
 
+                        // XTPUSHSGR - Push SGR. xterm's alias for CSI Pm # {,
+                        // "used to work around language limitations of C#". The
+                        // parameters name the attributes the matching pop restores.
+                        if (input.intermediates.len == 1 and
+                            input.intermediates[0] == '#')
+                        {
+                            self.handler.vt(.push_sgr, csi.SgrMask.fromPushParams(input.params));
+                            break :decrqm;
+                        }
+
                         const ansi_mode = ansi: {
                             switch (input.intermediates.len) {
                                 1 => if (input.intermediates[0] == '$') break :ansi true,
@@ -2573,7 +2827,11 @@ pub fn Stream(comptime H: type) type {
                             }
                         },
 
+                        // XTPOPSGR - Pop SGR. xterm's alias for CSI # },
+                        // "used to work around language limitations of C#".
+                        '#' => self.handler.vt(.pop_sgr, {}),
                         // XTVERSION
+
                         '>' => self.handler.vt(.xtversion, {}),
                         else => {
                             log.warn(
@@ -2604,6 +2862,17 @@ pub fn Stream(comptime H: type) type {
                         },
 
                         1 => switch (input.intermediates[0]) {
+                            // DECCARA - Change Attributes in Rectangular Area.
+                            '$' => {
+                                self.handler.vt(.change_rectangle_attributes, .{
+                                    .rectangle = streampkg.Action.Rectangle.fromParams(input.params, 0),
+                                    .attributes = if (input.params.len > 4)
+                                        input.params[4..]
+                                    else
+                                        &.{},
+                                });
+                            },
+
                             // Restore Mode
                             '?' => {
                                 for (input.params) |mode_int| {
@@ -2773,6 +3042,22 @@ pub fn Stream(comptime H: type) type {
                             .{input},
                         );
                     },
+                    1 => switch (input.intermediates[0]) {
+                        // DECRARA - Reverse Attributes in Rectangular Area.
+                        '$' => {
+                            self.handler.vt(.reverse_rectangle_attributes, .{
+                                .rectangle = streampkg.Action.Rectangle.fromParams(input.params, 0),
+                                .attributes = if (input.params.len > 4)
+                                    input.params[4..]
+                                else
+                                    &.{},
+                            });
+                        },
+                        else => log.warn(
+                            "ignoring unimplemented CSI t with intermediates: {f}",
+                            .{input},
+                        ),
+                    },
                     else => log.warn(
                         "ignoring unimplemented CSI t with intermediates: {f}",
                         .{input},
@@ -2864,10 +3149,112 @@ pub fn Stream(comptime H: type) type {
                         },
                     }),
 
+                    // SL - Scroll Left (ISO 6429). The space intermediate
+                    // separates it from ICH.
+                    1 => if (input.intermediates[0] == ' ') {
+                        const count = oneIfDefault(input.params) orelse {
+                            log.warn("invalid SL command: {f}", .{input});
+                            return;
+                        };
+                        self.handler.vt(.scroll_left, count);
+                    } else log.warn(
+                        "ignoring unimplemented CSI @: {f}",
+                        .{input},
+                    ),
+
                     else => log.warn(
                         "ignoring unimplemented CSI @: {f}",
                         .{input},
                     ),
+                },
+
+                // DECCRA - Copy Rectangular Area.
+                'v' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '$' => {
+                            if (input.params.len > 8) {
+                                @branchHint(.unlikely);
+                                log.warn("invalid DECCRA command: {f}", .{input});
+                                return;
+                            }
+                            self.handler.vt(.copy_rectangle, .{
+                                .source = streampkg.Action.Rectangle.fromParams(input.params, 0),
+                                .target_top = csiParam(input.params, 5),
+                                .target_left = csiParam(input.params, 6),
+                            });
+                        },
+                        else => log.warn("ignoring unimplemented CSI v: {f}", .{input}),
+                    },
+                    else => log.warn("ignoring unimplemented CSI v: {f}", .{input}),
+                },
+
+                // DECSACE - Select Attribute Change Extent.
+                // DECFRA - Fill Rectangular Area.
+                'x' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '*' => {
+                            if (input.params.len > 1) {
+                                @branchHint(.unlikely);
+                                log.warn("invalid DECSACE command: {f}", .{input});
+                                return;
+                            }
+                            self.handler.vt(
+                                .select_attribute_change_extent,
+                                csiParam(input.params, 0),
+                            );
+                        },
+                        '$' => {
+                            if (input.params.len > 5) {
+                                @branchHint(.unlikely);
+                                log.warn("invalid DECFRA command: {f}", .{input});
+                                return;
+                            }
+                            self.handler.vt(.fill_rectangle, .{
+                                .character = csiParam(input.params, 0),
+                                .rectangle = streampkg.Action.Rectangle.fromParams(input.params, 1),
+                            });
+                        },
+                        else => log.warn("ignoring unimplemented CSI x: {f}", .{input}),
+                    },
+                    else => log.warn("ignoring unimplemented CSI x: {f}", .{input}),
+                },
+
+                // DECERA - Erase Rectangular Area.
+                'z' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '$' => {
+                            if (input.params.len > 4) {
+                                @branchHint(.unlikely);
+                                log.warn("invalid DECERA command: {f}", .{input});
+                                return;
+                            }
+                            self.handler.vt(.erase_rectangle, streampkg.Action.Rectangle.fromParams(input.params, 0));
+                        },
+                        else => log.warn("ignoring unimplemented CSI z: {f}", .{input}),
+                    },
+                    else => log.warn("ignoring unimplemented CSI z: {f}", .{input}),
+                },
+
+                // DECSERA - Selective Erase Rectangular Area.
+                '{' => switch (input.intermediates.len) {
+                    1 => switch (input.intermediates[0]) {
+                        '$' => {
+                            if (input.params.len > 4) {
+                                @branchHint(.unlikely);
+                                log.warn("invalid DECSERA command: {f}", .{input});
+                                return;
+                            }
+                            self.handler.vt(
+                                .selective_erase_rectangle,
+                                streampkg.Action.Rectangle.fromParams(input.params, 0),
+                            );
+                        },
+                        // XTPUSHSGR - Push SGR. The parameters name the
+                        // attributes the matching pop may restore.
+                        '#' => self.handler.vt(.push_sgr, csi.SgrMask.fromPushParams(input.params)),
+                        else => log.warn("ignoring unimplemented CSI {{: {f}", .{input}),
+                    },
+                    else => log.warn("ignoring unimplemented CSI {{: {f}", .{input}),
                 },
 
                 'y' => switch (input.intermediates.len) {
@@ -2938,6 +3325,12 @@ pub fn Stream(comptime H: type) type {
                                     break :decsasd;
                                 },
                             });
+                            break :decsasd;
+                        },
+
+                        // XTPOPSGR - Pop SGR. It takes no parameters.
+                        '#' => {
+                            self.handler.vt(.pop_sgr, {});
                             break :decsasd;
                         },
 
@@ -3077,6 +3470,12 @@ pub fn Stream(comptime H: type) type {
                     self.handler.vt(.kitty_color_report, v);
                 },
 
+                // OSC 30001/30101 are kitty's spelling of the same stack
+                // XTPUSHCOLORS/XTPOPCOLORS use, with no slot argument: 0 means
+                // "push onto the stack" / "pop the most recent".
+                .kitty_color_stack_push => self.handler.vt(.push_colors, 0),
+                .kitty_color_stack_pop => self.handler.vt(.pop_colors, 0),
+
                 .show_desktop_notification => |v| {
                     self.handler.vt(.show_desktop_notification, .{
                         .title = v.title,
@@ -3121,6 +3520,22 @@ pub fn Stream(comptime H: type) type {
                     self.handler.vt(.size_report, .iterm2_report_cell_size);
                 },
 
+                .iterm2_report_capabilities => |query| {
+                    self.handler.vt(.iterm2_report_capabilities, query);
+                },
+
+                .app_report => |kind| {
+                    self.handler.vt(.app_report, kind);
+                },
+
+                .locale => |query| {
+                    self.handler.vt(.locale, query);
+                },
+
+                .font_window_size => |query| {
+                    self.handler.vt(.font_window_size, query);
+                },
+
                 .prompt_report => |v| {
                     // The record's directory feeds the same slot OSC 7 and
                     // OSC 9;9 feed, and takes the same validation on the way
@@ -3160,10 +3575,13 @@ pub fn Stream(comptime H: type) type {
                 .conemu_output_environment_variable,
                 .conemu_run_process,
                 .kitty_text_sizing,
-                .kitty_desktop_notification,
                 .hierarchical_context,
                 => {
                     log.debug("unimplemented OSC callback: {}", .{cmd});
+                },
+
+                .kitty_desktop_notification => |v| {
+                    self.handler.vt(.kitty_desktop_notification, v);
                 },
 
                 .invalid => {

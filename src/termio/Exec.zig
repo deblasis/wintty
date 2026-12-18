@@ -1251,6 +1251,10 @@ const Subprocess = struct {
         // which terminal emulator and version they're running under.
         try env.put("TERM_PROGRAM", build_config.term_program);
         try env.put("TERM_PROGRAM_VERSION", build_config.version_string);
+        // iTerm2's feature-reporting string, so a program can read what this
+        // terminal supports without probing it. Replaces any value inherited
+        // from a terminal this one runs inside, which describes that one.
+        try applyTermFeaturesEnv(&env);
 
         // VTE_VERSION is set by gnome-terminal and other VTE-based terminals.
         // We don't want our child processes to think we're running under VTE.
@@ -3288,6 +3292,47 @@ fn applyTermEnv(
     try env.put("TERM", decision.term);
     try env.put("COLORTERM", "truecolor");
     if (decision.point_at_dir) try env.put(terminfo_var, dir.?);
+}
+
+/// The feature string iTerm2's feature-reporting spec defines for
+/// `TERM_FEATURES`: one code per advertised feature, concatenated with no
+/// separator. A boolean feature is its code, present iff advertised; an
+/// integer feature is its code followed by the value. Each line names what
+/// backs the claim, so a code can be re-verified against the parser rather
+/// than trusted. A feature this build does not implement is absent, which is
+/// how the spec says "not advertised".
+///
+///   T3   24-bit colour, both forms (sgr.fg/bg.truecolor measured; COLORTERM
+///        is already truecolor)
+///   Lr   DECSLRM left and right margins (modes.left-right-margin measured)
+///   M    mouse reporting 1000/1002/1003 with SGR 1006 (the seam run's rows)
+///   Sc7  DECSCUSR: modes 1-6 and the 0 reset (cursor.shape measured)
+///   U    UTF-8 and basic wide/combining cells (charsets.utf8, text.wide.cjk,
+///        unicode.grapheme-cursor measured)
+///   Uw18 the width tables' Unicode version: uucode generates them from UCD
+///        18.0.0 (the version header of every file in its ucd/)
+///   Ts3  title setting (osc2-title measured) and title stacks (CSI 22/23 t,
+///        device.xtwinops-22/23 measured): 1 for stacks, 2 for setting
+///   B    bracketed paste, mode 2004
+///   F    focus reporting, mode 1004
+///   Gs   strikethrough (sgr.strikethrough measured)
+///   Go   overline (sgr.overline measured)
+///   Sy   synchronized output (modes.synchronized-output measured)
+///   H    OSC 8 hyperlinks (hyperlink_start/hyperlink_end in the OSC parser)
+///   No   desktop notifications (extensions.osc99-kitty-notify measured)
+///   Sx   sixel images (extensions.sixel measured)
+///
+/// Deliberately absent: `Aw` (ambiguous-width is a setting, not a fixed
+/// capability), `Cw` (OSC 52 writes answer a clipboard-paste confirmation, so
+/// the spec's "should not advertise if conditional" applies), and `P`, whose
+/// effect row this build has not had measured as supported.
+pub const term_features: []const u8 = "T3LrMSc7UUw18Ts3BFGsGoSyHNoSx";
+
+/// Write `TERM_FEATURES` into a child's environment. Separate from the
+/// constant for the same reason as `applyTermEnv`: a test that the put was
+/// dropped is a failure on this line, not a silent change elsewhere.
+fn applyTermFeaturesEnv(env: *EnvMap) !void {
+    try env.put("TERM_FEATURES", term_features);
 }
 
 /// Whether a terminfo directory spelled like `dir` is one the terminfo library
@@ -6409,6 +6454,65 @@ test "applyTermEnv withholds the pointer when told to" {
     try testing.expectEqualStrings(fallback_term, env.get("TERM").?);
     try testing.expect(env.get("TERMINFO") == null);
     try testing.expect(env.get("TERMINFO_DIRS") == null);
+}
+
+test "TERM_FEATURES carries this build's feature string and replaces an inherited one" {
+    const testing = std.testing;
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var env = EnvMap.init(alloc);
+    defer env.deinit();
+    // A child of another terminal inherits that terminal's advertisement. The
+    // spec warns an inherited value can be stale or come from another process,
+    // so this build's value replaces it rather than joining it.
+    try env.put("TERM_FEATURES", "T2M");
+    try applyTermFeaturesEnv(&env);
+
+    try testing.expectEqualStrings(term_features, env.get("TERM_FEATURES").?);
+    try testing.expect(!std.mem.startsWith(u8, env.get("TERM_FEATURES").?, "T2M"));
+
+    // The string is a sequence of the spec's codes, longest first so `Sx` is
+    // never read as `S`, with every integer value inside its declared width.
+    // A code that is not in the table, or a value that overflows it, fails here.
+    const Table = struct { code: []const u8, bits: u8 };
+    const table = [_]Table{
+        .{ .code = "Cw", .bits = 0 }, .{ .code = "Lr", .bits = 0 },  .{ .code = "M", .bits = 0 },
+        .{ .code = "Sc", .bits = 3 }, .{ .code = "U", .bits = 0 },   .{ .code = "Aw", .bits = 0 },
+        .{ .code = "Uw", .bits = 6 }, .{ .code = "Ts", .bits = 2 },  .{ .code = "B", .bits = 0 },
+        .{ .code = "F", .bits = 0 },  .{ .code = "Gs", .bits = 0 },  .{ .code = "Go", .bits = 0 },
+        .{ .code = "Sy", .bits = 0 }, .{ .code = "H", .bits = 0 },   .{ .code = "No", .bits = 0 },
+        .{ .code = "Sx", .bits = 0 }, .{ .code = "P", .bits = 0 },   .{ .code = "T", .bits = 2 },
+    };
+    var rest: []const u8 = term_features;
+    var seen: usize = 0;
+    while (rest.len > 0) {
+        // The longest code that matches here wins, whatever order the table
+        // is written in: `Uw18` must not be read as `U` followed by a stray
+        // `w`, and `Sx` must not be read as `S`. The first version of this
+        // walk took the first match in table order and failed on exactly
+        // that, on a string that was correct.
+        var best: ?usize = null;
+        for (table, 0..) |entry, i| {
+            if (!std.mem.startsWith(u8, rest, entry.code)) continue;
+            if (best == null or entry.code.len > table[best.?].code.len) best = i;
+        }
+        // No code in the table matches here: an unknown code in the string.
+        try testing.expect(best != null);
+        const entry = table[best.?];
+        rest = rest[entry.code.len..];
+        if (entry.bits > 0) {
+            const end = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
+            const value = try std.fmt.parseInt(u8, rest[0..end], 10);
+            try testing.expect(value < (@as(u16, 1) << @intCast(entry.bits)));
+            rest = rest[end..];
+        } else {
+            try testing.expect(rest.len == 0 or !std.ascii.isDigit(rest[0]));
+        }
+        seen += 1;
+    }
+    try testing.expect(seen > 0);
 }
 
 test "setupTermEnv windows: a source-only tree keeps the conservative TERM" {

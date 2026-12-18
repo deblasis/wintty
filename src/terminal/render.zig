@@ -415,6 +415,18 @@ pub const RenderState = struct {
         foreground: color.RGB,
         cursor: ?color.RGB,
         palette: color.Palette,
+
+        /// The colour a program set for bold text with OSC 5, if any.
+        /// The renderer's configured `bold-color` is the default when
+        /// this is null.
+        bold: ?color.RGB = null,
+
+        /// The colours a program set with OSC 17 and 19, if any. The
+        /// renderer's configured selection colours, and their fallback to
+        /// the foreground and background, are the default when these are
+        /// null.
+        highlight_background: ?color.RGB = null,
+        highlight_foreground: ?color.RGB = null,
     };
 
     pub const Cursor = struct {
@@ -1230,6 +1242,12 @@ pub const RenderState = struct {
 
         // Colors.
         self.colors.cursor = t.colors.cursor.get();
+
+        // Program-set colour overrides. The renderer draws with one when
+        // present instead of the configured bold/selection colour.
+        self.colors.bold = t.colors.bold.override;
+        self.colors.highlight_background = t.colors.highlight_background.override;
+        self.colors.highlight_foreground = t.colors.highlight_foreground.override;
 
         // The palette is a relatively large copy (768 bytes at the time
         // of writing) so we only copy it when it could have changed. All
@@ -3348,6 +3366,51 @@ test "styled text" {
     }
     try testing.expectEqual('C', cells[0].get(2).raw.codepoint());
     try testing.expectEqual(0, cells[0].get(3).raw.codepoint());
+}
+
+test "styled text keeps the SGR 5 blink flag for renderer row marking" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try Terminal.init(io, alloc, .{
+        .cols = 10,
+        .rows = 3,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("\x1b[5mABC");
+
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    const row_data = state.row_data.slice();
+    const row_cells = row_data.items(.cells);
+    const row_dirty = row_data.items(.dirty);
+    var marked: usize = 0;
+    for (row_cells, row_dirty) |*cells, *dirty| {
+        const cell_slice = cells.slice();
+        for (
+            cell_slice.items(.raw),
+            cell_slice.items(.style),
+        ) |raw, style| {
+            if (!raw.hasStyling()) continue;
+            if (style.flags.blink) {
+                dirty.* = true;
+                marked += 1;
+                break;
+            }
+        }
+    }
+    try testing.expectEqual(1, marked);
+
+    const styled = row_cells[0].get(0);
+    try testing.expectEqual('A', styled.raw.codepoint());
+    try testing.expect(styled.raw.hasStyling());
+    try testing.expect(styled.style.flags.blink);
 }
 
 /// Verifies that an incrementally updated render state has identical
@@ -5621,6 +5684,120 @@ test "updateAsReader consumes no dirty state (wintty #1414)" {
     }
     try testing.expectEqual('A', state.resolveCell(0, 0).codepoint);
     try testing.expect(!state.anyDirty(&t));
+}
+
+/// Draw the one frame a freshly made terminal owes, so `state.anyDirty` is
+/// false and the next thing to make it true is the input.
+///
+/// `state` must be `.empty`: a state that has drawn a frame owns its rows,
+/// and overwriting one would leak them. To settle a screen a second time,
+/// deinit the state and make it `.empty` again first; `settleAgain` does
+/// that.
+fn settleIdle(alloc: Allocator, t: *Terminal, state: *RenderState) !void {
+    try state.update(alloc, t);
+    try std.testing.expect(!state.anyDirty(t));
+}
+
+/// Settle a screen that has already been drawn once, as after a selection
+/// is made: free the old frame, then draw the one now owed.
+fn settleAgain(alloc: Allocator, t: *Terminal, state: *RenderState) !void {
+    state.deinit(alloc);
+    state.* = .empty;
+    try settleIdle(alloc, t, state);
+}
+
+// OSC 5, 17 and 19 report a colour the terminal says it draws with. A
+// program's set is answered at once; if it marks no frame owed, the
+// selected or bold cells keep the colour they were drawn with until
+// something else repaints, and the reply describes a screen that is not
+// there. The palette has always owed a frame for the same reason
+// (`dirty.palette`); the tests below hold the reply colours to it.
+//
+// One test per sequence: a test that holds several terminals can report
+// only its first failure, and leaks the rest on the way out.
+
+test "a palette change owes a frame" {
+    // The control for the four tests after it. If a palette change did
+    // not owe a frame, an idle screen that stays idle after OSC 17 would
+    // say nothing about OSC 17.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    try settleIdle(alloc, &t, &state);
+    s.nextSlice("\x1b]4;1;rgb:12/34/56\x1b\\");
+    try testing.expect(state.anyDirty(&t));
+}
+
+test "a selection background a program sets owes a frame" {
+    // OSC 17, with a selection on screen: its cells are drawn in the
+    // colour being changed.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    try settleIdle(alloc, &t, &state);
+    const screen = t.screens.active;
+    try screen.select(.init(
+        screen.pages.pin(.{ .active = .{ .x = 0, .y = 0 } }).?,
+        screen.pages.pin(.{ .active = .{ .x = 2, .y = 0 } }).?,
+        false,
+    ));
+    try settleAgain(alloc, &t, &state);
+    s.nextSlice("\x1b]17;rgb:11/22/33\x1b\\");
+    try testing.expect(state.anyDirty(&t));
+}
+
+test "a selection foreground a program sets owes a frame" {
+    // OSC 19.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    try settleIdle(alloc, &t, &state);
+    s.nextSlice("\x1b]19;rgb:44/55/66\x1b\\");
+    try testing.expect(state.anyDirty(&t));
+}
+
+test "a bold colour a program sets owes a frame" {
+    // OSC 5, index 0.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    try settleIdle(alloc, &t, &state);
+    s.nextSlice("\x1b]5;0;rgb:aa/bb/cc\x1b\\");
+    try testing.expect(state.anyDirty(&t));
+}
+
+test "a selection background a program resets owes a frame" {
+    // OSC 117. The override is gone, so cells drawn with it are now the
+    // wrong colour until a frame is drawn.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    try settleIdle(alloc, &t, &state);
+    s.nextSlice("\x1b]17;rgb:11/22/33\x1b\\");
+    try state.update(alloc, &t);
+    try testing.expect(!state.anyDirty(&t));
+    s.nextSlice("\x1b]117\x1b\\");
+    try testing.expect(state.anyDirty(&t));
 }
 
 test "resolveCell out of range resolves to blank" {

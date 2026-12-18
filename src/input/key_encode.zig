@@ -34,6 +34,10 @@ pub const Options = struct {
     /// https://invisible-island.net/xterm/modified-keys.html
     modify_other_keys_state_2: bool = false,
 
+    /// xterm "modifyOtherKeys mode 3": mode 2's reports plus the keys with no
+    /// modifier held, so every key takes the CSI 27 form.
+    modify_other_keys_state_3: bool = false,
+
     /// Kitty keyboard protocol flags.
     kitty_flags: KittyFlags = .disabled,
 
@@ -70,6 +74,7 @@ pub const Options = struct {
             .backarrow_key_mode = t.modes.get(.backarrow_key_mode),
             .ignore_keypad_with_numlock = t.modes.get(.ignore_keypad_with_numlock),
             .modify_other_keys_state_2 = t.flags.modify_other_keys_2,
+            .modify_other_keys_state_3 = t.flags.modify_other_keys_3,
             .kitty_flags = t.screens.active.kitty_keyboard.current(),
             // The mode is Windows-only. A v2 snapshot can carry the bit on
             // another platform, so gate the live encoder here rather than
@@ -547,6 +552,34 @@ fn legacy(
     // If we're in a dead key state then we never emit a sequence.
     if (event.composing) return;
 
+    // In modify other keys state 3, xterm reports every key, including the
+    // unmodified Tab, Enter, Backspace and Escape. The PC-style table below
+    // has legacy-byte rows for these four that do not carry the modify
+    // state, so its lookup would win over the state 3 report. The modifier
+    // number for a key with none held is 1.
+    if (opts.modify_other_keys_state_3) state3: {
+        var mods = event.mods.binding();
+        if (comptime builtin.target.os.tag.isDarwin()) alt: {
+            switch (opts.macos_option_as_alt) {
+                .false => {},
+                .true => break :alt,
+                .left => if (event.mods.sides.alt == .left) break :alt,
+                .right => if (event.mods.sides.alt == .right) break :alt,
+            }
+            mods.alt = false;
+        }
+        if (!mods.empty()) break :state3;
+
+        const codepoint: u21 = switch (event.key) {
+            .tab => 9,
+            .enter => 13,
+            .backspace => 127,
+            .escape => 27,
+            else => break :state3,
+        };
+        return try writer.print("\x1B[27;1;{}~", .{codepoint});
+    }
+
     // If we match a PC style function key then that is our result.
     if (pcStyleFunctionKey(
         event.key,
@@ -554,7 +587,9 @@ fn legacy(
         opts.cursor_key_application,
         opts.keypad_key_application,
         opts.ignore_keypad_with_numlock,
-        opts.modify_other_keys_state_2,
+        // State 3 reports every modified named key exactly as state 2 does,
+        // so it takes the same rows here; its unmodified addition is below.
+        opts.modify_other_keys_state_2 or opts.modify_other_keys_state_3,
         opts.backarrow_key_mode,
     )) |sequence| pc_style: {
         // If we have UTF-8 text, then we never emit PC style function
@@ -590,8 +625,10 @@ fn legacy(
     // In modify other keys state 2, we send the CSI 27 sequence
     // for any char with a modifier. This must happen before converting
     // Ctrl+<char> to a C0 byte because mode 2 encodes those keys, too.
+    // State 3 is state 2 plus the keys with no modifier: xterm reports
+    // every key, and an unmodified one carries the number 1.
     const utf8 = event.utf8;
-    if (opts.modify_other_keys_state_2) modify_other: {
+    if (opts.modify_other_keys_state_2 or opts.modify_other_keys_state_3) modify_other: {
         const view = std.unicode.Utf8View.init(utf8) catch {
             // Assume invalid UTF-8 means we no UTF-8.
             break :modify_other;
@@ -647,6 +684,15 @@ fn legacy(
                 return try writer.print(
                     "\x1B[27;{};{}~",
                     .{ code, codepoint },
+                );
+            }
+
+            // No entry matched: the key has no modifier in the table. State 3
+            // reports it with the number 1, which is state 2's whole addition.
+            if (opts.modify_other_keys_state_3 and mods.empty()) {
+                return try writer.print(
+                    "\x1B[27;1;{}~",
+                    .{codepoint},
                 );
             }
         }
@@ -2456,6 +2502,80 @@ test "legacy: alt+escape with modify other state 2" {
         }, .{ .modify_other_keys_state_2 = true });
         try testing.expectEqualStrings("\x1b[27;3;27~", writer.buffered());
     }
+}
+
+test "legacy: modify other keys state 3 reports an unmodified key" {
+    // State 3 is state 2 plus the unmodified keys: xterm's ModifyOtherKeys
+    // reports every key, so a plain letter takes the CSI 27 form (modifier 1).
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .key_a,
+        .utf8 = "a",
+        .unshifted_codepoint = 'a',
+    }, .{ .modify_other_keys_state_3 = true });
+    try testing.expectEqualStrings("\x1b[27;1;97~", writer.buffered());
+}
+
+test "legacy: modify other keys state 3 keeps state 2's reports" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .escape,
+        .mods = .{ .alt = true },
+    }, .{ .modify_other_keys_state_3 = true });
+    try testing.expectEqualStrings("\x1b[27;3;27~", writer.buffered());
+}
+
+test "legacy: modify other keys state 3 reports an unmodified tab" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .tab,
+        .utf8 = "\t",
+    }, .{ .modify_other_keys_state_3 = true });
+    try testing.expectEqualStrings("\x1b[27;1;9~", writer.buffered());
+}
+
+test "legacy: modify other keys state 3 reports an unmodified enter" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .enter,
+        .utf8 = "\r",
+    }, .{ .modify_other_keys_state_3 = true });
+    try testing.expectEqualStrings("\x1b[27;1;13~", writer.buffered());
+}
+
+test "legacy: modify other keys state 3 reports an unmodified backspace" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .backspace,
+        .utf8 = "\x7f",
+    }, .{ .modify_other_keys_state_3 = true });
+    try testing.expectEqualStrings("\x1b[27;1;127~", writer.buffered());
+}
+
+test "legacy: modify other keys state 3 reports an unmodified escape" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .escape,
+        .utf8 = "\x1b",
+    }, .{ .modify_other_keys_state_3 = true });
+    try testing.expectEqualStrings("\x1b[27;1;27~", writer.buffered());
+}
+
+test "legacy: a plain key with no modify other state is still text" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .key_a,
+        .utf8 = "a",
+        .unshifted_codepoint = 'a',
+    }, .{});
+    try testing.expectEqualStrings("a", writer.buffered());
 }
 
 test "legacy: ctrl+shift+minus (underscore on US)" {

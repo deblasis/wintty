@@ -1696,6 +1696,17 @@ typedef struct {
 GHOSTTY_API bool ghostty_surface_read_cells(ghostty_surface_t, ghostty_cells_s*);
 GHOSTTY_API void ghostty_surface_free_cells(ghostty_surface_t, ghostty_cells_s*);
 
+// The primary screen's row counts. `total_lines` is every row the primary page
+// list represents and `screen_lines` is its viewport height, so
+// `total_lines - screen_lines` is retained history. The alternate screen never
+// retains scrollback; this reads the primary screen by key, not the active one.
+typedef struct {
+  uint64_t total_lines;
+  uint64_t screen_lines;
+} ghostty_history_s;
+
+GHOSTTY_API bool ghostty_surface_read_history(ghostty_surface_t, ghostty_history_s*);
+
 #ifdef __APPLE__
 GHOSTTY_API void ghostty_surface_set_display_id(ghostty_surface_t, uint32_t);
 GHOSTTY_API void* GHOSTTY_NULLABLE ghostty_surface_quicklook_font(ghostty_surface_t);

@@ -141,6 +141,12 @@ internal sealed partial class GhosttyHost : IDisposable
     /// default window size in pixels, used to back reset_window_size.</summary>
     public event Action<uint, uint>? InitialSizeReceived;
 
+    /// <summary>Raised for resize_window (CSI 8 t, and the window half of
+    /// DECCOLM): the program asked the window's text area to become width by
+    /// height logical pixels (0 keeps a dimension). Carries the requesting
+    /// surface so the window resizes only when it is that window's only pane.</summary>
+    public event Action<TerminalControl, uint, uint>? ResizeWindowRequested;
+
     private ClipboardBridge? _clipboardBridge;
 
     // Delegates must be retained as fields; P/Invoke hands out native
@@ -239,7 +245,10 @@ internal sealed partial class GhosttyHost : IDisposable
             _dispatcher,
             xamlRootProvider: ResolveXamlRootForSurface,
             loggerFactory.CreateLogger<DialogClipboardConfirmer>());
-        var clipboardService = new ClipboardService(clipboardBackend, clipboardConfirmer);
+        // The shared seam grant sits in front of the dialog: it answers one armed OSC 52 read
+        // and hands every other prompt through unchanged.
+        SeamClipboardGrant.Current.Install(clipboardConfirmer);
+        var clipboardService = new ClipboardService(clipboardBackend, SeamClipboardGrant.Current);
         _clipboardBridge = new ClipboardBridge(
             _dispatcher,
             clipboardService,
@@ -309,7 +318,8 @@ internal sealed partial class GhosttyHost : IDisposable
             _dispatcher,
             xamlRootProvider: ResolveXamlRootForSurface,
             loggerFactory.CreateLogger<DialogClipboardConfirmer>());
-        var clipboardService = new ClipboardService(clipboardBackend, clipboardConfirmer);
+        // Same grant as the bootstrap host, so no clipboard bridge can bypass an armed grant.
+        var clipboardService = new ClipboardService(clipboardBackend, SeamClipboardGrant.Current);
         _clipboardBridge = new ClipboardBridge(
             _dispatcher,
             clipboardService,
@@ -841,6 +851,22 @@ internal sealed partial class GhosttyHost : IDisposable
                     }
                     _dispatcher.TryEnqueue(() =>
                         owner.InitialSizeReceived?.Invoke(s.Width, s.Height));
+                    return 1;
+                }
+
+                case GhosttyActionTag.ResizeWindow:
+                {
+                    GhosttyActionResizeWindow s;
+                    unsafe
+                    {
+                        s = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<GhosttyActionResizeWindow>(
+                            (void*)(actionPtr + 8));
+                    }
+                    _dispatcher.TryEnqueue(() =>
+                    {
+                        if (TryResolveControl(surfaceHandle, out var c) && c is not null)
+                            owner.ResizeWindowRequested?.Invoke(c, s.Width, s.Height);
+                    });
                     return 1;
                 }
 

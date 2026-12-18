@@ -1651,6 +1651,7 @@ public sealed partial class MainWindow : Window
 
         // Surface-targeted window actions raised on the per-window host.
         _host.SizeLimitRequested += (_, lim) => ApplySizeLimit(lim);
+        _host.ResizeWindowRequested += (control, w, h) => ResizeSurfaceWindow(control, w, h);
         _host.SetTabTitleRequested += (control, title) =>
         {
             // The surface names its OWN tab, wherever it lives: a set_tab_title
@@ -5522,6 +5523,93 @@ public sealed partial class MainWindow : Window
         p.PreferredMinimumHeight = Dip(lim.MinHeight);
         p.PreferredMaximumWidth = Dip(lim.MaxWidth);
         p.PreferredMaximumHeight = Dip(lim.MaxHeight);
+    }
+
+    /// <summary>
+    /// Outer window sizes by grid for this window's single-pane resize_window
+    /// path, so a program asking for a grid the window already showed returns
+    /// to that exact outer size instead of stripping the panel's slack.
+    /// </summary>
+    private readonly WindowGridSizeMemory _resizeWindowMemory = new();
+
+    /// <summary>
+    /// Resize the window so the requesting surface's text area reaches the
+    /// requested size (resize_window: CSI 8 t, and the window half of
+    /// DECCOLM). The payload is in logical pixels (DIPs) at the surface's
+    /// content scale; the window absorbs the delta in device pixels so the
+    /// surface lands on the target and the chrome stays put. Mirrors the GTK
+    /// backend: only a single-pane surface in a restored, non-quake window.
+    /// A grid the window already showed restores its remembered outer size
+    /// (and, when that is the current size, still pushes the requested grid
+    /// through to the terminal without moving the window).
+    /// </summary>
+    private void ResizeSurfaceWindow(Controls.TerminalControl control, uint widthDip, uint heightDip)
+    {
+        if (widthDip == 0 && heightDip == 0) return;
+        if (IsQuickTerminal) return;
+        if (_tabManager.Tabs.Count != 1) return;
+        if (TabContaining(control) is not { } tab) return;
+        if (tab.PaneHost.RootNode is not Ghostty.Core.Panes.LeafPane) return;
+        if (AppWindow.Presenter is not Microsoft.UI.Windowing.OverlappedPresenter presenter) return;
+        if (presenter.State != Microsoft.UI.Windowing.OverlappedPresenterState.Restored) return;
+
+        var (curW, curH, sx, sy) = control.SurfacePixelMetrics();
+        var current = AppWindow.Size;
+        var targetW = widthDip == 0 ? 0 : (int)Math.Round(widthDip * sx);
+        var targetH = heightDip == 0 ? 0 : (int)Math.Round(heightDip * sy);
+
+        if (control.LayoutGridMetrics is { } grid)
+        {
+            // The panel's laid-out grid already owns the current outer size.
+            // Keep the first remembered size for that grid: a layout that
+            // has not caught up yet must not overwrite it. Record it for
+            // width-only requests too (DECCOLM asks to keep the rows): the
+            // launch grid is what a later restore to that grid must recover.
+            _resizeWindowMemory.RememberIfMissing(
+                grid.Columns, grid.Rows, grid.CellWidthPx, grid.CellHeightPx,
+                current.Width, current.Height);
+
+            if (targetW > 0 && targetH > 0)
+            {
+                var (cols, rows) = WindowGridSizeMemory.GridForPixels(
+                    targetW, targetH, grid.CellWidthPx, grid.CellHeightPx);
+                if (_resizeWindowMemory.TryRecall(
+                        cols, rows, grid.CellWidthPx, grid.CellHeightPx, out var remembered))
+                {
+                    if (remembered.Width != current.Width || remembered.Height != current.Height)
+                    {
+                        AppWindow.Resize(new Windows.Graphics.SizeInt32(remembered.Width, remembered.Height));
+                    }
+                    else
+                    {
+                        // Window already has the size this grid had: the terminal
+                        // grid must still take the requested size (DECCOLM leaves
+                        // it wider than the window until this request).
+                        control.NudgeSurfaceResize(targetW, targetH);
+                    }
+                    return;
+                }
+
+                var dwNew = targetW - curW;
+                var dhNew = targetH - curH;
+                if (dwNew == 0 && dhNew == 0) return;
+                var wNew = Math.Max(1, current.Width + dwNew);
+                var hNew = Math.Max(1, current.Height + dhNew);
+                if (wNew == current.Width && hNew == current.Height) return;
+                AppWindow.Resize(new Windows.Graphics.SizeInt32(wNew, hNew));
+                _resizeWindowMemory.Remember(
+                    cols, rows, grid.CellWidthPx, grid.CellHeightPx, wNew, hNew);
+                return;
+            }
+        }
+
+        var dw = widthDip == 0 ? 0 : targetW - curW;
+        var dh = heightDip == 0 ? 0 : targetH - curH;
+        if (dw == 0 && dh == 0) return;
+        var w = Math.Max(1, current.Width + dw);
+        var h = Math.Max(1, current.Height + dh);
+        if (w == current.Width && h == current.Height) return;
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(w, h));
     }
 
     /// <summary>

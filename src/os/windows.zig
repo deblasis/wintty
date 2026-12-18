@@ -218,6 +218,13 @@ pub const exp = struct {
         ) callconv(.winapi) BOOL;
         pub extern "kernel32" fn GetConsoleCP() callconv(.winapi) UINT;
         pub extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) UINT;
+        // The user's UI locale, for the OSC 701 reply. std.os.windows does
+        // not wrap this. Writes a NUL-terminated wide string and returns
+        // its length in characters, terminator included; 0 on failure.
+        pub extern "kernel32" fn GetUserDefaultLocaleName(
+            lpLocaleName: [*]u16,
+            cchLocaleName: c_int,
+        ) callconv(.winapi) c_int;
         pub extern "kernel32" fn SetConsoleCtrlHandler(
             HandlerRoutine: ?*const fn (DWORD) callconv(.winapi) BOOL,
             Add: BOOL,

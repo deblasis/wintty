@@ -84,6 +84,13 @@ cursor_h: xev.Timer,
 cursor_c: xev.Completion = .{},
 cursor_c_cancel: xev.Completion = .{},
 
+/// The timer used for SGR 5 text blinking. Separate from the cursor
+/// timer because output resets cursor blink to visible and restarts its
+/// timer (`.reset_cursor_blink`); text blink must keep cycling while a
+/// program writes.
+text_h: xev.Timer,
+text_c: xev.Completion = .{},
+
 /// Safety net for a lost wakeup notify. Producers push to this
 /// thread's mailbox (or mark the terminal dirty) and then notify
 /// `wakeup`; on the IOCP backend that notify can be lost in the
@@ -142,6 +149,12 @@ flags: packed struct {
     /// when it should not be visible. This is toggled on a timer by the
     /// thread automatically.
     cursor_blink_visible: bool = false,
+
+    /// The SGR 5 text blink phase, toggled by its own timer: true draws
+    /// blinking cells' foreground, false hides it (the cell background
+    /// stays). Starting from true means freshly styled text is visible
+    /// until the first blink tick.
+    text_blink_visible: bool = true,
 
     /// This is true when the inspector is active.
     has_inspector: bool = false,
@@ -212,6 +225,10 @@ pub fn init(
     var cursor_timer = try xev.Timer.init();
     errdefer cursor_timer.deinit();
 
+    // Setup a timer for SGR 5 text blinking
+    var text_timer = try xev.Timer.init();
+    errdefer text_timer.deinit();
+
     // The safety net for lost wakeup notifies (see safety_net_h).
     var safety_net_timer = try xev.Timer.init();
     errdefer safety_net_timer.deinit();
@@ -230,6 +247,7 @@ pub fn init(
         .draw_now = draw_now,
         .resize_now = resize_now,
         .cursor_h = cursor_timer,
+        .text_h = text_timer,
         .safety_net_h = safety_net_timer,
         .resize_backstop_h = resize_backstop_timer,
         .surface = surface,
@@ -258,6 +276,7 @@ pub fn deinit(self: *Thread) void {
     self.draw_now.deinit();
     self.resize_now.deinit();
     self.cursor_h.deinit();
+    self.text_h.deinit();
     self.safety_net_h.deinit();
     self.resize_backstop_h.deinit();
     if (comptime terminalpkg.compression_enabled)
@@ -329,6 +348,9 @@ fn threadMain_(self: *Thread) !void {
         self,
         cursorTimerCallback,
     );
+
+    // SGR 5 text blink is armed by the render pass once a frame has a
+    // blinking row (TextBlink.sync), so an idle surface has no text wake.
 
     // Arm the animation timer in case the renderer already needs
     // animation wakes (e.g. custom shaders loaded at startup).
@@ -497,22 +519,10 @@ fn drainMailbox(self: *Thread) !void {
                 }
 
                 CursorBlink(Thread).focusChanged(self);
+                TextBlink(Thread).focusChanged(self);
             },
 
-            .reset_cursor_blink => {
-                self.flags.cursor_blink_visible = true;
-                if (self.cursor_c.state() == .active) {
-                    self.cursor_h.reset(
-                        &self.loop,
-                        &self.cursor_c,
-                        &self.cursor_c_cancel,
-                        cursorBlinkInterval(),
-                        Thread,
-                        self,
-                        cursorTimerCallback,
-                    );
-                }
-            },
+            .reset_cursor_blink => CursorBlink(Thread).reset(self),
 
             .font_grid => |grid| {
                 self.renderer.setFontGrid(grid.grid);
@@ -575,6 +585,12 @@ fn changeConfig(self: *Thread, config: *const DerivedConfig) !void {
     }
 
     self.config = config.*;
+}
+
+/// Whether the last frame has at least one visible row with an SGR 5
+/// blinking cell. The text blink timer is armed only while true.
+fn blinkingRows(self: *const Thread) bool {
+    return self.renderer.hasBlinkingText();
 }
 
 /// Trigger a draw. This will not update frame data or anything, it will
@@ -771,8 +787,14 @@ fn renderCallback(
     t.renderer.updateFrame(
         t.state,
         t.flags.cursor_blink_visible,
+        t.flags.text_blink_visible,
     ) catch |err|
         log.warn("error rendering err={}", .{err});
+
+    // Arm the SGR 5 text blink timer only while the frame has a blinking
+    // row; a timer that is already armed stops itself on its next tick
+    // when none does.
+    TextBlink(Thread).sync(t);
 
     // Draw
     t.drawFrame(false);
@@ -944,6 +966,24 @@ const cursorTimerCallback = CursorBlink(Thread).timerCallback;
 /// `cursor_c_cancel`, and `flags.focused` / `flags.cursor_blink_visible`.
 fn CursorBlink(comptime Host: type) type {
     return struct {
+        /// Output-driven reset: show the cursor again and restart its
+        /// blink interval. Text blink is intentionally untouched so
+        /// continuous output cannot hold SGR 5 text permanently visible.
+        fn reset(host: *Host) void {
+            host.flags.cursor_blink_visible = true;
+            if (host.cursor_c.state() == .active) {
+                host.cursor_h.reset(
+                    &host.loop,
+                    &host.cursor_c,
+                    &host.cursor_c_cancel,
+                    cursorBlinkInterval(),
+                    Host,
+                    host,
+                    timerCallback,
+                );
+            }
+        }
+
         /// The cursor half of a `.focus` message; `flags.focused` is
         /// already the new value.
         fn focusChanged(host: *Host) void {
@@ -1029,6 +1069,81 @@ fn CursorBlink(comptime Host: type) type {
             t.cursor_h.run(
                 &t.loop,
                 &t.cursor_c,
+                cursorBlinkInterval(),
+                Host,
+                t,
+                timerCallback,
+            );
+            return .disarm;
+        }
+    };
+}
+
+/// The SGR 5 text blink timer. It runs on its own interval, separate
+/// from the cursor blink timer: output resets cursor blink to visible and
+/// restarts its timer, while blinking text must keep cycling under
+/// continuous output. Unfocused text stays visible; the timer stops at its
+/// next tick and the next focus gain re-arms it. It is armed only while a
+/// visible row holds a blinking cell, so an idle surface stops waking.
+/// The host has `loop`, `wakeup`, `text_h`, `text_c`, `flags.focused` /
+/// `flags.text_blink_visible`, and `blinkingRows()`.
+fn TextBlink(comptime Host: type) type {
+    return struct {
+        fn focusChanged(host: *Host) void {
+            // Both focus states show text from the visible phase: unfocused
+            // text must not stay hidden, and a refocus starts visible.
+            host.flags.text_blink_visible = true;
+            sync(host);
+        }
+
+        /// Arm the timer when focused and the frame has a blinking row.
+        /// An already-armed timer is left alone; its callback disarms itself
+        /// on the first tick where nothing blinks, without a wake. Arming
+        /// leaves the phase alone: the tick flips it, so the renderer sees
+        /// the change and rebuilds the rows.
+        fn sync(host: *Host) void {
+            if (!host.flags.focused or !host.blinkingRows()) return;
+            if (host.text_c.state() == .active) return;
+            host.text_h.run(
+                &host.loop,
+                &host.text_c,
+                cursorBlinkInterval(),
+                Host,
+                host,
+                timerCallback,
+            );
+        }
+
+        fn timerCallback(
+            self_: ?*Host,
+            _: *xev.Loop,
+            _: *xev.Completion,
+            r: xev.Timer.RunError!void,
+        ) xev.CallbackAction {
+            _ = r catch |err| switch (err) {
+                error.Canceled => return .disarm,
+                else => unreachable,
+            };
+            const t: *Host = self_ orelse {
+                log.warn("text blink callback fired without data set", .{});
+                return .disarm;
+            };
+
+            // Focus loss forced the visible phase. Stop here and let the
+            // next focus gain start the timer again, so an unfocused
+            // surface keeps no periodic wake from text blink.
+            if (!t.flags.focused) return .disarm;
+
+            // Nothing on screen blinks: stop instead of waking the renderer
+            // every interval for a phase that hides nothing.
+            if (!t.blinkingRows()) return .disarm;
+
+            t.flags.text_blink_visible = !t.flags.text_blink_visible;
+            t.wakeup.notify() catch {};
+
+            t.text_h.run(
+                &t.loop,
+                &t.text_c,
                 cursorBlinkInterval(),
                 Host,
                 t,
@@ -1523,6 +1638,7 @@ const CursorBlinkTestHost = struct {
     flags: packed struct {
         focused: bool = true,
         cursor_blink_visible: bool = false,
+        text_blink_visible: bool = true,
     } = .{},
 
     const Blink = CursorBlink(@This());
@@ -1543,6 +1659,11 @@ const CursorBlinkTestHost = struct {
     fn setFocus(self: *@This(), focused: bool) void {
         self.flags.focused = focused;
         Blink.focusChanged(self);
+    }
+
+    /// An output-driven `.reset_cursor_blink` mailbox message.
+    fn resetCursor(self: *@This()) void {
+        Blink.reset(self);
     }
 
     /// Start the blink the way threadMain does.
@@ -1577,6 +1698,7 @@ const CursorBlinkTestHost = struct {
         try std.testing.expect(self.flags.focused);
         try std.testing.expectEqual(xev.CompletionState.active, self.cursor_c.state());
         try std.testing.expect(self.flags.cursor_blink_visible);
+        try std.testing.expect(self.flags.text_blink_visible);
         try std.testing.expectEqual(@as(usize, 1), self.wakeup.notifies);
 
         // The restarted blink really blinks: make it due and tick. It was
@@ -1586,6 +1708,7 @@ const CursorBlinkTestHost = struct {
         self.cursor_c.op.timer.next = 0;
         try self.loop.run(.once);
         try std.testing.expect(!self.flags.cursor_blink_visible);
+        try std.testing.expect(self.flags.text_blink_visible);
         try std.testing.expectEqual(@as(usize, 2), self.wakeup.notifies);
         try std.testing.expectEqual(xev.CompletionState.active, self.cursor_c.state());
 
@@ -1600,6 +1723,140 @@ const CursorBlinkTestHost = struct {
         try std.testing.expectEqual(xev.CompletionState.dead, self.cursor_c.state());
     }
 };
+
+const TextBlinkTestHost = struct {
+    loop: xev.Loop,
+    /// Counts the redraw wakes the blink asks for.
+    wakeup: struct {
+        notifies: usize = 0,
+        fn notify(self: *@This()) !void {
+            self.notifies += 1;
+        }
+    } = .{},
+    text_h: xev.Timer,
+    text_c: xev.Completion = .{},
+    /// Whether any visible row carries an SGR 5 blinking cell. Production
+    /// reads this from the renderer; the test sets it directly.
+    blink_rows: bool = false,
+    flags: packed struct {
+        focused: bool = true,
+        text_blink_visible: bool = true,
+    } = .{},
+
+    fn blinkingRows(self: *const @This()) bool {
+        return self.blink_rows;
+    }
+
+    const Blink = TextBlink(@This());
+
+    fn init(self: *@This()) !void {
+        self.* = .{
+            .loop = try xev.Loop.init(.{}),
+            .text_h = try xev.Timer.init(),
+        };
+    }
+
+    fn deinit(self: *@This()) void {
+        self.loop.deinit();
+    }
+
+    fn setFocus(self: *@This(), focused: bool) void {
+        self.flags.focused = focused;
+        Blink.focusChanged(self);
+    }
+
+    fn startBlink(self: *@This()) void {
+        self.text_h.run(&self.loop, &self.text_c, cursorBlinkInterval(), @This(), self, Blink.timerCallback);
+    }
+
+    fn syncBlink(self: *@This()) void {
+        Blink.sync(self);
+    }
+};
+
+test "text blink: own timer cycles focused and stops while unfocused" {
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
+
+    var h: TextBlinkTestHost = undefined;
+    try h.init();
+    defer h.deinit();
+
+    // Unfocused surface: the due tick leaves text visible, does not ask
+    // for a redraw, and stops the timer instead of rearming it.
+    h.setFocus(false);
+    h.startBlink();
+    h.text_c.op.timer.next = 0;
+    try h.loop.run(.once);
+    try std.testing.expect(h.flags.text_blink_visible);
+    try std.testing.expectEqual(@as(usize, 0), h.wakeup.notifies);
+    try std.testing.expectEqual(xev.CompletionState.dead, h.text_c.state());
+    try std.testing.expect(h.loop.done());
+
+    // Regaining focus shows text and starts a fresh timer; its tick flips
+    // the phase and asks for a redraw.
+    h.blink_rows = true;
+    h.setFocus(true);
+    try std.testing.expect(h.flags.text_blink_visible);
+    try std.testing.expectEqual(xev.CompletionState.active, h.text_c.state());
+    h.text_c.op.timer.next = 0;
+    try h.loop.run(.once);
+    try std.testing.expect(!h.flags.text_blink_visible);
+    try std.testing.expectEqual(@as(usize, 1), h.wakeup.notifies);
+    try std.testing.expectEqual(xev.CompletionState.active, h.text_c.state());
+}
+
+test "text blink: an idle focused surface without blinking rows stops the timer" {
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
+
+    var h: TextBlinkTestHost = undefined;
+    try h.init();
+    defer h.deinit();
+
+    // Start the timer with no blinking row on the host: the first tick must
+    // not flip the phase or ask for a redraw, and the timer must stop.
+    h.blink_rows = false;
+    h.startBlink();
+    h.text_c.op.timer.next = 0;
+    try h.loop.run(.once);
+    try std.testing.expectEqual(@as(usize, 0), h.wakeup.notifies);
+    try std.testing.expectEqual(xev.CompletionState.dead, h.text_c.state());
+    try std.testing.expect(h.loop.done());
+
+    // A blinking row reported lets focus arm the timer again; its tick flips
+    // the phase, asks for one redraw, and re-arms.
+    h.blink_rows = true;
+    h.setFocus(true);
+    try std.testing.expectEqual(xev.CompletionState.active, h.text_c.state());
+    try std.testing.expect(h.flags.text_blink_visible);
+    h.text_c.op.timer.next = 0;
+    try h.loop.run(.once);
+    try std.testing.expectEqual(@as(usize, 1), h.wakeup.notifies);
+    try std.testing.expect(!h.flags.text_blink_visible);
+    try std.testing.expectEqual(xev.CompletionState.active, h.text_c.state());
+}
+
+test "text blink: arming from the hidden phase flips visible on the next tick" {
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
+
+    var h: TextBlinkTestHost = undefined;
+    try h.init();
+    defer h.deinit();
+
+    // A timer that disarmed while the phase was hidden leaves it off. New
+    // blinking text arms the timer without forcing the phase; the next tick
+    // flips it visible, wakes the renderer and re-arms.
+    h.flags.text_blink_visible = false;
+    h.blink_rows = true;
+    h.syncBlink();
+    try std.testing.expectEqual(xev.CompletionState.active, h.text_c.state());
+    try std.testing.expect(!h.flags.text_blink_visible);
+
+    h.text_c.op.timer.next = 0;
+    try h.loop.run(.once);
+    try std.testing.expectEqual(@as(usize, 1), h.wakeup.notifies);
+    try std.testing.expect(h.flags.text_blink_visible);
+    try std.testing.expectEqual(xev.CompletionState.active, h.text_c.state());
+}
 
 test "cursor blink: refocus in the tick that cancels a not-yet-started blink" {
     // The interleavings are the IOCP backend's.
@@ -1681,6 +1938,40 @@ test "cursor blink: losing focus stops the blink for good" {
         try h.loop.run(.no_wait);
     }
     try std.testing.expectEqual(xev.CompletionState.dead, h.cursor_c.state());
+    try std.testing.expect(h.loop.done());
+}
+
+test "cursor blink: cursor timer and output reset leave text blink phase alone" {
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
+
+    var h: CursorBlinkTestHost = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.startBlink();
+    try h.loop.run(.no_wait); // started: in the timer heap
+
+    // Fire a cursor tick while the text phase is off. Only the cursor
+    // phase may flip; SGR 5 text does not ride the cursor timer.
+    h.flags.cursor_blink_visible = true;
+    h.flags.text_blink_visible = false;
+    h.cursor_c.op.timer.next = 0;
+    try h.loop.run(.once);
+    try std.testing.expect(!h.flags.cursor_blink_visible);
+    try std.testing.expect(!h.flags.text_blink_visible);
+
+    // An output-driven reset shows the cursor and restarts its interval
+    // but leaves the text phase (and its own deadline) untouched.
+    h.flags.cursor_blink_visible = false;
+    h.resetCursor();
+    try std.testing.expect(h.flags.cursor_blink_visible);
+    try std.testing.expect(!h.flags.text_blink_visible);
+
+    h.setFocus(false);
+    var ticks: usize = 0;
+    while (!h.loop.done() and ticks < 8) : (ticks += 1) {
+        try h.loop.run(.no_wait);
+    }
     try std.testing.expect(h.loop.done());
 }
 

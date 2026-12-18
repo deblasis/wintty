@@ -998,6 +998,15 @@ pub fn decode(
             .foreground = header.foreground,
             .cursor = header.cursor_color,
             .palette = payload.palette,
+            // The header carries no bold or highlight colours. A restored
+            // terminal therefore has none, and nothing re-applies the
+            // theme's defaults here: a restorer must set them again the
+            // way Termio does at init. A colour a program set is lost.
+            // Carrying them would be a new header version and a
+            // persisted-format change; the loss is a known limitation.
+            .bold = .unset,
+            .highlight_background = .unset,
+            .highlight_foreground = .unset,
         },
         .default_modes = header.default_modes,
         .default_cursor_style = header.cursor_default_style,

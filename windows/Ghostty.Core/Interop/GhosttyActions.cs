@@ -91,6 +91,9 @@ internal enum GhosttyActionTag
     // app opts in (ghostty_app_set_program_status); payload and decoder
     // live beside the protocol types in ProgramStatusAction.cs.
     ProgramStatus = 75,
+    // apprt.action.ResizeWindow: XTWINOPS 8 (CSI 8 t) and the window half
+    // of DECCOLM, in logical pixels at the surface's content scale.
+    ResizeWindow = 76,
 }
 
 // ghostty_target_tag_e: which half of OnAction the action is addressed to.
@@ -170,6 +173,16 @@ internal struct GhosttyActionSizeLimit
 // for the "return to default size" action and is not itself bindable.
 [StructLayout(LayoutKind.Sequential)]
 internal struct GhosttyActionInitialSize
+{
+    public uint Width;
+    public uint Height;
+}
+
+// ghostty_action_resize_window_s:
+//   { uint32 width; uint32 height; }
+// Logical pixels at the surface's content scale. 0 keeps that dimension.
+[StructLayout(LayoutKind.Sequential)]
+internal struct GhosttyActionResizeWindow
 {
     public uint Width;
     public uint Height;
