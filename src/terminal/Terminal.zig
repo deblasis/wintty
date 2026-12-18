@@ -459,6 +459,15 @@ pub const TitleStack = struct {
     entries: [max]?[]u8 = @splat(null),
     used: u8 = 0,
 
+    /// The slot a numbered XTWINOPS 22/23 parameter addresses: xterm's
+    /// parameters 1 through 10 name the ten saved titles directly, wrapping
+    /// past ten as xterm's `which %= MAX_SAVED_TITLES`. Zero (or the absent
+    /// parameter) is the ordinary stack.
+    fn slot(param: u16) ?usize {
+        if (param == 0) return null;
+        return (@as(usize, param) - 1) % max;
+    }
+
     pub fn deinit(self: *TitleStack, alloc: Allocator) void {
         for (self.entries) |entry| if (entry) |saved| alloc.free(saved);
         self.* = .{};
@@ -467,8 +476,25 @@ pub const TitleStack = struct {
     pub fn push(self: *TitleStack, alloc: Allocator, title: []const u8) !void {
         if (self.used >= max) return;
         const copy = try alloc.dupe(u8, title);
+        // A numbered push may have stored a title in the slot the stack is
+        // about to take; replacing it must not leak the earlier copy.
+        if (self.entries[self.used]) |old| alloc.free(old);
         self.entries[self.used] = copy;
         self.used += 1;
+    }
+
+    /// Store a copy of `title` in `index` without moving the ordinary stack
+    /// depth: the numbered XTWINOPS 22 t form.
+    pub fn pushAt(self: *TitleStack, alloc: Allocator, slot_index: usize, title: []const u8) !void {
+        const copy = try alloc.dupe(u8, title);
+        if (self.entries[slot_index]) |old| alloc.free(old);
+        self.entries[slot_index] = copy;
+    }
+
+    /// The title stored in `index`, without removing it: the numbered
+    /// XTWINOPS 23 t form leaves the saved title in place.
+    pub fn at(self: *TitleStack, slot_index: usize) ?[]u8 {
+        return self.entries[slot_index];
     }
 
     pub fn pop(self: *TitleStack) ?[]u8 {
@@ -480,14 +506,26 @@ pub const TitleStack = struct {
     }
 };
 
-/// XTWINOPS 22 t: push the title the window currently shows.
-pub fn pushTitle(self: *Terminal) !void {
-    try self.title_stack.push(self.gpa(), self.getTitle() orelse "");
+/// XTWINOPS 22 t: push the title the window currently shows, or with a
+/// numbered parameter store it directly in that stack slot.
+pub fn pushTitle(self: *Terminal, stack_param: u16) !void {
+    const title = self.getTitle() orelse "";
+    if (TitleStack.slot(stack_param)) |slot_index| {
+        try self.title_stack.pushAt(self.gpa(), slot_index, title);
+    } else {
+        try self.title_stack.push(self.gpa(), title);
+    }
 }
 
-/// XTWINOPS 23 t: restore the most recently pushed title. Returns whether
-/// a title was restored, so a caller can tell the window.
-pub fn popTitle(self: *Terminal) !bool {
+/// XTWINOPS 23 t: restore the most recently pushed title, or with a numbered
+/// parameter the title in that stack slot (which stays stored). Returns
+/// whether a title was restored, so a caller can tell the window.
+pub fn popTitle(self: *Terminal, stack_param: u16) !bool {
+    if (TitleStack.slot(stack_param)) |slot_index| {
+        const saved = self.title_stack.at(slot_index) orelse return false;
+        try self.setTitle(saved);
+        return true;
+    }
     const saved = self.title_stack.pop() orelse return false;
     defer self.gpa().free(saved);
     try self.setTitle(saved);

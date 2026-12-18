@@ -1586,12 +1586,12 @@ pub const StreamHandler = struct {
         self.surfaceMessageWriter(.{ .set_title = buf });
     }
 
-    fn titlePush(self: *StreamHandler, _: u16) !void {
-        try self.terminal.pushTitle();
+    fn titlePush(self: *StreamHandler, value: u16) !void {
+        try self.terminal.pushTitle(value);
     }
 
-    fn titlePop(self: *StreamHandler, _: u16) !void {
-        if (!try self.terminal.popTitle()) return;
+    fn titlePop(self: *StreamHandler, value: u16) !void {
+        if (!try self.terminal.popTitle(value)) return;
         try self.windowTitle(self.terminal.getTitle() orelse "");
     }
 

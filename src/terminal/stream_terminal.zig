@@ -2005,12 +2005,12 @@ pub const Handler = struct {
         func(self);
     }
 
-    fn titlePush(self: *Handler, _: u16) !void {
-        try self.terminal.pushTitle();
+    fn titlePush(self: *Handler, value: u16) !void {
+        try self.terminal.pushTitle(value);
     }
 
-    fn titlePop(self: *Handler, _: u16) !void {
-        if (!try self.terminal.popTitle()) return;
+    fn titlePop(self: *Handler, value: u16) !void {
+        if (!try self.terminal.popTitle(value)) return;
         const func = self.effects.title_changed orelse return;
         func(self);
     }
@@ -9039,4 +9039,49 @@ test "XTWINOPS CSI 22/23 t push and pop the window title" {
     s.nextSlice("\x1b]2;second\x07");
     s.nextSlice("\x1b[23;2t");
     try testing.expectEqualStrings("first", t.getTitle().?);
+}
+
+test "XTWINOPS: the third parameter names the stack slot" {
+    const S = struct {
+        var changed: usize = 0;
+        fn titleChanged(_: *Handler) void {
+            changed += 1;
+        }
+    };
+    S.changed = 0;
+
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var handler: Handler = .init(&t);
+    handler.effects.title_changed = &S.titleChanged;
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    s.nextSlice("\x1b]2;first\x07");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+
+    // CSI 22;2;5 t stores the title in slot 5 directly; the ordinary stack
+    // depth does not move.
+    s.nextSlice("\x1b[22;2;5t");
+    try testing.expectEqual(@as(u8, 0), t.title_stack.used);
+
+    s.nextSlice("\x1b]2;second\x07");
+    try testing.expectEqualStrings("second", t.getTitle().?);
+    const beforePops = S.changed;
+
+    // CSI 23;2;5 t restores slot 5 and leaves it stored, so a second pop
+    // restores it again and tells the window both times.
+    s.nextSlice("\x1b[23;2;5t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    try testing.expectEqual(beforePops + 1, S.changed);
+
+    s.nextSlice("\x1b[23;2;5t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    try testing.expectEqual(beforePops + 2, S.changed);
+
+    // A plain pop still sees an empty stack.
+    const beforeEmpty = S.changed;
+    s.nextSlice("\x1b[23;0t");
+    try testing.expectEqualStrings("first", t.getTitle().?);
+    try testing.expectEqual(beforeEmpty, S.changed);
 }
