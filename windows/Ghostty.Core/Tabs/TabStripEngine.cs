@@ -40,12 +40,6 @@ internal interface IStripOrderHost
 
     bool SlotHolds(int index, StripRowRef row);
 
-    /// <summary>
-    /// Host-specific membership checks that agree with the row views, e.g.
-    /// the vertical strip's pinned shelf keeping its own container.
-    /// </summary>
-    bool HasAdditionalSkew(IReadOnlyList<StripRowRef> desired);
-
     bool RemoveRow(StripRowRef row);
 
     void InsertRow(StripRowRef row, int index);
@@ -129,7 +123,6 @@ internal static class TabStripOrder
         }
 
         if (missing
-            || host.HasAdditionalSkew(desired)
             || host.RowCount != desired.Count)
             throw new InvalidOperationException(
                 "TabStripOrder.Repair: the strip and the projection hold " +

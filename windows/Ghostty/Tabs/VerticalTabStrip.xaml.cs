@@ -2998,24 +2998,17 @@ internal sealed partial class VerticalTabStrip : UserControl, IStripOrderHost
         // projection: headers at their run's start, rows in tab order,
         // pinned items skipped (the shelf renders them).
         var desired = TabStripOrder.VerticalDesired(_manager, includePinned: false);
-        var shown = new HashSet<TabModel>();
-        foreach (var row in desired)
-            if (row.Kind == StripRowKind.Item && row.Tab is { } tab)
-                shown.Add(tab);
-
-        var skew = false;
-        _syncing = true;
-        try
-        {
-            TabStripOrder.Repair(this, desired, trace: null, traceEnabled: false);
-        }
-        catch (InvalidOperationException)
-        {
-            skew = true;
-        }
-        finally { _syncing = false; }
-
-        if (skew)
+        var decision = VerticalStripOrder.Evaluate(
+            desired,
+            hasRow: row => ((IStripOrderHost)this).HasRow(row),
+            counts: new VerticalStripOrder.Counts(
+                PinnedRows: _pinnedRows.Count,
+                PinCount: pinCount,
+                BodyItems: _items.Count,
+                PinnedChildren: _pinnedPanel.Children.Count,
+                MenuItems: NavView.MenuItems.Count),
+            rebuildAllItems: RebuildAllItems);
+        if (decision.NeedsRebuild)
         {
             // The rebuild may land inside MUXC's still-open container
             // realization -- with virtualized hosts that state spans
@@ -3023,7 +3016,7 @@ internal sealed partial class VerticalTabStrip : UserControl, IStripOrderHost
             // attempt re-reads manager truth at run time.
             ReconcileRetry.Rebuild(
                 "vertical rebuild",
-                RebuildAllItems,
+                decision.RetryAction!,
                 SyncSelectionFromManager,
                 m => TabDragTrace.Line($"DIAG {m}"),
                 next => global::Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().TryEnqueue(
@@ -3031,6 +3024,15 @@ internal sealed partial class VerticalTabStrip : UserControl, IStripOrderHost
                     () => next()));
             return;
         }
+
+        var shown = new HashSet<TabModel>();
+        foreach (var row in desired)
+            if (row.Kind == StripRowKind.Item && row.Tab is { } tab)
+                shown.Add(tab);
+
+        _syncing = true;
+        try { TabStripOrder.Repair(this, desired, trace: null, traceEnabled: false); }
+        finally { _syncing = false; }
 
         for (var i = 0; i < pinCount; i++)
         {
@@ -6641,20 +6643,6 @@ internal sealed partial class VerticalTabStrip : UserControl, IStripOrderHost
 
     bool IStripOrderHost.SlotHolds(int index, StripRowRef row)
         => ReferenceEquals(NavView.MenuItems[index], ElementFor(row));
-
-    bool IStripOrderHost.HasAdditionalSkew(IReadOnlyList<StripRowRef> desired)
-    {
-        var pinCount = _manager.PinCount;
-        var shownCount = 0;
-        foreach (var row in desired)
-            if (row.Kind == StripRowKind.Item) shownCount++;
-        // `shownCount` is the projection's own rendered-item count, not
-        // tabs-minus-pinned: a chip'd run hides members on purpose, and
-        // they render no row.
-        return _pinnedRows.Count != pinCount
-            || _items.Count != shownCount
-            || _pinnedPanel.Children.Count != pinCount;
-    }
 
     bool IStripOrderHost.RemoveRow(StripRowRef row)
         => ElementFor(row) is { } element && NavView.MenuItems.Remove(element);

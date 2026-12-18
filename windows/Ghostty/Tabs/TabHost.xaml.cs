@@ -4264,8 +4264,6 @@ internal sealed partial class TabHost : UserControl, ITabHost, ITabStripSyncHost
     bool IStripOrderHost.SlotHolds(int index, StripRowRef row)
         => ReferenceEquals(TabViewControl.TabItems[index], ElementFor(row));
 
-    bool IStripOrderHost.HasAdditionalSkew(IReadOnlyList<StripRowRef> desired) => false;
-
     bool IStripOrderHost.RemoveRow(StripRowRef row)
         => ElementFor(row) is { } element && TabViewControl.TabItems.Remove(element);
 

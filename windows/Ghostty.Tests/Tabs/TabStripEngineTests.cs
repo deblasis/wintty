@@ -55,7 +55,6 @@ public sealed class TabStripEngineTests
         public readonly List<StripRowRef> Rows = new();
         public readonly HashSet<StripRowRef> Known = new();
         public readonly List<string> Ops = new();
-        public bool AdditionalSkewFlag;
         public bool FailRemove;
         public int DescribeCalls;
 
@@ -64,8 +63,6 @@ public sealed class TabStripEngineTests
 
         public bool SlotHolds(int index, StripRowRef row)
             => index < Rows.Count && Rows[index].Equals(row);
-
-        public bool HasAdditionalSkew(IReadOnlyList<StripRowRef> desired) => AdditionalSkewFlag;
 
         public bool RemoveRow(StripRowRef row)
         {
@@ -115,7 +112,6 @@ public sealed class TabStripEngineTests
         public readonly Dictionary<TabModel, int> CurrentSlotOverrides = new();
         public bool TraceEnabledFlag = true;
         public bool RemoveRowFails;
-        public bool AdditionalSkewFlag;
         public bool FailRemoveRowKeyNotFound;
         public int SelectActiveCount;
         public int ActivateSelectedCount;
@@ -139,7 +135,6 @@ public sealed class TabStripEngineTests
         };
         public bool SlotHolds(int index, StripRowRef row)
             => index < Rows.Count && Rows[index].Equals(row);
-        public bool HasAdditionalSkew(IReadOnlyList<StripRowRef> desired) => AdditionalSkewFlag;
         public bool RemoveRow(StripRowRef row)
         {
             Calls.Add("RemoveRow:" + Describe(row));
@@ -387,20 +382,6 @@ public sealed class TabStripEngineTests
     }
 
     [Fact]
-    public void Repair_refuses_host_declared_extra_skew_without_mutating()
-    {
-        var mgr = NewManager(0);
-        var desired = mgr.Tabs.Select(StripRowRef.ForItem).ToList();
-        var host = new OrderHost { AdditionalSkewFlag = true };
-        host.Rows.AddRange(desired);
-        host.Known.UnionWith(desired);
-
-        Assert.Throws<InvalidOperationException>(
-            () => TabStripOrder.Repair(host, desired, trace: null, traceEnabled: false));
-        Assert.Empty(host.Ops);
-    }
-
-    [Fact]
     public void Repair_refuses_equal_count_content_skew_when_a_row_cannot_be_removed()
     {
         var mgr = NewManager(1);
@@ -492,179 +473,161 @@ public sealed class TabStripEngineTests
             DesiredNames(rows));
     }
 
-    // ---- The vertical strip's skew gate: Repair plus HasAdditionalSkew ----
+    // ---- The vertical strip's skew gate: VerticalStripOrder ----
 
-    /// <summary>
-    /// A vertical-strip order host with each of the gate's five skew terms
-    /// driven on its own, mirroring the host's own adapter: three live in
-    /// HasAdditionalSkew (the pinned row set, the body row set, the pinned
-    /// panel) and two in Repair itself (a projected row with no element,
-    /// and the list's own row count).
-    /// </summary>
-    private sealed class VerticalSkewHost : IStripOrderHost
+    private static VerticalStripOrder.Decision EvaluateVertical(
+        IReadOnlyList<StripRowRef> desired,
+        VerticalStripOrder.Counts counts,
+        Func<StripRowRef, bool>? hasRow = null,
+        Action? rebuild = null)
+        => VerticalStripOrder.Evaluate(
+            desired,
+            hasRow ?? (_ => true),
+            counts,
+            rebuild ?? (() => { }));
+
+    private static (IReadOnlyList<StripRowRef> Desired, VerticalStripOrder.Counts Counts) VerticalGateFixture()
     {
-        public readonly List<StripRowRef> Rows = new();
-        public readonly HashSet<StripRowRef> Known = new();
-        public readonly List<string> Ops = new();
-        public bool PinnedRowsSkew;
-        public bool BodyRowsSkew;
-        public bool PinnedPanelSkew;
-        public int ExtraRowCount;
-
-        public int RowCount => Rows.Count + ExtraRowCount;
-        public bool HasRow(StripRowRef row) => Known.Contains(row);
-
-        public bool SlotHolds(int index, StripRowRef row)
-            => index < Rows.Count && Rows[index].Equals(row);
-
-        // Each term is evaluated separately so a test can skew exactly one.
-        public bool HasAdditionalSkew(IReadOnlyList<StripRowRef> desired)
-            => PinnedRowsSkew || BodyRowsSkew || PinnedPanelSkew;
-
-        public bool RemoveRow(StripRowRef row)
-        {
-            Ops.Add("remove");
-            return Rows.Remove(row);
-        }
-
-        public void InsertRow(StripRowRef row, int index)
-        {
-            Ops.Add("insert");
-            Rows.Insert(index, row);
-        }
-
-        public string DescribeRow(StripRowRef row) => RowName(row);
-        public string DescribeSlot(int index) => RowName(Rows[index]);
-    }
-
-    private static VerticalSkewHost AlignedVerticalHost(TabManager mgr)
-    {
-        var desired = TabStripOrder.VerticalDesired(mgr, includePinned: false);
-        var host = new VerticalSkewHost();
-        host.Rows.AddRange(desired);
-        host.Known.UnionWith(desired);
-        return host;
-    }
-
-    [Fact]
-    public void The_vertical_gate_repairs_nothing_when_no_term_is_skew()
-    {
+        // Pinned prefix (one tab), one expanded group (header + two
+        // members): the desired MenuItems are [header, member, member], so
+        // shown items are 2 and the list count is 3 -- not tabs-minus-pinned
+        // and not the desired count.
         var mgr = NewManager(2);
         mgr.SetPinned(mgr.Tabs[0], true);
         var group = new TabGroup();
         mgr.GroupTabs(new[] { mgr.Tabs[1], mgr.Tabs[2] }, group);
-        var host = AlignedVerticalHost(mgr);
         var desired = TabStripOrder.VerticalDesired(mgr, includePinned: false);
-
-        var repaired = TabStripOrder.Repair(host, desired, trace: null, traceEnabled: false);
-
-        Assert.Equal(0, repaired);
-        Assert.Empty(host.Ops);
+        var shown = desired.Count(row => row.Kind == StripRowKind.Item);
+        return (desired, new VerticalStripOrder.Counts(
+            PinnedRows: mgr.PinCount,
+            PinCount: mgr.PinCount,
+            BodyItems: shown,
+            PinnedChildren: mgr.PinCount,
+            MenuItems: desired.Count));
     }
 
     [Fact]
-    public void The_vertical_gate_refuses_when_a_projected_row_has_no_element()
+    public void Vertical_gate_is_clean_with_no_term_fired_and_no_retry_action()
     {
-        var mgr = NewManager(1);
-        var host = AlignedVerticalHost(mgr);
-        var desired = TabStripOrder.VerticalDesired(mgr, includePinned: false);
-        host.Known.Remove(desired[^1]); // the `missing` term
+        var (desired, counts) = VerticalGateFixture();
+        Action rebuild = () => { };
 
-        Assert.Throws<InvalidOperationException>(
-            () => TabStripOrder.Repair(host, desired, trace: null, traceEnabled: false));
-        Assert.Empty(host.Ops);
+        var decision = EvaluateVertical(desired, counts, rebuild: rebuild);
+
+        Assert.False(decision.Terms.Any);
+        Assert.False(decision.NeedsRebuild);
+        Assert.Null(decision.RetryAction);
     }
 
     [Fact]
-    public void The_vertical_gate_refuses_when_the_pinned_row_set_disagrees()
+    public void Vertical_gate_reports_only_the_missing_row_term_and_the_retry_action()
     {
-        var mgr = NewManager(1);
-        var host = AlignedVerticalHost(mgr);
-        host.PinnedRowsSkew = true; // `_pinnedRows.Count != pinCount`
+        var (desired, counts) = VerticalGateFixture();
+        var absent = desired[^1];
+        Action rebuild = () => { };
 
-        Assert.Throws<InvalidOperationException>(
-            () => TabStripOrder.Repair(
-                host, TabStripOrder.VerticalDesired(mgr, includePinned: false), trace: null, traceEnabled: false));
-        Assert.Empty(host.Ops);
+        var decision = EvaluateVertical(
+            desired, counts, hasRow: row => !row.Equals(absent), rebuild: rebuild);
+
+        Assert.True(decision.Terms.Missing);
+        Assert.False(decision.Terms.PinnedRowsDiffer);
+        Assert.False(decision.Terms.BodyItemsDiffer);
+        Assert.False(decision.Terms.PinnedChildrenDiffer);
+        Assert.False(decision.Terms.MenuItemsDiffer);
+        Assert.True(decision.NeedsRebuild);
+        Assert.Same(rebuild, decision.RetryAction);
     }
 
     [Fact]
-    public void The_vertical_gate_refuses_when_the_body_row_set_disagrees()
+    public void Vertical_gate_reports_only_the_pinned_row_set_term_and_the_retry_action()
     {
-        var mgr = NewManager(1);
-        var host = AlignedVerticalHost(mgr);
-        host.BodyRowsSkew = true; // `_items.Count != shown.Count`
+        var (desired, counts) = VerticalGateFixture();
+        Action rebuild = () => { };
 
-        Assert.Throws<InvalidOperationException>(
-            () => TabStripOrder.Repair(
-                host, TabStripOrder.VerticalDesired(mgr, includePinned: false), trace: null, traceEnabled: false));
-        Assert.Empty(host.Ops);
+        var decision = EvaluateVertical(
+            desired, counts with { PinnedRows = counts.PinnedRows + 1 }, rebuild: rebuild);
+
+        Assert.True(decision.Terms.PinnedRowsDiffer);
+        Assert.False(decision.Terms.Missing);
+        Assert.False(decision.Terms.BodyItemsDiffer);
+        Assert.False(decision.Terms.PinnedChildrenDiffer);
+        Assert.False(decision.Terms.MenuItemsDiffer);
+        Assert.True(decision.NeedsRebuild);
+        Assert.Same(rebuild, decision.RetryAction);
     }
 
     [Fact]
-    public void The_vertical_gate_refuses_when_the_pinned_panel_disagrees()
+    public void Vertical_gate_reports_only_the_body_row_set_term_and_the_retry_action()
     {
-        var mgr = NewManager(1);
-        var host = AlignedVerticalHost(mgr);
-        host.PinnedPanelSkew = true; // `_pinnedPanel.Children.Count != pinCount`
+        var (desired, counts) = VerticalGateFixture();
+        Action rebuild = () => { };
 
-        Assert.Throws<InvalidOperationException>(
-            () => TabStripOrder.Repair(
-                host, TabStripOrder.VerticalDesired(mgr, includePinned: false), trace: null, traceEnabled: false));
-        Assert.Empty(host.Ops);
+        var decision = EvaluateVertical(
+            desired, counts with { BodyItems = counts.BodyItems + 1 }, rebuild: rebuild);
+
+        Assert.True(decision.Terms.BodyItemsDiffer);
+        Assert.False(decision.Terms.Missing);
+        Assert.False(decision.Terms.PinnedRowsDiffer);
+        Assert.False(decision.Terms.PinnedChildrenDiffer);
+        Assert.False(decision.Terms.MenuItemsDiffer);
+        Assert.True(decision.NeedsRebuild);
+        Assert.Same(rebuild, decision.RetryAction);
     }
 
     [Fact]
-    public void The_vertical_gate_refuses_when_the_lists_row_count_disagrees()
+    public void Vertical_gate_reports_only_the_pinned_panel_term_and_the_retry_action()
     {
-        var mgr = NewManager(1);
-        var host = AlignedVerticalHost(mgr);
-        host.ExtraRowCount = 1; // `NavView.MenuItems.Count != desired.Count`
+        var (desired, counts) = VerticalGateFixture();
+        Action rebuild = () => { };
 
-        Assert.Throws<InvalidOperationException>(
-            () => TabStripOrder.Repair(
-                host, TabStripOrder.VerticalDesired(mgr, includePinned: false), trace: null, traceEnabled: false));
-        Assert.Empty(host.Ops);
+        var decision = EvaluateVertical(
+            desired, counts with { PinnedChildren = counts.PinnedChildren + 1 }, rebuild: rebuild);
+
+        Assert.True(decision.Terms.PinnedChildrenDiffer);
+        Assert.False(decision.Terms.Missing);
+        Assert.False(decision.Terms.PinnedRowsDiffer);
+        Assert.False(decision.Terms.BodyItemsDiffer);
+        Assert.False(decision.Terms.MenuItemsDiffer);
+        Assert.True(decision.NeedsRebuild);
+        Assert.Same(rebuild, decision.RetryAction);
     }
 
     [Fact]
-    public void The_vertical_gate_ignores_no_skew_term_when_another_one_is_clean()
+    public void Vertical_gate_reports_only_the_list_row_count_term_and_the_retry_action()
     {
-        // Every term is evaluated: a clean one must not mask a skew one.
-        // (Guards against collapsing the OR into its first operand.)
-        var mgr = NewManager(1);
-        var desired = TabStripOrder.VerticalDesired(mgr, includePinned: false);
-        var flags = new[]
-        {
-            (Action<VerticalSkewHost>)(h => h.PinnedRowsSkew = true),
-            h => h.BodyRowsSkew = true,
-            h => h.PinnedPanelSkew = true,
-        };
-        foreach (var skew in flags)
-        {
-            var host = AlignedVerticalHost(mgr);
-            skew(host);
-            Assert.Throws<InvalidOperationException>(
-                () => TabStripOrder.Repair(host, desired, trace: null, traceEnabled: false));
-        }
+        var (desired, counts) = VerticalGateFixture();
+        Action rebuild = () => { };
+
+        var decision = EvaluateVertical(
+            desired, counts with { MenuItems = counts.MenuItems + 1 }, rebuild: rebuild);
+
+        Assert.True(decision.Terms.MenuItemsDiffer);
+        Assert.False(decision.Terms.Missing);
+        Assert.False(decision.Terms.PinnedRowsDiffer);
+        Assert.False(decision.Terms.BodyItemsDiffer);
+        Assert.False(decision.Terms.PinnedChildrenDiffer);
+        Assert.True(decision.NeedsRebuild);
+        Assert.Same(rebuild, decision.RetryAction);
     }
 
     [Fact]
-    public void The_vertical_gate_repairs_in_place_once_every_term_is_clean()
+    public void Vertical_gate_clean_answer_repairs_an_out_of_order_strip_in_place()
     {
-        // A skew the rebuild repaired leaves a clean gate that then repairs
-        // order: the gate must not refuse forever once it has rebuilt.
+        // Once the gate is clean, the order pass still seats the rows: a
+        // rebuilt strip is not frozen behind the gate.
         var mgr = NewManager(2);
         var a = mgr.Tabs[0];
         var b = mgr.Tabs[1];
         var c = mgr.Tabs[2];
-        var host = AlignedVerticalHost(mgr);
-        host.Rows.Clear();
-        host.Rows.AddRange(new[] { StripRowRef.ForItem(a), StripRowRef.ForItem(c), StripRowRef.ForItem(b) });
         var desired = TabStripOrder.VerticalDesired(mgr, includePinned: false);
+        var host = new OrderHost();
+        host.Known.UnionWith(desired);
+        host.Rows.AddRange(new[] { StripRowRef.ForItem(a), StripRowRef.ForItem(c), StripRowRef.ForItem(b) });
+        var counts = new VerticalStripOrder.Counts(0, 0, 3, 0, 3);
+        var decision = EvaluateVertical(desired, counts);
 
+        Assert.False(decision.NeedsRebuild);
         var repaired = TabStripOrder.Repair(host, desired, trace: null, traceEnabled: false);
-
         Assert.Equal(1, repaired);
         Assert.Equal(desired, host.Rows);
     }
@@ -1103,10 +1066,10 @@ public sealed class TabStripEngineTests
     }
 
     [Fact]
-    public void ReconcileOrder_restores_the_outer_fence_on_a_skew_throw_even_without_rebuild_success()
+    public void ReconcileOrder_restores_the_outer_fence_after_a_skew_rebuild()
     {
-        var (_, engine, host) = NewAttached(1);
-        host.AdditionalSkewFlag = true;
+        var (mgr, engine, host) = NewAttached(1);
+        host.Rows.Add(StripRowRef.ForItem(mgr.Tabs[0])); // count skew
 
         engine.ReconcileOrder();
 
