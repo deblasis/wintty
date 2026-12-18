@@ -430,7 +430,7 @@ internal static class TestSeam
     /// </remarks>
     private static bool IsObserver(string op) =>
         op is "layout-frame" or "surface-state" or "selected-paint" or "clipboard-grants"
-            or "notification-info" or "notification-log" or "notification-control";
+            or "notification-info" or "notification-log";
 
     /// <summary>
     /// The one marshal: every command, whatever it touches, runs on the

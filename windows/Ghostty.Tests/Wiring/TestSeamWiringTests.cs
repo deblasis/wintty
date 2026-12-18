@@ -322,6 +322,22 @@ public class TestSeamWiringTests
     }
 
     /// <summary>
+    /// An observer skips the settling layout pass because it changed nothing
+    /// on screen; notification-control shows a real toast, so it is not one.
+    /// The named read-only ops stay classified as observers.
+    /// </summary>
+    [Fact]
+    public void ObserverClassification_DoesNotIncludeTheMutatingNotificationControlOp()
+    {
+        var seam = ShellSource.Load("Testing.TestSeam.cs");
+        var isObserver = seam.Method("IsObserver").ToString();
+        Assert.DoesNotContain("\"notification-control\"", isObserver);
+        Assert.Contains("\"notification-log\"", isObserver);
+        Assert.Contains("\"notification-info\"", isObserver);
+        Assert.Contains("\"clipboard-grants\"", isObserver);
+    }
+
+    /// <summary>
     /// The profiles op is the enumeration half of a per-profile sweep: a
     /// harness asks what this machine's registry resolved and opens each
     /// answer through open-profile, so "every profile" stops being a
