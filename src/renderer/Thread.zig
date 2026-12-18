@@ -1098,11 +1098,12 @@ fn TextBlink(comptime Host: type) type {
 
         /// Arm the timer when focused and the frame has a blinking row.
         /// An already-armed timer is left alone; its callback disarms itself
-        /// on the first tick where nothing blinks, without a wake.
+        /// on the first tick where nothing blinks, without a wake. Arming
+        /// leaves the phase alone: the tick flips it, so the renderer sees
+        /// the change and rebuilds the rows.
         fn sync(host: *Host) void {
             if (!host.flags.focused or !host.blinkingRows()) return;
             if (host.text_c.state() == .active) return;
-            host.flags.text_blink_visible = true;
             host.text_h.run(
                 &host.loop,
                 &host.text_c,
@@ -1767,6 +1768,10 @@ const TextBlinkTestHost = struct {
     fn startBlink(self: *@This()) void {
         self.text_h.run(&self.loop, &self.text_c, cursorBlinkInterval(), @This(), self, Blink.timerCallback);
     }
+
+    fn syncBlink(self: *@This()) void {
+        Blink.sync(self);
+    }
 };
 
 test "text blink: own timer cycles focused and stops while unfocused" {
@@ -1827,6 +1832,29 @@ test "text blink: an idle focused surface without blinking rows stops the timer"
     try h.loop.run(.once);
     try std.testing.expectEqual(@as(usize, 1), h.wakeup.notifies);
     try std.testing.expect(!h.flags.text_blink_visible);
+    try std.testing.expectEqual(xev.CompletionState.active, h.text_c.state());
+}
+
+test "text blink: arming from the hidden phase flips visible on the next tick" {
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
+
+    var h: TextBlinkTestHost = undefined;
+    try h.init();
+    defer h.deinit();
+
+    // A timer that disarmed while the phase was hidden leaves it off. New
+    // blinking text arms the timer without forcing the phase; the next tick
+    // flips it visible, wakes the renderer and re-arms.
+    h.flags.text_blink_visible = false;
+    h.blink_rows = true;
+    h.syncBlink();
+    try std.testing.expectEqual(xev.CompletionState.active, h.text_c.state());
+    try std.testing.expect(!h.flags.text_blink_visible);
+
+    h.text_c.op.timer.next = 0;
+    try h.loop.run(.once);
+    try std.testing.expectEqual(@as(usize, 1), h.wakeup.notifies);
+    try std.testing.expect(h.flags.text_blink_visible);
     try std.testing.expectEqual(xev.CompletionState.active, h.text_c.state());
 }
 
