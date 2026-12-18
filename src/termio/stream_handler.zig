@@ -40,6 +40,13 @@ const log_validate = std.log.scoped(.validate_transport);
 /// in depth against a future caller that is not the parser.
 const color_report_limit = 64 * 1024;
 
+/// The largest grid a program's XTWINOPS 8 (`CSI 8 ; rows ; cols t`) may ask
+/// for: an 8K display at a four-pixel cell, past any window a host would
+/// show. The grid is moved in the terminal before the host has answered,
+/// and a host that declines never moves it back, so the bound is what
+/// stands between one sequence and a grid of billions of cells.
+const max_window_grid = 2000;
+
 /// The formats one answer to a color query is built with. Named so that the
 /// stack buffer they are formatted into can be sized against them by the
 /// compiler rather than by an argument in a comment.
@@ -694,11 +701,13 @@ pub const StreamHandler = struct {
                 // window, move the core grid now so size reports and the
                 // terminal agree with the request before the host window
                 // completes the resize (which settles the pty). Zero keeps
-                // that dimension, per the action's contract.
+                // that dimension, per the action's contract. The grid is
+                // bounded by max_window_grid; the surface is told the
+                // request as sent, since the window is its decision.
                 if (self.vt_window_resize_allowed) {
                     try self.terminal.resize(self.alloc, .{
-                        .cols = if (value.columns > 0) value.columns else self.terminal.cols,
-                        .rows = if (value.rows > 0) value.rows else self.terminal.rows,
+                        .cols = if (value.columns > 0) @min(value.columns, max_window_grid) else self.terminal.cols,
+                        .rows = if (value.rows > 0) @min(value.rows, max_window_grid) else self.terminal.rows,
                     });
                 }
                 self.surfaceMessageWriter(.{ .resize_window = value });
@@ -5393,4 +5402,33 @@ test "XTWINOPS 8 resizes the core grid only when window resize is allowed" {
     try testing.expectEqual(@as(usize, 1), counts.resize_count);
     try testing.expectEqual(@as(u16, 22), counts.resize_rows);
     try testing.expectEqual(@as(u16, 74), counts.resize_columns);
+}
+
+test "XTWINOPS 8 clamps the core grid before the host answers" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    th.handler.vt_window_resize_allowed = true;
+
+    // A pane picks both numbers. The grid is grown here, in the terminal,
+    // before the host has said whether its window can move at all, and a
+    // host that declines (maximized, multi-tab, quick terminal) never
+    // snaps it back. So the request is bounded to what a window could
+    // show: 2000 in each dimension is an 8K display at a four-pixel cell,
+    // past any real window and far below the u16 maximum, which would ask
+    // for tens of gigabytes of cells.
+    th.feed("\x1b[8;1000;1000t");
+    try testing.expectEqual(@as(usize, 1000), th.term.rows);
+    try testing.expectEqual(@as(usize, 1000), th.term.cols);
+
+    th.feed("\x1b[8;60000;60000t");
+    try testing.expectEqual(@as(usize, 2000), th.term.rows);
+    try testing.expectEqual(@as(usize, 2000), th.term.cols);
+
+    // The surface still sees every request as sent, the clamped one
+    // included: it owns the window, and its refusal or its own clamp is
+    // its decision.
+    const counts = th.drain();
+    try testing.expectEqual(@as(usize, 2), counts.resize_count);
 }
