@@ -41,11 +41,12 @@ const log_validate = std.log.scoped(.validate_transport);
 const color_report_limit = 64 * 1024;
 
 /// The largest grid a program's XTWINOPS 8 (`CSI 8 ; rows ; cols t`) may ask
-/// for: an 8K display at a four-pixel cell, past any window a host would
-/// show. The grid is moved in the terminal before the host has answered,
-/// and a host that declines never moves it back, so the bound is what
-/// stands between one sequence and a grid of billions of cells.
-const max_window_grid = 2000;
+/// for: 500 rows and 500 columns, 250,000 cells. The grid is moved in the
+/// terminal before the host has answered, and a host that declines never
+/// moves it back, so this is what stands between one sequence and a grid of
+/// billions of cells: at 40 bytes of renderer cell data per cell, this stays
+/// around ten megabytes instead of the hundreds a 2000x2000 grid takes.
+const max_window_grid = 500;
 
 /// The formats one answer to a color query is built with. Named so that the
 /// stack buffer they are formatted into can be sized against them by the
@@ -5454,17 +5455,19 @@ test "XTWINOPS 8 clamps the core grid before the host answers" {
     // A pane picks both numbers. The grid is grown here, in the terminal,
     // before the host has said whether its window can move at all, and a
     // host that declines (maximized, multi-tab, quick terminal) never
-    // snaps it back. So the request is bounded to what a window could
-    // show: 2000 in each dimension is an 8K display at a four-pixel cell,
-    // past any real window and far below the u16 maximum, which would ask
-    // for tens of gigabytes of cells.
-    th.feed("\x1b[8;1000;1000t");
-    try testing.expectEqual(@as(usize, 1000), th.term.rows);
-    try testing.expectEqual(@as(usize, 1000), th.term.cols);
+    // snaps it back. So the request is bounded to 500 in each dimension:
+    // 250,000 cells, a few megabytes with row data, against the billions
+    // the u16 maximum asks for.
+    th.feed("\x1b[8;400;400t");
+    try testing.expectEqual(@as(usize, 400), th.term.rows);
+    try testing.expectEqual(@as(usize, 400), th.term.cols);
 
     th.feed("\x1b[8;60000;60000t");
-    try testing.expectEqual(@as(usize, 2000), th.term.rows);
-    try testing.expectEqual(@as(usize, 2000), th.term.cols);
+    try testing.expectEqual(@as(usize, 500), th.term.rows);
+    try testing.expectEqual(@as(usize, 500), th.term.cols);
+    try testing.expect(
+        @as(usize, th.term.rows) * @as(usize, th.term.cols) <= 500 * 500,
+    );
 
     // The surface still sees every request as sent, the clamped one
     // included: it owns the window, and its refusal or its own clamp is
