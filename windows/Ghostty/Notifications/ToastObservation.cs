@@ -20,6 +20,14 @@ internal readonly record struct ToastObservationSnapshot(
 /// </summary>
 internal static class ToastObservation
 {
+    /// <summary>
+    /// How many records each ledger keeps. A pane looping OSC 9 can reach the toast sink
+    /// without bound, so the ledger keeps the recent past rather than the whole flood:
+    /// the oldest record is evicted when a new one would take the count past the cap.
+    /// </summary>
+    private const int MaxEntries = 256;
+    private const int MaxProblems = 256;
+
     private static readonly object Gate = new();
     private static readonly List<ToastObservationEntry> Entries = new();
     private static readonly List<ToastObservationProblem> Problems = new();
@@ -53,6 +61,7 @@ internal static class ToastObservation
             if (_enabled)
             {
                 Entries.Add(new ToastObservationEntry(id, title ?? "", body ?? "", surfaceKey ?? ""));
+                if (Entries.Count > MaxEntries) Entries.RemoveAt(0);
             }
             return id;
         }
@@ -66,6 +75,7 @@ internal static class ToastObservation
             if (_enabled)
             {
                 Problems.Add(new ToastObservationProblem(id, reason ?? "notification failed"));
+                if (Problems.Count > MaxProblems) Problems.RemoveAt(0);
             }
             return id;
         }

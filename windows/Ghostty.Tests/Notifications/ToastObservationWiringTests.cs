@@ -77,6 +77,53 @@ public class ToastObservationWiringTests
         Assert.Contains("problem.Id > afterId", read);
     }
 
+#if TESTSEAM
+    /// <summary>
+    /// A pane looping OSC 9 can reach the toast sink without bound; the ledger of what the
+    /// sink accepted must not grow with it. The cap keeps the newest entries and evicts the
+    /// oldest, so a reader still sees the recent past and never the whole flood.
+    /// </summary>
+    [Fact]
+    public void TheRecordedToastsAreCappedAndTheOldestIsEvicted()
+    {
+        const int cap = 256;
+        var total = cap + 25;
+
+        Ghostty.Notifications.ToastObservation.Enable();
+        for (var i = 1; i <= total; i++)
+        {
+            Ghostty.Notifications.ToastObservation.RecordShown(
+                $"title-{i}", $"body-{i}", $"surface-{i}");
+        }
+
+        var snapshot = Ghostty.Notifications.ToastObservation.Read(0);
+
+        Assert.Equal(cap, snapshot.Entries.Count);
+        Assert.Equal(total - cap + 1, snapshot.Entries[0].Id);
+        Assert.Equal($"title-{total - cap + 1}", snapshot.Entries[0].Title);
+        Assert.Equal(total, snapshot.Entries[^1].Id);
+    }
+
+    [Fact]
+    public void TheRecordedFailuresAreCappedAndTheOldestIsEvicted()
+    {
+        const int cap = 256;
+        var total = cap + 25;
+
+        Ghostty.Notifications.ToastObservation.Enable();
+        for (var i = 1; i <= total; i++)
+        {
+            Ghostty.Notifications.ToastObservation.RecordFailure($"reason-{i}");
+        }
+
+        var snapshot = Ghostty.Notifications.ToastObservation.Read(0);
+
+        Assert.Equal(cap, snapshot.Problems.Count);
+        Assert.Equal(total - cap + 1, snapshot.Problems[0].Id);
+        Assert.Equal(total, snapshot.Problems[^1].Id);
+    }
+#endif
+
     private static string ReadEmbedded(string suffix)
     {
         var assembly = Assembly.GetExecutingAssembly();
