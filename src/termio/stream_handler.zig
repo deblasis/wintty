@@ -1251,6 +1251,22 @@ pub const StreamHandler = struct {
                 // the host window has not moved: ask the surface to resize
                 // the window to the same column count so the pty, the
                 // ConPTY console and CSI 18 t follow the grid. Rows stay.
+                //
+                // When the user has not allowed programs to resize the
+                // window, the grid must not move either: the surface would
+                // refuse, leaving a 132-column grid in an 80-column window
+                // that wraps every line. Mode 3 (the DECCOLM flag itself)
+                // still changes, so the program reads the mode it set.
+                if (self.terminal.modes.get(.enable_mode_3) and !self.vt_window_resize_allowed) {
+                    const grid_size = self.size.grid();
+                    self.terminal.resize(
+                        self.alloc,
+                        .{ .cols = grid_size.columns, .rows = grid_size.rows },
+                    ) catch |err| {
+                        log.err("error updating terminal size: {}", .{err});
+                    };
+                    return;
+                }
                 if (self.terminal.modes.get(.enable_mode_3)) {
                     self.surfaceMessageWriter(.{ .resize_window = .{
                         .rows = 0,
@@ -5376,6 +5392,23 @@ test "DECCOLM resizes the grid and asks the surface to follow" {
     counts = th.drain();
     try testing.expectEqual(@as(usize, 1), counts.resize_count);
     try testing.expectEqual(@as(u16, 80), counts.resize_columns);
+}
+
+test "DECCOLM with window resize refused leaves the grid at the window's width" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+    th.handler.vt_window_resize_allowed = false;
+
+    // The user kept the window size under their own control. A program's
+    // DECCOLM must not move the grid out from under the window it refused
+    // to resize: a 132-column grid in an 80-column window wraps every line
+    // and reports a size the window does not show.
+    th.feed("\x1b[?40h\x1b[?3h");
+    try testing.expectEqual(@as(usize, 80), th.term.cols);
+    const counts = th.drain();
+    try testing.expectEqual(@as(usize, 0), counts.resize_count);
 }
 
 test "XTWINOPS 8 resizes the core grid only when window resize is allowed" {
