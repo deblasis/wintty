@@ -310,6 +310,102 @@ public class TestSeamWiringTests
     }
 
     /// <summary>
+    /// The IME and surface input gates moved into their modules with the ops.
+    /// The host's mention count alone cannot see a deleted module gate, so
+    /// every gated handler is pinned where it now lives: surface-focus's
+    /// guard is first and names the opt-in, the IME Gate is the only refusal
+    /// and carries the same opt-in, exactly the six input-producing IME
+    /// handlers pass through it, the read-only IME handlers do not, the
+    /// settle tuners refuse before tuning, and CreateRegistry hands both
+    /// gating modules the host's _inputAllowed flag rather than a literal.
+    /// </summary>
+    [Fact]
+    public void MovedInputGates_StayOnEveryGatedImeAndSurfaceOp()
+    {
+        var surface = ShellSource.Load("Testing.TestSeamSurfaceOps.cs");
+        var focus = surface.Method("Focus");
+        var focusGuard = Assert.IsType<IfStatementSyntax>(focus.Body!.Statements[0]);
+        Assert.Equal("!inputAllowed", focusGuard.Condition.ToString());
+        var focusError = focusGuard.Statement.Calls("TestSeamResponse.Error").Single();
+        Assert.Equal("request.Op", focusError.Arg(0));
+        Assert.Contains("surface-focus is off", focusError.Arg(1), StringComparison.Ordinal);
+        Assert.Contains("TestSeam.InputEnvVar", focusError.Arg(1), StringComparison.Ordinal);
+        var focusLookup = focus.Calls("TestSeam.LeafTerminal").Single();
+        Assert.True(
+            focusGuard.Span.End < focusLookup.SpanStart,
+            "surface-focus's gate must run before the terminal lookup");
+
+        var ime = ShellSource.Load("Testing.TestSeamImeOps.cs");
+        var gate = ime.Method("Gate");
+        var gateConditional = Assert.IsType<ConditionalExpressionSyntax>(
+            gate.ExpressionBody!.Expression);
+        Assert.Equal("inputAllowed", gateConditional.Condition.ToString());
+        Assert.Equal("null", gateConditional.WhenTrue.ToString());
+        var gateError = Assert.IsType<InvocationExpressionSyntax>(gateConditional.WhenFalse);
+        Assert.Equal("TestSeamResponse.Error", gateError.CalleeText());
+        Assert.Equal("request.Op", gateError.Arg(0));
+        Assert.Contains("the IME input ops are off", gateError.Arg(1), StringComparison.Ordinal);
+        Assert.Contains("TestSeam.InputEnvVar", gateError.Arg(1), StringComparison.Ordinal);
+
+        var expectedFlags = new Dictionary<string, bool>
+        {
+            ["SetText"] = true,
+            ["Started"] = true,
+            ["Ended"] = true,
+            ["Commit"] = true,
+            ["Char"] = true,
+            ["Key"] = true,
+            ["Changed"] = false,
+            ["Cancel"] = false,
+            ["State"] = false,
+        };
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var call in ime.Root.Calls("RunTerminal"))
+        {
+            var handler = call.Ancestors().OfType<MethodDeclarationSyntax>().First();
+            var name = handler.Identifier.ValueText;
+            Assert.True(
+                expectedFlags.ContainsKey(name),
+                $"unexpected RunTerminal caller '{name}'");
+            var gatedArg = call.ArgumentList.Arguments.Single(a =>
+                a.NameColon?.Name.Identifier.ValueText == "gated");
+            Assert.Equal(
+                expectedFlags[name] ? "true" : "false",
+                gatedArg.Expression.ToString());
+            seen.Add(name);
+        }
+        Assert.Equal(
+            expectedFlags.Keys.OrderBy(name => name, StringComparer.Ordinal).ToArray(),
+            seen.OrderBy(name => name, StringComparer.Ordinal).ToArray());
+
+        var run = ime.Method("RunTerminal");
+        var runGate = run.Body!.Statements.OfType<IfStatementSyntax>()
+            .Single(s => s.Condition.ToString().Contains("Gate(request)", StringComparison.Ordinal));
+        Assert.Equal("gated && Gate(request) is { } gatedError", runGate.Condition.ToString());
+        var runLookup = run.Calls("TestSeam.LeafTerminal").Single();
+        Assert.True(
+            runLookup.SpanStart < runGate.SpanStart,
+            "the IME leaf lookup must still run before its input gate");
+
+        foreach (var settleName in new[] { "SettleInterval", "SettleFallback", "SettleFinalGrace" })
+        {
+            var settle = ime.Method(settleName);
+            var first = Assert.IsType<IfStatementSyntax>(settle.Body!.Statements[0]);
+            Assert.Equal("Gate(request) is { } gated", first.Condition.ToString());
+        }
+
+        var seam = ShellSource.Load("Testing.TestSeam.cs");
+        var createRegistry = seam.Method("CreateRegistry");
+        foreach (var module in new[] { "TestSeamImeOps", "TestSeamSurfaceOps" })
+        {
+            var setup = createRegistry.Calls(module + ".Register").Single();
+            Assert.Equal("registry", setup.Arg(0));
+            Assert.Equal("window", setup.Arg(1));
+            Assert.Equal("_inputAllowed", setup.Arg(2));
+        }
+    }
+
+    /// <summary>
     /// An observer skips the settling layout pass because it changed nothing
     /// on screen; notification-control shows a real toast, so it is not one.
     /// The named read-only ops stay classified as observers.
@@ -704,7 +800,7 @@ public class TestSeamWiringTests
         // `catch (COMException e) { Error(op, e.Message); }` is a different
         // identifier and would walk straight through a substring rule.
         Assert.DoesNotContain(
-            seam.Root.Calls("Error"),
+            SeamModules().SelectMany(module => module.Root.Calls("Error")),
             c => c.ArgumentList.Arguments.Count > 1
                  && c.ArgumentList.Arguments[1].Expression is MemberAccessExpressionSyntax m
                  && m.Name.Identifier.ValueText == "Message");
@@ -917,19 +1013,22 @@ public class TestSeamWiringTests
     }
 
     /// <summary>
-    /// Every seam source under Testing/ that holds ops or their host: the
-    /// host file and each op module. For sweeps whose claim is about the
-    /// whole seam rather than one file.
+    /// Every seam source under Testing/, discovered from the embedded corpus
+    /// rather than a hand-kept list: a new module is swept the day it lands.
+    /// For sweeps whose claim is about the whole seam rather than one file.
     /// </summary>
-    private static IEnumerable<ShellSource> SeamModules() => new[]
+    private static IEnumerable<ShellSource> SeamModules()
     {
-        "Testing.TestSeam.cs",
-        "Testing.TestSeamImeOps.cs",
-        "Testing.TestSeamProfileOps.cs",
-        "Testing.TestSeamDragOps.cs",
-        "Testing.TestSeamSurfaceOps.cs",
-        "Testing.TestSeamPaletteOps.cs",
-    }.Select(ShellSource.Load);
+        var tails = ShellSource.AllUnder("Ghostty.Tests.Interop.Sources.Ghostty.Testing.")
+            .Select(entry => entry.Tail)
+            .Where(tail => tail.EndsWith(".cs", StringComparison.Ordinal))
+            .Select(tail => "Testing." + tail)
+            .OrderBy(tail => tail, StringComparer.Ordinal)
+            .ToList();
+        Assert.Contains("Testing.TestSeam.cs", tails);
+        Assert.Contains("Testing.TestSeamImeOps.cs", tails);
+        return tails.Select(ShellSource.Load);
+    }
 
     /// <summary>The one method or property with this name in the file.</summary>
     private static MemberDeclarationSyntax Member(ShellSource file, string name)

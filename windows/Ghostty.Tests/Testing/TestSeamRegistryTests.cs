@@ -109,6 +109,22 @@ public class TestSeamRegistryTests
         "vstrip-resolve",
     };
 
+    /// <summary>
+    /// The read-only ops, pinned. This is the exact classification the
+    /// legacy IsObserver recognises plus surface-state, the one moved op
+    /// registered as an observer. A flip in either place fails the observer
+    /// oracle by op name.
+    /// </summary>
+    private static readonly string[] PinnedObserverOps =
+    {
+        "clipboard-grants",
+        "layout-frame",
+        "notification-info",
+        "notification-log",
+        "selected-paint",
+        "surface-state",
+    };
+
     [Fact]
     public async Task UnknownOp_ReturnsTheUnknownOpError()
     {
@@ -147,17 +163,19 @@ public class TestSeamRegistryTests
     /// The registered set must equal the pinned pre-change set exactly: no
     /// gap, no extra, no duplicate. Read from the registration call sites
     /// rather than from a built registry, because the real one is built
-    /// around a live MainWindow and cannot be constructed here. A literal
-    /// first argument is the only spelling this accepts, so an op registered
-    /// through a variable or a loop is a failure to be fixed, not a blind
-    /// spot to be tolerated.
+    /// around a live MainWindow and cannot be constructed here. Only
+    /// registrations reachable from CreateRegistry count: the host's own
+    /// calls and the module Register methods CreateRegistry actually invokes.
+    /// A literal first argument is the only spelling this accepts, so an op
+    /// registered through a variable or a loop fails loudly with file and
+    /// line instead of vanishing from the oracle.
     /// </summary>
     [Fact]
     public void EveryPreChangeOp_IsRegisteredExactlyOnce()
     {
-        var registrations = RegisteredOpNames();
+        var registrations = RegistryRegistrations();
         var actual = registrations
-            .GroupBy(name => name, StringComparer.Ordinal)
+            .GroupBy(registration => registration.Name, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
 
         var duplicates = actual
@@ -182,6 +200,96 @@ public class TestSeamRegistryTests
             + $"extra: [{string.Join(", ", extra)}]");
 
         Assert.Equal(PreChangeOps.Length, registrations.Count);
+    }
+
+    /// <summary>
+    /// Every seam module's Register method is invoked from CreateRegistry
+    /// exactly once, with the shared registry, the window, and the host's
+    /// input opt-in where the module takes one. A module whose literal
+    /// registrations still sit in its method would otherwise satisfy the
+    /// pinned-set oracle while its ops vanished from the real registry.
+    /// </summary>
+    [Fact]
+    public void EverySeamModule_IsWiredFromCreateRegistry()
+    {
+        var sources = SeamSources();
+        var host = sources.Single(source => source.Name == "Testing.TestSeam.cs");
+        var createRegistry = host.Method("CreateRegistry");
+        var modules = ModuleRegisterSites();
+        Assert.Contains(modules, module => module.TypeName == "TestSeamImeOps");
+        Assert.Contains(modules, module => module.TypeName == "TestSeamSurfaceOps");
+
+        foreach (var module in modules)
+        {
+            var calls = RegisterCallsUnder(createRegistry)
+                .Where(call => call.Expression is MemberAccessExpressionSyntax member
+                               && member.Expression is IdentifierNameSyntax receiver
+                               && receiver.Identifier.ValueText == module.TypeName)
+                .ToList();
+            Assert.True(
+                calls.Count == 1,
+                $"CreateRegistry must call {module.TypeName}.Register exactly once, found {calls.Count}");
+
+            var call = calls[0];
+            var parameters = module.Method.ParameterList.Parameters;
+            Assert.Equal(parameters.Count, call.ArgumentList.Arguments.Count);
+            for (var index = 0; index < parameters.Count; index++)
+            {
+                var parameterName = parameters[index].Identifier.ValueText;
+                var expected = parameterName switch
+                {
+                    "registry" => "registry",
+                    "window" => "window",
+                    "inputAllowed" => "_inputAllowed",
+                    _ => null,
+                };
+                Assert.True(
+                    expected is not null,
+                    $"{module.TypeName}.Register has an unrecognized parameter '{parameterName}'; "
+                    + "pin how CreateRegistry passes it before adding the module");
+                Assert.Equal(
+                    expected,
+                    call.ArgumentList.Arguments[index].Expression.ToString());
+            }
+        }
+
+        // And no module Register is called from anywhere but CreateRegistry.
+        foreach (var file in sources)
+        {
+            foreach (var call in RegisterInvocations(file))
+            {
+                if (call.Expression is not MemberAccessExpressionSyntax member
+                    || member.Expression is not IdentifierNameSyntax receiver
+                    || modules.All(module => module.TypeName != receiver.Identifier.ValueText))
+                {
+                    continue;
+                }
+                Assert.True(
+                    call.SpanStart >= createRegistry.SpanStart
+                    && call.Span.End <= createRegistry.Span.End,
+                    $"{file.Name}:{LineOf(call)}: {receiver.Identifier.ValueText}.Register "
+                    + "is called outside CreateRegistry");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The observer flags on the moved modules and the legacy IsObserver
+    /// classification are both pinned to the same baseline. An observer
+    /// skips the settle pass; flipping one flag changes timing the harness
+    /// relies on.
+    /// </summary>
+    [Fact]
+    public void RegisteredObserverFlags_MatchPinnedClassification()
+    {
+        var observers = RegistryRegistrations()
+            .Where(registration => registration.Observer)
+            .Select(registration => registration.Name)
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(
+            PinnedObserverOps.OrderBy(op => op, StringComparer.Ordinal).ToArray(),
+            observers);
     }
 
     /// <summary>
@@ -279,14 +387,34 @@ public class TestSeamRegistryTests
         // shipping build compiles from this file.
         var shipping = (Microsoft.CodeAnalysis.CSharp.Syntax.CompilationUnitSyntax)
             Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(text).GetRoot();
-        // The file is `namespace Ghostty.Testing;`, so its types sit one
-        // level down. Match on the base type so the block form and the
-        // file-scoped form are both descended into.
-        var types = shipping.Members
-            .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.BaseNamespaceDeclarationSyntax>()
-            .SelectMany(ns => ns.Members)
-            .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.TypeDeclarationSyntax>()
+        // The shipped file is one namespace holding exactly the two
+        // documented types. Anything else at namespace level -- another
+        // type, a delegate, a nested namespace -- would compile into a
+        // shipping build, so the whole surface is pinned by name.
+        var topLevel = shipping.Members
+            .Select(m => m switch
+            {
+                BaseNamespaceDeclarationSyntax ns => "namespace " + ns.Name,
+                DelegateDeclarationSyntax del => "delegate " + del.Identifier.ValueText,
+                TypeDeclarationSyntax type => "type " + type.Identifier.ValueText,
+                _ => m.Kind().ToString(),
+            })
             .ToList();
+        Assert.Equal(new[] { "namespace Ghostty.Testing" }, topLevel);
+
+        var ns = Assert.IsAssignableFrom<BaseNamespaceDeclarationSyntax>(shipping.Members[0]);
+        var shippedDeclarations = ns.Members
+            .Select(m => m switch
+            {
+                BaseNamespaceDeclarationSyntax nested => "namespace " + nested.Name,
+                DelegateDeclarationSyntax del => "delegate " + del.Identifier.ValueText,
+                TypeDeclarationSyntax type => "type " + type.Identifier.ValueText,
+                _ => m.Kind().ToString(),
+            })
+            .ToList();
+        Assert.Equal(new[] { "type TestSeam", "type TestSeamDragOutcome" }, shippedDeclarations);
+
+        var types = ns.Members.OfType<TypeDeclarationSyntax>().ToList();
         var seamClass = Assert.Single(
             types, t => t.Identifier.ValueText == "TestSeam");
         var outcomeClass = Assert.Single(
@@ -295,21 +423,41 @@ public class TestSeamRegistryTests
         var shippedMembers = seamClass.Members
             .Select(m => m switch
             {
-                Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax method => "method " + method.Identifier.ValueText,
-                Microsoft.CodeAnalysis.CSharp.Syntax.FieldDeclarationSyntax field => "field",
+                MethodDeclarationSyntax method => "method " + method.Identifier.ValueText,
+                FieldDeclarationSyntax field => "field " + string.Join(", ", field.Declaration.Variables.Select(v => v.Identifier.ValueText)),
+                PropertyDeclarationSyntax property => "property " + property.Identifier.ValueText,
+                ConstructorDeclarationSyntax _ => "constructor",
+                EventDeclarationSyntax ev => "event " + ev.Identifier.ValueText,
+                TypeDeclarationSyntax type => "type " + type.Identifier.ValueText,
                 _ => m.Kind().ToString(),
             })
             .ToList();
         Assert.Equal(new[] { "method WaitForLowPriorityAsync" }, shippedMembers);
 
         // The outcome is data the strip's walkers fill in. Its one method
-        // records a refusal on it; anything beyond that set is new behaviour
-        // shipping outside the gate, so the set is pinned exactly.
+        // records a refusal on it; anything beyond that set -- fields,
+        // properties, constructors, events, nested types included -- is new
+        // behaviour shipping outside the gate, so every member is pinned.
+        var outcomeMembers = outcomeClass.Members
+            .Select(m => m switch
+            {
+                MethodDeclarationSyntax method => "method " + method.Identifier.ValueText,
+                FieldDeclarationSyntax field => "field " + string.Join(", ", field.Declaration.Variables.Select(v => v.Identifier.ValueText)),
+                PropertyDeclarationSyntax property => "property " + property.Identifier.ValueText,
+                ConstructorDeclarationSyntax _ => "constructor",
+                EventDeclarationSyntax ev => "event " + ev.Identifier.ValueText,
+                TypeDeclarationSyntax type => "type " + type.Identifier.ValueText,
+                _ => m.Kind().ToString(),
+            })
+            .ToList();
         Assert.Equal(
-            new[] { "Fail" },
-            outcomeClass.Members
-                .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>()
-                .Select(m => m.Identifier.ValueText).ToArray());
+            new[]
+            {
+                "field Ok", "field Error", "field Landed", "field Pinned",
+                "field Armed", "field Group", "field CommitMs", "field ReleaseMs",
+                "field Order", "method Fail",
+            },
+            outcomeMembers);
     }
 
     /// <summary>
@@ -326,34 +474,250 @@ public class TestSeamRegistryTests
             .Select(t => t.ToString().Trim())
             .ToList();
 
-    /// <summary>
-    /// Every op name passed as a string literal to a Register call, across
-    /// every seam source under Testing/.
-    /// </summary>
-    private static List<string> RegisteredOpNames()
-    {
-        var registrations = new List<string>();
-        foreach (var file in ShellSource.AllFiles()
-                     .Where(f => f.Name.StartsWith("Testing.", StringComparison.Ordinal)))
-        {
-            foreach (var call in file.Root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+    private sealed record ModuleRegisterSite(
+        ShellSource Source, MethodDeclarationSyntax Method, string TypeName);
+
+    private sealed record RegistryRegistration(
+        string Name, bool Observer, string File, int Line);
+
+    /// <summary>The seam sources under Testing/, sorted by dotted name.</summary>
+    private static List<ShellSource> SeamSources() =>
+        ShellSource.AllFiles()
+            .Where(file => file.Name.StartsWith("Testing.", StringComparison.Ordinal))
+            .OrderBy(file => file.Name, StringComparer.Ordinal)
+            .ToList();
+
+    private static int LineOf(SyntaxNode node) =>
+        node.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
+
+    private static IEnumerable<InvocationExpressionSyntax> RegisterInvocations(ShellSource file) =>
+        file.Root.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Where(call => call.Expression switch
             {
-                if (call.Expression is not MemberAccessExpressionSyntax member
-                    || member.Name.Identifier.ValueText != "Register")
+                MemberAccessExpressionSyntax member => member.Name.Identifier.ValueText == "Register",
+                IdentifierNameSyntax identifier => identifier.Identifier.ValueText == "Register",
+                _ => false,
+            });
+
+    private static List<InvocationExpressionSyntax> RegisterCallsUnder(SyntaxNode scope) =>
+        scope.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Where(call => call.Expression is MemberAccessExpressionSyntax member
+                           && member.Name.Identifier.ValueText == "Register")
+            .ToList();
+
+    /// <summary>
+    /// The static Register methods of the seam's op modules: each is the
+    /// module entry point taking a TestSeamOpRegistry first.
+    /// </summary>
+    private static List<ModuleRegisterSite> ModuleRegisterSites()
+    {
+        var sites = new List<ModuleRegisterSite>();
+        foreach (var file in SeamSources())
+        {
+            foreach (var method in file.Root.DescendantNodes().OfType<MethodDeclarationSyntax>())
+            {
+                if (method.Identifier.ValueText != "Register"
+                    || !method.Modifiers.Any(modifier => modifier.IsKind(SyntaxKind.StaticKeyword))
+                    || method.ParameterList.Parameters.Count == 0
+                    || method.ParameterList.Parameters[0].Type?.ToString() != "TestSeamOpRegistry")
                 {
                     continue;
                 }
-                if (call.ArgumentList.Arguments.Count == 0
-                    || call.ArgumentList.Arguments[0].Expression
-                        is not LiteralExpressionSyntax literal
-                    || !literal.IsKind(SyntaxKind.StringLiteralExpression))
+                var owner = method.Ancestors().OfType<TypeDeclarationSyntax>().FirstOrDefault();
+                Assert.True(
+                    owner is not null,
+                    $"{file.Name}:{LineOf(method)}: a module Register method must sit inside a type");
+                sites.Add(new ModuleRegisterSite(file, method, owner!.Identifier.ValueText));
+            }
+        }
+        // Load-bearing: an empty discovery would make every wiring claim
+        // vacuously true.
+        Assert.True(
+            sites.Count >= 5,
+            $"expected at least the five seam module Register methods, found {sites.Count}");
+        Assert.Equal(
+            sites.Count,
+            sites.Select(site => site.TypeName).Distinct(StringComparer.Ordinal).Count());
+        return sites;
+    }
+
+    /// <summary>
+    /// Parse every reachable registration call. Reachable means the host's
+    /// own registry.Register calls inside CreateRegistry, plus the calls
+    /// inside each module Register method that CreateRegistry actually
+    /// invokes (once per invocation, so a duplicate module call shows up as
+    /// duplicate ops). Any registration spelled with a non-literal op name,
+    /// an unqualified call, a foreign receiver, or outside those sites fails
+    /// loudly here with its file and line. Observer flags are checked
+    /// against PinnedObserverOps as they are read.
+    /// </summary>
+    private static List<RegistryRegistration> RegistryRegistrations()
+    {
+        var sources = SeamSources();
+        var host = sources.Single(source => source.Name == "Testing.TestSeam.cs");
+        var createRegistry = host.Method("CreateRegistry");
+        var modules = ModuleRegisterSites();
+        var moduleByType = modules.ToDictionary(site => site.TypeName, StringComparer.Ordinal);
+
+        var pinnedObservers = PinnedObserverOps
+            .OrderBy(op => op, StringComparer.Ordinal)
+            .ToArray();
+        var isObserverLiterals = host.Method("IsObserver")
+            .DescendantNodes().OfType<LiteralExpressionSyntax>()
+            .Where(literal => literal.IsKind(SyntaxKind.StringLiteralExpression))
+            .Select(literal => literal.Token.ValueText)
+            .OrderBy(op => op, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(pinnedObservers, isObserverLiterals);
+
+        var legacyCalls = new List<InvocationExpressionSyntax>();
+        var moduleCalls = new List<(ModuleRegisterSite Site, InvocationExpressionSyntax Call)>();
+        var setupCallsByType = moduleByType.Keys.ToDictionary(
+            key => key, _ => new List<InvocationExpressionSyntax>(), StringComparer.Ordinal);
+
+        foreach (var file in sources)
+        {
+            foreach (var call in RegisterInvocations(file))
+            {
+                if (call.Expression is IdentifierNameSyntax)
                 {
+                    Assert.Fail(
+                        $"{file.Name}:{LineOf(call)}: unqualified Register call; "
+                        + "op registration must be registry.Register with a string literal");
+                }
+                var member = (MemberAccessExpressionSyntax)call.Expression;
+                if (member.Expression is not IdentifierNameSyntax receiver)
+                {
+                    Assert.Fail(
+                        $"{file.Name}:{LineOf(call)}: unrecognized Register receiver "
+                        + $"'{member.Expression}'; the oracle only follows registry.Register "
+                        + "and module Register calls from CreateRegistry");
                     continue;
                 }
-                registrations.Add(literal.Token.ValueText);
+                var receiverName = receiver.Identifier.ValueText;
+                if (receiverName == "registry")
+                {
+                    if (call.SpanStart >= createRegistry.SpanStart
+                        && call.Span.End <= createRegistry.Span.End)
+                    {
+                        legacyCalls.Add(call);
+                        continue;
+                    }
+                    var moduleSite = modules.FirstOrDefault(site =>
+                        call.SpanStart >= site.Method.SpanStart
+                        && call.Span.End <= site.Method.Span.End);
+                    if (moduleSite is not null)
+                    {
+                        moduleCalls.Add((moduleSite, call));
+                        continue;
+                    }
+                    Assert.Fail(
+                        $"{file.Name}:{LineOf(call)}: registry.Register call outside "
+                        + "CreateRegistry and the module Register methods");
+                }
+                if (moduleByType.TryGetValue(receiverName, out var target))
+                {
+                    if (call.SpanStart < createRegistry.SpanStart
+                        || call.Span.End > createRegistry.Span.End)
+                    {
+                        Assert.Fail(
+                            $"{file.Name}:{LineOf(call)}: {receiverName}.Register "
+                            + "is called outside CreateRegistry");
+                    }
+                    setupCallsByType[receiverName].Add(call);
+                    continue;
+                }
+                Assert.Fail(
+                    $"{file.Name}:{LineOf(call)}: unrecognized Register receiver "
+                    + $"'{receiverName}'; the seam registry only accepts registry.Register "
+                    + "or a module Register invoked from CreateRegistry");
+            }
+        }
+
+        var registrations = new List<RegistryRegistration>();
+        foreach (var call in legacyCalls)
+        {
+            registrations.Add(ParseRegistration(host, call, legacyHost: true, pinnedObservers));
+        }
+        foreach (var site in modules)
+        {
+            var invocationCount = setupCallsByType[site.TypeName].Count;
+            if (invocationCount == 0) continue; // EveryPreChangeOp reports its ops missing.
+            var calls = moduleCalls
+                .Where(entry => entry.Site.TypeName == site.TypeName)
+                .Select(entry => entry.Call)
+                .ToList();
+            for (var count = 0; count < invocationCount; count++)
+            {
+                foreach (var call in calls)
+                {
+                    registrations.Add(ParseRegistration(
+                        site.Source, call, legacyHost: false, pinnedObservers));
+                }
             }
         }
         return registrations;
+    }
+
+    private static RegistryRegistration ParseRegistration(
+        ShellSource file,
+        InvocationExpressionSyntax call,
+        bool legacyHost,
+        string[] pinnedObservers)
+    {
+        var args = call.ArgumentList.Arguments;
+        if (args.Count < 2)
+        {
+            Assert.Fail(
+                $"{file.Name}:{LineOf(call)}: Register call needs a name and an observer argument");
+            return new RegistryRegistration("", false, file.Name, LineOf(call));
+        }
+        var nameLiteral = args[0].Expression as LiteralExpressionSyntax;
+        if (nameLiteral is null || !nameLiteral.IsKind(SyntaxKind.StringLiteralExpression))
+        {
+            Assert.Fail(
+                $"{file.Name}:{LineOf(call)}: Register op name must be a string literal, "
+                + $"found '{args[0].Expression}'");
+            return new RegistryRegistration("", false, file.Name, LineOf(call));
+        }
+        var name = nameLiteral.Token.ValueText;
+        var expectedObserver = pinnedObservers.Contains(name, StringComparer.Ordinal);
+        bool actualObserver;
+        if (legacyHost)
+        {
+            if (args[1].Expression is not InvocationExpressionSyntax observerCall
+                || observerCall.CalleeText() != "IsObserver"
+                || observerCall.ArgumentList.Arguments.Count != 1
+                || observerCall.ArgumentList.Arguments[0].Expression
+                    is not LiteralExpressionSyntax observerLiteral
+                || !observerLiteral.IsKind(SyntaxKind.StringLiteralExpression)
+                || observerLiteral.Token.ValueText != name)
+            {
+                Assert.Fail(
+                    $"{file.Name}:{LineOf(call)}: legacy registration of '{name}' "
+                    + $"must pass IsObserver(\"{name}\")");
+                return new RegistryRegistration(name, false, file.Name, LineOf(call));
+            }
+            actualObserver = expectedObserver;
+        }
+        else if (args[1].Expression is LiteralExpressionSyntax boolean
+                 && (boolean.IsKind(SyntaxKind.TrueLiteralExpression)
+                     || boolean.IsKind(SyntaxKind.FalseLiteralExpression)))
+        {
+            actualObserver = boolean.IsKind(SyntaxKind.TrueLiteralExpression);
+        }
+        else
+        {
+            Assert.Fail(
+                $"{file.Name}:{LineOf(call)}: module registration of '{name}' must pass "
+                + $"a literal true/false observer flag, found '{args[1].Expression}'");
+            return new RegistryRegistration(name, false, file.Name, LineOf(call));
+        }
+        Assert.True(
+            actualObserver == expectedObserver,
+            $"{file.Name}:{LineOf(call)}: op '{name}' is registered observer={actualObserver}, "
+            + $"pinned {expectedObserver}");
+        return new RegistryRegistration(name, actualObserver, file.Name, LineOf(call));
     }
 }
 #endif
