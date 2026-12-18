@@ -616,20 +616,22 @@ public class TestSeamWiringTests
     [Fact]
     public void ThePaletteSettleWait_IsSeamOnly_AndTheDragHandoffKeepsItsOwnDoc()
     {
-        var source = ShellSource.Load("Testing.TestSeam.cs");
-        var wait = source.Method("WaitForPaletteSettledAsync");
+        // The settle wait moved with the palette ops into their own module,
+        // so it is inside the build gate by the whole-file rule that
+        // EverySeamModule_IsOneContiguousBuildGateRegion enforces on it.
+        var module = ShellSource.Load("Testing.TestSeamPaletteOps.cs");
+        var wait = module.Method("WaitForPaletteSettledAsync");
         AssertInsideTheBuildGate(
-            source.Root, wait.Span, "WaitForPaletteSettledAsync");
+            module.Root, wait.Span, "WaitForPaletteSettledAsync");
 
         // The drag handoff is the one deliberate resident outside the gate
         // (the strip's own walkers call it, so gating it would take the
-        // strip down in a build with no seam): it stays after the gated
-        // helpers and carries exactly one summary of its own.
-        var low = source.Method("WaitForLowPriorityAsync");
-        Assert.True(
-            low.Span.Start > wait.Span.End,
-            "WaitForLowPriorityAsync belongs outside the build gate, after "
-            + "the gated helpers");
+        // strip down in a build with no seam). Which methods may live there
+        // is TheSeamHost_ShipsOnlyItsTwoDocumentedResidentsAfterTheGate's
+        // claim, in TestSeamRegistryTests; here only its own doc is pinned,
+        // because a position relative to the settle wait no longer exists
+        // once the two are in different files.
+        var low = ShellSource.Load("Testing.TestSeam.cs").Method("WaitForLowPriorityAsync");
         Assert.Equal(1, low.GetLeadingTrivia().Count(t =>
             t.IsKind(SyntaxKind.SingleLineDocumentationCommentTrivia)));
     }
@@ -719,7 +721,12 @@ public class TestSeamWiringTests
         // the accept loop -- record through Diag instead, still carrying
         // Describe; a bare Diag(ex.Message) there would be the same
         // empty-message hole, just off the pipe.
-        var general = seam.Root.DescendantNodes().OfType<CatchClauseSyntax>()
+        //
+        // Swept across every seam module, not the host alone: the handlers
+        // live wherever their ops do, and a sweep that read only TestSeam.cs
+        // would report green the day a module grew a bare one.
+        var general = SeamModules()
+            .SelectMany(module => module.Root.DescendantNodes().OfType<CatchClauseSyntax>())
             .Where(c => c.Filter is null && c.Declaration?.Type.ToString() == "Exception")
             .ToList();
         // A third shape reports beside the rest of an answer: the palette
@@ -732,9 +739,15 @@ public class TestSeamWiringTests
         Assert.Equal(3, answering.Count);
         Assert.Equal(2, recording.Count);
         var inAnswer = Assert.Single(readout);
+        // Matched on the callee, receiver allowed: the readout lives in the
+        // palette module and reaches Describe as TestSeam.Describe, while a
+        // handler in the host spells it bare. What must hold in both is that
+        // the text put in the answer is Describe's, not the bare message.
         Assert.Contains(inAnswer.DescendantNodes().OfType<AssignmentExpressionSyntax>(),
             a => a.Right.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>()
-                .Any(i => i.ToString() == "Describe(ex)"));
+                .Any(i => (i.CalleeText() is "Describe" or "TestSeam.Describe")
+                          && i.ArgumentList.Arguments.Count == 1
+                          && i.ArgumentList.Arguments[0].ToString() == "ex"));
         foreach (var handler in answering)
         {
             Assert.Equal("Describe(ex)", handler.Call("Error").Arg(1));
@@ -902,6 +915,21 @@ public class TestSeamWiringTests
             Assert.DoesNotContain("#if", Member(file, member).GetLeadingTrivia().ToFullString());
         }
     }
+
+    /// <summary>
+    /// Every seam source under Testing/ that holds ops or their host: the
+    /// host file and each op module. For sweeps whose claim is about the
+    /// whole seam rather than one file.
+    /// </summary>
+    private static IEnumerable<ShellSource> SeamModules() => new[]
+    {
+        "Testing.TestSeam.cs",
+        "Testing.TestSeamImeOps.cs",
+        "Testing.TestSeamProfileOps.cs",
+        "Testing.TestSeamDragOps.cs",
+        "Testing.TestSeamSurfaceOps.cs",
+        "Testing.TestSeamPaletteOps.cs",
+    }.Select(ShellSource.Load);
 
     /// <summary>The one method or property with this name in the file.</summary>
     private static MemberDeclarationSyntax Member(ShellSource file, string name)
