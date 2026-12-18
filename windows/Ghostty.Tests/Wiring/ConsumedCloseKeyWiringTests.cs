@@ -266,11 +266,31 @@ public class ConsumedCloseKeyWiringTests
     public void HorizontalStrip_AnItemsSelectionRaisesBeforeItActivates()
     {
         var host = ShellSource.Load("Tabs.TabHost.xaml.cs");
-        // That an item's selection reaches ActivateFromSelection, and
-        // nothing else reaches the manager directly, is the strip engine's
-        // selection decision now (TabStripEngineTests:
-        // Selection_of_a_tab_activates_it_without_landing_selection).
         Assert.Equal(Signal + ".RaiseForHeldKeys", AssertRaisesFirst(host, "ActivateFromSelection"));
+        // The engine owns the selection decision; the host's only door
+        // delegates, and the activation reaches the manager through
+        // ActivateFromSelection alone.
+        var changed = host.Method("OnSelectionChanged");
+        Assert.Single(CallsTo(changed, "_engine.OnSelectionChanged"));
+        Assert.Empty(CallsTo(changed, "ActivateFromSelection"));
+        Assert.Empty(CallsTo(changed, "_manager.Activate"));
+
+        var activate = host.Method("ActivateSelectedTab");
+        var guard = Assert.IsType<IfStatementSyntax>(activate.Body!.Statements[0]);
+        Assert.Equal("TabViewControl.SelectedItem is not TabViewItem item",
+            guard.Condition.ToString());
+        Assert.IsType<ReturnStatementSyntax>(guard.Statement);
+        var loop = activate.DescendantNodes()
+            .OfType<ForEachVariableStatementSyntax>().Single();
+        Assert.Equal("_itemByModel", loop.Expression.ToString());
+        var match = loop.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "ReferenceEquals(vi, item)");
+        Assert.Contains(
+            match.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>(),
+            c => c.CalleeText() == "ActivateFromSelection" && c.Arg(0) == "model");
+        Assert.NotEmpty(match.Statement.DescendantNodesAndSelf()
+            .OfType<ReturnStatementSyntax>());
+        Assert.Empty(activate.Calls("_manager.Activate"));
     }
 
     [Fact]

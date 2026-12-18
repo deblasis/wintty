@@ -387,29 +387,80 @@ public class PinnedPanelWiringTests
     }
 
     /// <summary>
-    /// The vertical reconcile still owns the host-side work its repair
-    /// depends on: it refreshes the pinned shelf after seating rows, routes
-    /// its skew rebuild through the retry executor, and fences the MUXC list
-    /// before the repair mutates it. The skew predicate itself lives in
-    /// <c>VerticalStripOrder</c> and is tested behaviourally.
+    /// The vertical reconcile owns the host half of the skew gate: the
+    /// desired sequence excludes pinned rows, the row predicate asks the
+    /// host adapter, all five counts come from the live registries with
+    /// the projection's rendered body count (not tabs-minus-pinned), and
+    /// the rebuild callback is the host's RebuildAllItems. Its skew answer
+    /// must enter the retry executor under decision.NeedsRebuild carrying
+    /// decision.RetryAction, and the repair itself is fenced by _syncing
+    /// in a try/finally and followed by the shelf refresh.
     /// </summary>
     [Fact]
     public void ReconcileRowOrder_fences_its_repair_and_refreshes_the_shelf()
     {
         var reconcile = Strip().Method("ReconcileRowOrder");
-        Assert.Single(reconcile.Calls("UpdatePinnedShelfChrome"));
-        Assert.Single(reconcile.Calls("ReconcileRetry.Rebuild"));
 
-        // The MUXC list is fenced while the reconcile mutates it: reordering
-        // under a live selection raises SelectionChanged for a row the user
-        // did not pick, and that reaches activation.
-        var fence = reconcile.AssignsTo("_syncing")
-            .Where(a => a.Right.ToString() == "true")
-            .ToList();
-        Assert.Single(fence);
-        var repair = reconcile.Calls("TabStripOrder.Repair").Single();
-        Assert.True(fence[0].Span.Start < repair.Span.Start,
-            "the reconcile must fence MUXC selection before its first repair mutation");
+        var desired = reconcile.Call("TabStripOrder.VerticalDesired");
+        Assert.Equal("(_manager, includePinned: false)", desired.ArgumentList.ToString());
+        Assert.Empty(reconcile.Calls("TabStripProjection.GroupedRows"));
+        Assert.Empty(reconcile.Calls("TabStripProjection.Rows"));
+
+        var pinCount = reconcile.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Single(v => v.Identifier.ValueText == "pinCount");
+        Assert.Equal("_manager.PinCount", pinCount.Initializer!.Value.ToString());
+
+        var decision = reconcile.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Single(v => v.Identifier.ValueText == "decision");
+        var evaluate = decision.Initializer!.Value.AssertCallTo("VerticalStripOrder.Evaluate");
+        Assert.Equal("desired", evaluate.Arg(0));
+        var hasRow = evaluate.ArgumentList.Arguments
+            .Single(a => a.NameColon?.Name.Identifier.ValueText == "hasRow");
+        Assert.Equal("row => ((IStripOrderHost)this).HasRow(row)",
+            hasRow.Expression.ToString());
+        var counts = Assert.IsType<ObjectCreationExpressionSyntax>(evaluate.ArgumentList.Arguments
+            .Single(a => a.NameColon?.Name.Identifier.ValueText == "counts").Expression);
+        Assert.Equal("VerticalStripOrder.Counts", counts.Type.ToString());
+        var terms = counts.ArgumentList!.Arguments.ToDictionary(
+            a => a.NameColon!.Name.Identifier.ValueText,
+            a => a.Expression.ToString());
+        Assert.Equal("_pinnedRows.Count", terms["PinnedRows"]);
+        Assert.Equal("pinCount", terms["PinCount"]);
+        Assert.Equal("_items.Count", terms["BodyItems"]);
+        Assert.Equal("_pinnedPanel.Children.Count", terms["PinnedChildren"]);
+        Assert.Equal("NavView.MenuItems.Count", terms["MenuItems"]);
+        Assert.Equal("RebuildAllItems", evaluate.ArgumentList.Arguments
+            .Single(a => a.NameColon?.Name.Identifier.ValueText == "rebuildAllItems")
+            .Expression.ToString());
+
+        var gate = reconcile.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "decision.NeedsRebuild");
+        var retry = reconcile.Call("ReconcileRetry.Rebuild");
+        Assert.True(gate.Statement.Span.Contains(retry.Span),
+            "the skew rebuild must route through the retry executor under decision.NeedsRebuild");
+        Assert.Equal("\"vertical rebuild\"", retry.Arg(0));
+        Assert.Equal("decision.RetryAction!", retry.Arg(1));
+        Assert.Equal("SyncSelectionFromManager", retry.Arg(2));
+
+        var repair = reconcile.Call("TabStripOrder.Repair");
+        Assert.Equal("(this, desired, trace: null, traceEnabled: false)",
+            repair.ArgumentList.ToString());
+        var fenceTry = repair.Ancestors().OfType<TryStatementSyntax>().Single();
+        var syncing = reconcile.AssignsTo("_syncing").ToList();
+        Assert.Equal(2, syncing.Count);
+        var armed = syncing.Single(a => a.Right.ToString() == "true");
+        var disarmed = syncing.Single(a => a.Right.ToString() == "false");
+        Assert.True(
+            armed.SpanStart < fenceTry.SpanStart
+                && fenceTry.Block.Span.Contains(repair.Span)
+                && fenceTry.Finally is not null
+                && fenceTry.Finally.Block.Span.Contains(disarmed.Span)
+                && disarmed.SpanStart > repair.Span.End,
+            "the repair must run inside _syncing = true / finally _syncing = false");
+
+        var shelf = reconcile.Call("UpdatePinnedShelfChrome");
+        Assert.True(shelf.SpanStart > repair.Span.End,
+            "the pinned shelf must refresh after the repair seats rows");
     }
 
     /// <summary>

@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Xunit;
 
@@ -328,5 +330,472 @@ public class TabHorizontalMotionWiringTests
         var field = Assert.IsType<IfStatementSyntax>(finish.Body!.Statements.First());
         Assert.Equal("_lift is not { } lift", field.Condition.ToString());
         Assert.Single(finish.AssignsTo("_lift"));
+    }
+
+    /// <summary>
+    /// The host's half of the drag lifecycle: the begin bundle hands the
+    /// gesture to the engine as well as hiding the seam and starting the
+    /// lift, and both exits reach the one shared landing. The landing ends
+    /// the drag first and binds each engine step to its own host action by
+    /// argument name -- an omitted EndDrag leaves the drag live (selection
+    /// stood down, field unmeasured, cover hidden) with every engine unit
+    /// test still passing, and swapped callbacks land selection before the
+    /// order pass.
+    /// </summary>
+    [Fact]
+    public void The_engine_owns_the_drag_lifecycle_and_the_host_binds_every_exit_step()
+    {
+        var host = Host();
+
+        var begin = host.Method("BeginHorizontalDragVisual");
+        var beginDrag = begin.Call("_engine.BeginDrag");
+        var seam = begin.Calls("SelectedTabSeamChanged?.Invoke").Single();
+        var lift = begin.Calls("StartLift").Single();
+        Assert.Equal("0", seam.Arg(0));
+        Assert.Equal("0", seam.Arg(1));
+        Assert.Equal("null", seam.Arg(2));
+        Assert.True(
+            beginDrag.SpanStart < seam.SpanStart && beginDrag.SpanStart < lift.SpanStart,
+            "the engine must own the live drag before the visual begin bundle runs");
+
+        // The constructor is the one subscription that arms the pointer
+        // lifecycle; without it the engine owns drags that never begin.
+        var ctor = host.Root.DescendantNodes().OfType<ConstructorDeclarationSyntax>()
+            .Single(c => c.Identifier.ValueText == "TabHost");
+        Assert.Single(ctor.Calls("HookStripDragInput"));
+
+        // A drop and a cancel share the one landing.
+        Assert.Single(host.Method("FinishHorizontalDrag").Calls("SettleDragExit"));
+        Assert.Single(host.Method("CancelHorizontalDrag").Calls("SettleDragExit"));
+
+        var settle = host.Method("SettleDragExit");
+        var steps = settle.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Single(v => v.Identifier.ValueText == "steps");
+        var end = steps.Initializer!.Value.AssertCallTo("_engine.EndDrag");
+        var run = settle.Call("_engine.RunDragExit");
+        Assert.True(
+            end.SpanStart < run.SpanStart,
+            "EndDrag must run before RunDragExit consumes its steps");
+        Assert.Equal("steps", run.Arg(0));
+
+        var named = run.ArgumentList.Arguments.Skip(1).ToList();
+        Assert.Equal(
+            new[] { "restartLabel", "sweepPinZone", "reconcileOrder", "landSelection", "settleLift" },
+            named.Select(a => a.NameColon?.Name.Identifier.ValueText).ToArray());
+        var bound = named.ToDictionary(
+            a => a.NameColon!.Name.Identifier.ValueText,
+            a => a.Expression.ToString());
+        Assert.Equal("() => ApplyLabelPhase(_labelRules.DragEnded())", bound["restartLabel"]);
+        Assert.Equal("() => ApplyPinZoneChrome()", bound["sweepPinZone"]);
+        Assert.Equal("() => _engine.ReconcileOrder()", bound["reconcileOrder"]);
+        Assert.Equal("() => SelectActive()", bound["landSelection"]);
+        Assert.Equal("() => SettleLift()", bound["settleLift"]);
+    }
+
+    [Fact]
+    public void A_sub_threshold_release_is_a_click_the_engine_leaves_alone()
+    {
+        var released = Host().Method("OnStripPointerReleased");
+        var statements = released.Body!.Statements;
+
+        var guard = Assert.IsType<IfStatementSyntax>(statements[0]);
+        Assert.Equal("_horizontalDrag is not { } drag", guard.Condition.ToString());
+        Assert.IsType<ReturnStatementSyntax>(guard.Statement);
+        Assert.True(
+            statements[1] is ExpressionStatementSyntax
+            {
+                Expression: AssignmentExpressionSyntax
+                {
+                    Left: IdentifierNameSyntax { Identifier.ValueText: "_horizontalDrag" },
+                    Right: LiteralExpressionSyntax { Token.ValueText: "null" }
+                }
+            },
+            "the handler must disarm before any pass runs: a re-entrant release "
+            + "must not finish the same drag twice.");
+
+        var gate = Assert.IsType<IfStatementSyntax>(statements[2]);
+        Assert.Equal("drag.Machine.Phase != TabDragPhase.Dragging",
+            gate.Condition.ToString());
+        var arm = Assert.IsType<BlockSyntax>(gate.Statement);
+        Assert.Equal(
+            new[] { "ClearJoinDwell", "drag.Machine.Cancel" },
+            arm.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                .Select(c => c.CalleeText()).OrderBy(s => s, StringComparer.Ordinal).ToArray());
+        Assert.Equal(3, arm.Statements.Count);
+        Assert.True(
+            arm.Statements.Last() is ReturnStatementSyntax { Expression: null },
+            "the sub-threshold arm must return: the finish pass is for drags that began.");
+    }
+
+    [Fact]
+    public void A_crossing_dispatches_and_refusals_stop_the_tick()
+    {
+        var host = Host();
+        var commit = host.Method("CommitHorizontalCrossing");
+        var dispatch = Assert.IsType<ConditionalExpressionSyntax>(
+            commit.ExpressionBody!.Expression);
+        Assert.Equal("drag.Group is { } group", dispatch.Condition.ToString());
+        var chip = Assert.IsType<InvocationExpressionSyntax>(dispatch.WhenTrue);
+        Assert.Equal("CommitGroupCrossing", chip.CalleeText());
+        Assert.Equal("(drag, group, crossing)", chip.ArgumentList.ToString());
+        var tab = Assert.IsType<InvocationExpressionSyntax>(dispatch.WhenFalse);
+        Assert.Equal("CommitTabCrossing", tab.CalleeText());
+        Assert.Equal("(drag, crossing)", tab.ArgumentList.ToString());
+
+        var moved = host.Method("OnStripPointerMoved");
+        var loop = moved.DescendantNodes().OfType<WhileStatementSyntax>().Single();
+        Assert.Contains(
+            "if (!CommitHorizontalCrossing(drag, crossing)) break;",
+            loop.Statement.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_tab_crossing_classifies_the_pin_boundary_before_the_move()
+    {
+        var commit = Host().Method("CommitTabCrossing");
+
+        var classify = commit.Call("TabPinBoundary.Classify");
+        Assert.True(
+            classify.Arg(0) == "drag.Tab!.IsPinned"
+                && classify.Arg(1) == "_manager.PinCount"
+                && classify.Arg(2) == "_manager.Tabs.Count"
+                && classify.Arg(3) == "managerTo",
+            "the boundary must be classified from the machine's manager target");
+        var setPinned = commit.Call("_manager.SetPinned");
+        var move = commit.Call("_manager.Move");
+        Assert.True(
+            classify.SpanStart < setPinned.SpanStart && setPinned.SpanStart < move.SpanStart,
+            "pin before moving: Move clamps into the row's current zone");
+
+        var nowIndexCall = commit.Calls("TabStripProjection.DragSlots")
+            .Single(c => c.SpanStart > move.Span.End);
+        var actual = commit.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Single(v => v.Identifier.ValueText == "actual");
+        Assert.Equal("_manager.IndexOf(drag.Tab)", actual.Initializer!.Value.ToString());
+        var actualSlot = commit.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Single(v => v.Identifier.ValueText == "actualSlot");
+        var slotCall = actualSlot.Initializer!.Value.AssertCallTo("nowIndex.IndexOf");
+        Assert.Equal("actual", slotCall.Arg(0));
+        Assert.True(
+            actual.SpanStart > nowIndexCall.SpanStart,
+            "the truth is read back after the move, from the fresh pairing");
+        Assert.Equal("nowIndex.IndexOf(actual)", actualSlot.Initializer!.Value.ToString());
+
+        var vanish = commit.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "actualSlot < 0");
+        Assert.Contains(
+            vanish.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>(),
+            c => c.CalleeText() == "CancelHorizontalDrag" && c.Arg(0) == "\"closed\"");
+        Assert.NotEmpty(vanish.Statement.DescendantNodesAndSelf()
+            .OfType<ReturnStatementSyntax>());
+
+        var clamp = commit.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "actual != managerTo");
+        Assert.Contains(
+            clamp.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>(),
+            c => c.CalleeText() == "drag.Machine.UpdateIndex" && c.Arg(0) == "actualSlot");
+        Assert.True(
+            clamp.SpanStart > actualSlot.SpanStart,
+            "the read-back must follow the move and drives the refusal");
+    }
+
+    [Fact]
+    public void A_chip_crossing_maps_through_the_unit_formulas_and_reads_the_truth_back()
+    {
+        var commit = Host().Method("CommitGroupCrossing");
+
+        var down = commit.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Single(c => c.CalleeText() == "TabGroupDragUnits.TargetAfter");
+        Assert.Equal("(units, units[dragged], pivot)", down.ArgumentList.ToString());
+        var up = commit.Call("TabGroupDragUnits.TargetBefore");
+        Assert.Equal("(units, pivot)", up.ArgumentList.ToString());
+        var direction = commit.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Single(v => v.Identifier.ValueText == "down");
+        Assert.Equal("pivot > dragged", direction.Initializer!.Value.ToString());
+        var chosen = commit.DescendantNodes().OfType<ConditionalExpressionSyntax>()
+            .Single(c => c.Condition.ToString() == "down");
+        Assert.Contains("TargetAfter(units, units[dragged], pivot)",
+            chosen.WhenTrue.ToString(), StringComparison.Ordinal);
+        Assert.Contains("TargetBefore(units, pivot)",
+            chosen.WhenFalse.ToString(), StringComparison.Ordinal);
+
+        var groupCommit = commit.Call("_manager.MoveGroup");
+        var nowUnits = commit.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Single(v => v.Identifier.ValueText == "nowUnits");
+        Assert.True(nowUnits.SpanStart > groupCommit.Span.End,
+            "the truth is read back from a fresh unit build after MoveGroup");
+
+        var groupVanish = commit.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "now < 0");
+        Assert.Contains(
+            groupVanish.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>(),
+            c => c.CalleeText() == "CancelHorizontalDrag" && c.Arg(0) == "\"closed\"");
+
+        var readBack = commit.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "nowUnits[now].First != target");
+        Assert.True(
+            readBack.SpanStart > groupCommit.Span.End && readBack.Statement
+                .DescendantNodes().OfType<InvocationExpressionSyntax>()
+                .Any(c => c.CalleeText() == "drag.Machine.UpdateIndex" && c.Arg(0) == "now"),
+            "a clamped run rewinds to its actual unit and refuses the tick");
+        Assert.Empty(commit.Calls("_manager.Move"));
+    }
+
+    [Fact]
+    public void A_drop_on_a_chip_joins_through_the_projector_and_only_by_geometry()
+    {
+        var fork = Host().Method("ResolveDropAtChip");
+
+        Assert.Empty(fork.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Where(c => c.CalleeText().EndsWith("TabItems.IndexOf", StringComparison.Ordinal)));
+        var visible = fork.Call("TabStripProjection.VisibleGroupAt");
+        Assert.Equal("_manager", visible.Arg(0));
+        Assert.Equal("slot", visible.Arg(1));
+        var geometry = fork.Call("DropPointIn");
+        Assert.Equal("chip.Item", geometry.Arg(0));
+
+        var join = fork.Call("_manager.JoinGroup");
+        Assert.True(
+            join.Ancestors().OfType<IfStatementSyntax>().Any(a =>
+                a.Condition.ToString().Contains("Contains(_lastDropPosition)",
+                    StringComparison.Ordinal)),
+            "the join must be gated on the pointer landing inside the chip's bounds");
+        Assert.Single(fork.Calls("TabChipDrop.MemberTargetBefore"));
+        Assert.Single(fork.Calls("TabChipDrop.MemberTargetAfter"));
+        var beside = fork.Call("_manager.Move");
+        Assert.True(beside.SpanStart > join.SpanStart,
+            "the positioning move is the fork's second arm, after the join");
+    }
+
+    [Fact]
+    public void The_engine_hooks_the_pointer_without_capture_and_owns_the_drop_point()
+    {
+        var src = Host();
+        var hook = src.Method("HookStripDragInput");
+        var finish = src.Method("FinishHorizontalDrag");
+
+        Assert.Equal(5, hook.Calls("HostRoot.AddHandler").Count());
+        Assert.All(
+            hook.Calls("HostRoot.AddHandler"),
+            c => Assert.True(
+                c.Arg(1).StartsWith("new PointerEventHandler", StringComparison.Ordinal)
+                && c.Arg(2) == "true",
+                "every pointer hook must carry handledEventsToo: true"));
+        Assert.Empty(src.Root.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Where(c => c.CalleeText().EndsWith("CapturePointer", StringComparison.Ordinal)));
+
+        var record = finish.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+            .First(a => a.Left is IdentifierNameSyntax id
+                        && id.Identifier.ValueText == "_lastDropPosition");
+        Assert.True(
+            record.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                .Any(c => c.CalleeText().EndsWith("GetCurrentPoint", StringComparison.Ordinal)),
+            "the recorded point must come from the release event's position.");
+
+        var xaml = ReadEmbedded("Tabs.TabHost.xaml");
+        Assert.Contains("CanReorderTabs=\"False\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("CanDragTabs=\"False\"", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("TabStripDragOver", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("TabStripDrop", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("TabDragStarting", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("TabDragCompleted", xaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_chip_press_arms_the_unit_space_machine()
+    {
+        var host = Host();
+        var pressed = host.Method("OnStripPointerPressed");
+        var armChip = host.Method("ArmChipDrag");
+
+        var route = pressed.DescendantNodes().OfType<ConditionalExpressionSyntax>()
+            .Single(c => c.Condition.ToString() == "item.Tag is TabGroup group");
+        var arm = Assert.IsType<InvocationExpressionSyntax>(route.WhenTrue);
+        Assert.Equal("ArmChipDrag", arm.CalleeText());
+        Assert.Equal("(group, item, pressX)", arm.ArgumentList.ToString());
+        Assert.Equal("ArmTabDrag",
+            Assert.IsType<InvocationExpressionSyntax>(route.WhenFalse).CalleeText());
+
+        Assert.Single(armChip.Calls("TabGroupDragUnits.Build"));
+        var identity = armChip.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Single(c => c.CalleeText() == "ReferenceEquals");
+        Assert.Equal("(units[i].Group, group)", identity.ArgumentList.ToString());
+        Assert.Single(armChip.Calls("BuildSession"));
+
+        var rep = host.Method("UnitRepresentative");
+        var chipTry = rep.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Single(c => c.CalleeText() == "_chipByGroup.TryGetValue");
+        var chipGate = chipTry.Ancestors().OfType<IfStatementSyntax>()
+            .First(i => i.Condition.ToString().StartsWith(
+                "_chipByGroup.TryGetValue", StringComparison.Ordinal));
+        var memberLoop = rep.DescendantNodes().OfType<ForEachStatementSyntax>()
+            .Single(f => f.Expression.ToString() == "_manager.MembersOf(group)");
+        var rendered = memberLoop.Statement.DescendantNodes()
+            .OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString().Contains(
+                "TabViewControl.TabItems.IndexOf(item) >= 0", StringComparison.Ordinal));
+        Assert.True(chipGate.SpanStart < memberLoop.SpanStart,
+            "the chip must speak before the member walk");
+        Assert.Contains("TabViewControl.TabItems.IndexOf(item) >= 0",
+            rendered.Condition.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_body_and_chip_sessions_carry_their_subject_and_the_release_forwards_the_chips_slot()
+    {
+        var src = Host();
+
+        var tabBuild = src.Method("ArmTabDrag").Call("BuildSession");
+        Assert.Equal("dragged", tabBuild.Arg(0));
+        Assert.Equal("null", tabBuild.Arg(1));
+        Assert.Equal("item", tabBuild.Arg(2));
+        Assert.Equal("pressX", tabBuild.Arg(3));
+
+        var chipBuild = src.Method("ArmChipDrag").Call("BuildSession");
+        Assert.Equal("null", chipBuild.Arg(0));
+        Assert.Equal("group", chipBuild.Arg(1));
+        Assert.Equal("chip", chipBuild.Arg(2));
+        Assert.Equal("pressX", chipBuild.Arg(3));
+
+        var finish = src.Method("FinishHorizontalDrag");
+        var chipSlot = finish.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Single(v => v.Identifier.ValueText == "chipSlot");
+        var fork = finish.Call("ResolveDropAtChip");
+        Assert.True(
+            chipSlot.SpanStart < fork.SpanStart
+                && fork.Arg(0) == "drag.Item" && fork.Arg(1) == "chipSlot",
+            "the join fork must resolve the released-on chip's slot");
+    }
+
+    /// <summary>
+    /// The chip swap's host halves and the rebuild's held-row snapshot: the
+    /// mint hides the run's rendered members from TabItems, the retire
+    /// re-adds only the missing ones and fades them under the engine's
+    /// swap-fade argument. The engine passes the flag and the host must
+    /// spend it -- a no-op hide leaves presence skew, and a dropped fade
+    /// snaps every restored member in.
+    /// </summary>
+    [Fact]
+    public void The_chip_swap_host_halves_hide_and_restore_the_run_with_the_swap_fade()
+    {
+        var src = Host();
+
+        var hide = src.Method("HideRunMembers");
+        var members = hide.Call("_manager.MembersOf");
+        Assert.Equal("group", members.Arg(0));
+        Assert.Single(hide.Calls("_itemByModel.TryGetValue"));
+        var remove = hide.Call("TabViewControl.TabItems.Remove");
+        Assert.Equal("item", remove.Arg(0));
+        Assert.True(
+            remove.Ancestors().OfType<IfStatementSyntax>().Any(i =>
+                i.Condition.ToString().Contains("_itemByModel.TryGetValue(member, out var item)",
+                    StringComparison.Ordinal)),
+            "the hide removes the run's member items through the model map and nothing else");
+
+        var restore = src.Method("RestoreRunMembers");
+        var add = restore.Call("TabViewControl.TabItems.Add");
+        Assert.Equal("item", add.Arg(0));
+        Assert.True(
+            add.Ancestors().OfType<IfStatementSyntax>().Any(i =>
+                i.Condition.ToString().Contains(
+                    "_itemByModel.TryGetValue(member, out var item)", StringComparison.Ordinal)
+                && i.Condition.ToString().Contains(
+                    "!TabViewControl.TabItems.Contains(item)", StringComparison.Ordinal)),
+            "the restore re-adds only a member the strip does not already hold");
+        var fade = restore.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "fade");
+        Assert.True(
+            fade.SpanStart > add.Span.End
+                && fade.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                    .Any(c => c.CalleeText() == "FadeInAppearing" && c.Arg(0) == "item"),
+            "the restore fades each re-entering row only under the fade parameter");
+
+        // The adapter forwards both group swaps and the fade argument
+        // unchanged; a hard-coded false restores presence without the
+        // swap's appear-hand.
+        var hideAdapter = src.Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+            .Single(m => m.Identifier.ValueText == "HideChipRunMembers");
+        var hideCall = hideAdapter.ExpressionBody!.Expression.AssertCallTo("HideRunMembers");
+        Assert.Equal("group", hideCall.Arg(0));
+        var restoreAdapter = src.Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+            .Single(m => m.Identifier.ValueText == "RestoreChipRunMembers");
+        var restoreCall = restoreAdapter.ExpressionBody!.Expression.AssertCallTo("RestoreRunMembers");
+        Assert.Equal("group", restoreCall.Arg(0));
+        Assert.Equal("fade", restoreCall.Arg(1));
+
+        // ReAddTabElement is the rebuild's re-entry door: add the held
+        // item, fade it only when the fade argument asks.
+        var reAdd = src.Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+            .Single(m => m.Identifier.ValueText == "ReAddTabElement");
+        var missing = reAdd.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "!_itemByModel.TryGetValue(tab, out var item)");
+        Assert.IsType<ReturnStatementSyntax>(missing.Statement);
+        var readd = reAdd.Call("TabViewControl.TabItems.Add");
+        Assert.Equal("item", readd.Arg(0));
+        var readdFade = reAdd.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "fade");
+        Assert.True(
+            readdFade.SpanStart > readd.Span.End
+                && readdFade.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                    .Any(c => c.CalleeText() == "FadeInAppearing" && c.Arg(0) == "item"),
+            "ReAddTabElement fades the row only under its fade parameter");
+
+        // SnapshotHeldRows classifies what TabItems actually holds from the
+        // live tags, so the rebuild's fade excludes rows that stayed put.
+        var snapshot = src.Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+            .Single(m => m.Identifier.ValueText == "SnapshotHeldRows");
+        var loop = snapshot.DescendantNodes().OfType<ForEachStatementSyntax>().Single();
+        Assert.Equal("TabViewControl.TabItems", loop.Expression.ToString());
+        var chip = snapshot.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "item.Tag is TabGroup chip");
+        Assert.Contains(
+            chip.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>(),
+            c => c.CalleeText() == "held.Add" && c.Arg(0) == "StripRowRef.ForChip(chip)");
+        var tab = snapshot.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "item.Tag is TabModel tab");
+        Assert.Contains(
+            tab.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>(),
+            c => c.CalleeText() == "held.Add" && c.Arg(0) == "StripRowRef.ForItem(tab)");
+    }
+
+    [Fact]
+    public void TabHost_keeps_the_retired_events_unwired_in_code_and_markup()
+    {
+        Assert.Empty(Subscribers("TabDroppedOutside"));
+        Assert.False(
+            ReadEmbedded("Tabs.TabHost.xaml").Contains("TabDroppedOutside", StringComparison.Ordinal),
+            "TabHost.xaml wires TabDroppedOutside; the drag bridge must not grow a detach path.");
+
+        Assert.Empty(Subscribers("TabItemsChanged"));
+        var ctor = Host().Root.DescendantNodes().OfType<ConstructorDeclarationSyntax>()
+            .Single(c => c.Identifier.ValueText == "TabHost");
+        Assert.True(
+            ctor.ToString().Contains("TabItemsChanged", StringComparison.Ordinal),
+            "the decision to leave TabItemsChanged unwired must stay recorded in the constructor.");
+        Assert.False(
+            ReadEmbedded("Tabs.TabHost.xaml").Contains("TabItemsChanged", StringComparison.Ordinal),
+            "TabHost.xaml wires TabItemsChanged; the code-behind census cannot see a XAML attribute.");
+    }
+
+    private static List<string> Subscribers(string eventName)
+    {
+        var found = new List<string>();
+        foreach (var (resource, root) in ShellSource.AllShellSources())
+            if (root.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+                    .Any(a => a.OperatorToken.IsKind(SyntaxKind.PlusEqualsToken)
+                              && a.Left.ToString().EndsWith(eventName, StringComparison.Ordinal)))
+                found.Add(resource);
+        return found;
+    }
+
+    private static string ReadEmbedded(string suffix)
+    {
+        var asm = System.Reflection.Assembly.GetExecutingAssembly();
+        var name = asm.GetManifestResourceNames()
+            .Single(n => n.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+        using var stream = asm.GetManifestResourceStream(name);
+        Assert.NotNull(stream);
+        using var reader = new System.IO.StreamReader(stream!);
+        return reader.ReadToEnd();
     }
 }

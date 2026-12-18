@@ -254,6 +254,65 @@ public sealed class TabRunLabelWiringTests
             "RefreshRunRails re-runs the per-item chrome pass over the run's members.");
     }
 
+    /// <summary>
+    /// The engine's group hooks follow the host's lifetime and the group
+    /// INPC ride goes through the engine: the constructor subscribes the
+    /// engine's event to the host handler, Loaded attaches the manager
+    /// group hooks and Unloaded detaches them, a collapse reconciles chip
+    /// presence before order, a title/colour change takes the in-place
+    /// refresh only, both arms fall through to the bridge pass, and
+    /// RefreshSeam delegates its whole re-derivation to the engine.
+    /// </summary>
+    [Fact]
+    public void Engine_group_hooks_follow_the_host_lifetime_and_the_inpc_ride_reconciles_in_order()
+    {
+        var tabHost = ShellSource.Load(TabHostSource);
+        var ctor = tabHost.Root.DescendantNodes().OfType<ConstructorDeclarationSyntax>()
+            .Single(c => c.Identifier.ValueText == "TabHost");
+        var subscription = ctor.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+            .Single(a => a.Left.ToString() == "_engine.GroupPropertyChanged"
+                         && a.OperatorToken.Text == "+=");
+        Assert.Equal("OnGroupPropertyChanged", subscription.Right.ToString());
+
+        var loaded = ctor.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+            .Single(a => a.Left.ToString() == "Loaded" && a.OperatorToken.Text == "+=");
+        var hookGroups = loaded.Right.Calls("_engine.HookGroups").Single();
+        var loadedBridge = loaded.Right.Calls("QueueBridgeUpdate").Single();
+        Assert.True(hookGroups.SpanStart < loadedBridge.SpanStart,
+            "Loaded must re-hook groups before the bridge pass");
+
+        var unloaded = ctor.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+            .Single(a => a.Left.ToString() == "Unloaded" && a.OperatorToken.Text == "+=");
+        var unhook = unloaded.Right.Calls("_engine.UnhookAllGroups").Single();
+        var teardown = unloaded.Right.Calls("FinishLift").Single();
+        Assert.Equal("\"teardown\"", teardown.Arg(0));
+        Assert.True(teardown.SpanStart < unhook.SpanStart,
+            "Unloaded must finish the lift before detaching the group hooks");
+
+        var changed = tabHost.Method("OnGroupPropertyChanged");
+        var collapse = changed.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "e.PropertyName == nameof(TabGroup.IsCollapsed)");
+        var chips = collapse.Statement.Calls("_engine.ReconcileChips").Single();
+        var order = collapse.Statement.Calls("_engine.ReconcileOrder").Single();
+        Assert.True(chips.SpanStart < order.SpanStart,
+            "a collapse must reconcile chip presence before the order pass");
+        Assert.NotNull(collapse.Else);
+        Assert.Single(collapse.Else!.Statement.Calls("RefreshChip"));
+        Assert.Single(collapse.Else!.Statement.Calls("RefreshRunRails"));
+        Assert.Empty(collapse.Else!.Statement.Calls("_engine.ReconcileChips"));
+        Assert.Empty(collapse.Else!.Statement.Calls("_engine.ReconcileOrder"));
+        var bridge = changed.Calls("QueueBridgeUpdate").Single();
+        Assert.True(bridge.SpanStart > collapse.Span.End && !collapse.Else!.Span.Contains(bridge.Span),
+            "both group-change arms must fall through to the bridge pass");
+
+        var seam = tabHost.Method("RefreshSeam");
+        var refreshEngine = seam.Call("_engine.RefreshSeam");
+        var seamBridge = seam.Call("QueueBridgeUpdate");
+        Assert.True(refreshEngine.SpanStart < seamBridge.SpanStart,
+            "RefreshSeam delegates the presence/order/selection pass to the engine first");
+        Assert.Single(seam.Calls("ArmBridgeRetry"));
+    }
+
     [Fact]
     public void The_label_show_reads_the_run_from_identity_maps()
     {

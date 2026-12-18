@@ -505,13 +505,21 @@ public sealed class TabGroupFieldWiringTests
     {
         var pass = ShellSource.Load(HorizontalStrip).Method("UpdateGroupFieldTerminals");
 
-        // The pass opens by leaving, not hiding: its first statement is an
-        // unbraced early return, so nothing below it -- no projection walk,
+        // The pass opens by leaving, not hiding: its first statement is the
+        // engine's negated answer, so nothing below it -- no projection walk,
         // no TransformToVisual sweep -- runs on the strength of that return.
-        // WHETHER it returns is the engine's decision, tested in
-        // TabStripEngineTests.The_group_field_is_measured_only_while_no_drag_is_live.
+        // The polarity is load-bearing: the inverted condition measures only
+        // mid-drag and hides every bar at rest.
         var guard = Assert.IsType<IfStatementSyntax>(pass.Body!.Statements[0]);
+        var condition = Assert.IsType<PrefixUnaryExpressionSyntax>(guard.Condition);
+        Assert.True(condition.IsKind(SyntaxKind.LogicalNotExpression));
+        condition.Operand.AssertCallTo("_engine.ShouldMeasureGroupField");
         Assert.IsType<ReturnStatementSyntax>(guard.Statement);
+        var rows = pass.Call("TabStripProjection.HorizontalRows");
+        var transform = pass.CallsEndingWith("TransformToVisual").First();
+        Assert.True(
+            guard.SpanStart < rows.SpanStart && guard.SpanStart < transform.SpanStart,
+            "the suppression guard must precede the projection walk and geometry sweep");
         Assert.DoesNotContain(
             guard.DescendantNodes().OfType<AssignmentExpressionSyntax>(),
             a => a.Left.ToString().EndsWith("Visibility", StringComparison.Ordinal));
