@@ -12,6 +12,11 @@
     stand-in roots, the shot cases stop at hwnd 0, and Add-Result writes into
     the test's own $script:Results list.
 #>
+param(
+    # The fuzz suite passes this to every manifest harness; these unit tests
+    # launch nothing and ignore it.
+    [string]$ExePath = ''
+)
 $ErrorActionPreference = 'Stop'
 
 $script:fails = 0
@@ -46,7 +51,7 @@ Add-Type -AssemblyName UIAutomationTypes
 
 $expectedUi = @(
     'Get-UiaRoot', 'Find-Name', 'Find-ById', 'Wait-Name', 'Wait-UiaById',
-    'Get-ListItemAncestor', 'Invoke-El', 'ConvertTo-ShotSlug', 'Shot', 'Shot-Pid',
+    'Get-ListItemAncestor', 'Invoke-El', 'ConvertTo-ShotSlug', 'Get-ShotHwnd64', 'Shot', 'Shot-Pid',
     'Save-Shot', 'Get-WindowShot', 'Format-Rgb', 'Format-RgbCsv',
     'Invoke-Chord', 'Open-Palette', 'Set-PaletteFilter', 'Invoke-PaletteRow', 'Invoke-PaletteCommand',
     'Get-WinUiWindows', 'Find-NameOnPid'
@@ -151,7 +156,15 @@ Assert-Throws { Invoke-El $null 'missing control' } '*HARVEST_MISS: no UIA eleme
 
 $OutDir = Join-Path ([System.IO.Path]::GetTempPath()) ('harness-helpers-' + [guid]::NewGuid().ToString('N'))
 Assert-True ($null -eq (Shot 0 'missing-rect')) 'Shot returns silently for a missing rect'
-Assert-True ($null -eq (Shot ([pscustomobject]@{ Hwnd64 = 0 }) 'missing-rect')) 'Shot accepts a seam session target'
+Assert-True ($null -eq (Shot ([pscustomobject]@{ Hwnd64 = 0 }) 'missing-rect')) 'Shot accepts a pscustomobject seam session target'
+# Start-SeamSession returns a Hashtable, so a session target has Hwnd64 as a
+# key rather than a PSObject property. Pass the real shape.
+$seamSession = @{
+    Hwnd64 = [int64]0
+    Proc = [pscustomobject]@{ HasExited = $false; ExitCode = 0 }
+}
+Assert-True ($null -eq (Shot $seamSession 'missing-rect-hashtable')) 'Shot accepts the hashtable seam session Start-SeamSession returns'
+Assert-Throws { Shot $seamSession 'missing-rect-hashtable' -ThrowOnMiss } '*HARVEST_MISS: degenerate rect for missing-rect-hashtable*' 'Shot -ThrowOnMiss reports the missing rect for a hashtable session instead of a cast error'
 Assert-Throws { Shot 0 'missing-rect' -ThrowOnMiss } '*HARVEST_MISS: degenerate rect for missing-rect*' 'Shot -ThrowOnMiss reports a missing rect'
 
 # Save-Shot takes an already-captured bitmap or an hwnd, and picks its folder
@@ -163,11 +176,17 @@ try {
     Assert-True ($savedPath -eq (Join-Path $OutDir 'shots\shot-object.png') -and (Test-Path -LiteralPath $savedPath)) 'Save-Shot saves a shot object under shots/'
     $flatPath = Save-Shot $shotObject 'shot-flat' -Flat -PassThru
     Assert-True ($flatPath -eq (Join-Path $OutDir 'shot-flat.png') -and (Test-Path -LiteralPath $flatPath)) 'Save-Shot -Flat saves directly under the out dir'
+    $hashtableShot = @{ Bmp = $bmp }
+    $hashtableSavedPath = Save-Shot $hashtableShot 'hashtable-shot' -Flat -PassThru
+    Assert-True ($hashtableSavedPath -eq (Join-Path $OutDir 'hashtable-shot.png') -and (Test-Path -LiteralPath $hashtableSavedPath)) 'Save-Shot accepts a hashtable shot object carrying Bmp'
 }
 finally { $bmp.Dispose() }
 Assert-True ($null -eq (Save-Shot $null 'nothing')) 'Save-Shot ignores a null target'
 Assert-True ($null -eq (Save-Shot 0 'missing-rect')) 'Save-Shot returns silently for a missing rect'
+Assert-True ($null -eq (Save-Shot ([pscustomobject]@{ Hwnd64 = 0 }) 'missing-rect')) 'Save-Shot accepts a pscustomobject seam session target'
+Assert-True ($null -eq (Save-Shot $seamSession 'missing-rect-hashtable')) 'Save-Shot accepts the hashtable seam session target'
 Assert-Throws { Save-Shot 0 'missing-rect' -ThrowOnMiss } '*HARVEST_MISS: degenerate rect for missing-rect*' 'Save-Shot -ThrowOnMiss reports a missing rect'
+Assert-Throws { Save-Shot $seamSession 'missing-rect-hashtable' -ThrowOnMiss } '*HARVEST_MISS: degenerate rect for missing-rect-hashtable*' 'Save-Shot -ThrowOnMiss reports the missing rect for a hashtable session instead of a cast error'
 Assert-Throws { Get-WindowShot 0 } '*HARVEST_MISS: degenerate window rect*' 'Get-WindowShot reports a missing rect'
 Assert-Throws { Get-WindowShot 0 -MissMessage 'HARVEST_MISS: the window has no usable rect' } '*the window has no usable rect*' 'Get-WindowShot takes the miss message the caller used'
 
@@ -434,14 +453,49 @@ function Get-MissingLibFindings([string]$File, [string]$LibName) {
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($File, [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0) { return @("$([System.IO.Path]::GetFileName($File)): parse error") }
-    $wanted = "lib/$LibName"
+    $pattern = "(?i)(?:^|[\\/'\s])lib[\\/]" + [regex]::Escape($LibName) + "(?:$|[\\/'\s\)])"
     foreach ($cmd in @($ast.FindAll({
                 param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
                     $n.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot
             }, $true))) {
-        if ($cmd.Extent.Text -like "*$wanted*") { return @() }
+        if ($cmd.Extent.Text -notmatch $pattern) { continue }
+        # Only a load-time dot-source counts: walking up must reach this file's
+        # root ScriptBlockAst through pipelines and its named block alone. A
+        # dot-source inside a function, scriptblock, conditional, loop or try
+        # has another ancestor and is refused.
+        $parent = $cmd.Parent
+        $topLevel = $true
+        while ($null -ne $parent -and -not [object]::ReferenceEquals($parent, $ast)) {
+            $isNamedBlock = $parent -is [System.Management.Automation.Language.NamedBlockAst]
+            if ($parent -isnot [System.Management.Automation.Language.PipelineAst] -and -not $isNamedBlock) {
+                $topLevel = $false; break
+            }
+            if ($isNamedBlock -and -not [object]::ReferenceEquals($parent.Parent, $ast)) {
+                $topLevel = $false; break
+            }
+            $parent = $parent.Parent
+        }
+        if ($topLevel -and [object]::ReferenceEquals($parent, $ast)) { return @() }
     }
-    return @("$([System.IO.Path]::GetFileName($File)) does not dot-source $wanted")
+    return @("$([System.IO.Path]::GetFileName($File)) does not dot-source lib/$LibName at top level")
+}
+
+# The scripts a library guard must cover are the ones that actually load it:
+# a top-level dot-source of that exact library, excluding the guard test itself.
+function Get-LibConsumerFiles {
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$LibName,
+        [string[]]$ExcludeNames = @()
+    )
+    $hits = [System.Collections.Generic.List[string]]::new()
+    foreach ($f in @(Get-ChildItem -LiteralPath $Root -Filter '*.ps1' -File | Sort-Object Name)) {
+        if ($ExcludeNames -contains $f.Name) { continue }
+        if (@(Get-MissingLibFindings -File $f.FullName -LibName $LibName).Count -eq 0) {
+            $hits.Add($f.FullName)
+        }
+    }
+    return $hits.ToArray()
 }
 
 $script:migratedUi = @(
@@ -493,7 +547,13 @@ $script:libraryNames = @{
 }
 foreach ($lib in 'harness-ui.ps1', 'harness-results.ps1') {
     $members = if ($lib -eq 'harness-ui.ps1') { $script:migratedUi } else { $script:migratedResults }
-    $paths = @($members | ForEach-Object { Join-Path $PSScriptRoot $_ })
+    $expectedNames = @($members | Sort-Object)
+    $discoveredPaths = @(Get-LibConsumerFiles -Root $PSScriptRoot -LibName $lib -ExcludeNames @('HarnessHelpers.Tests.ps1'))
+    $discoveredNames = @($discoveredPaths | ForEach-Object { [System.IO.Path]::GetFileName($_) } | Sort-Object)
+    $mismatch = @(Compare-Object -ReferenceObject $expectedNames -DifferenceObject $discoveredNames)
+    $mismatchText = @($mismatch | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ', '
+    Assert-True ($mismatch.Count -eq 0) ("guarded scripts for lib/$lib match the consumers that dot-source it: " + $mismatchText)
+    $paths = @((@($members | ForEach-Object { Join-Path $PSScriptRoot $_ }) + $discoveredPaths) | Select-Object -Unique)
     $dups = @(Get-DuplicateHelperFindings -Files $paths -SharedNames $script:libraryNames[$lib])
     Assert-True ($dups.Count -eq 0) ("scripts loading $lib define none of its helpers again: " + ($dups -join '; '))
     foreach ($path in $paths) {
@@ -569,6 +629,26 @@ try {
     $plantedPalette = @(Get-DuplicateHelperFindings -Files @($dirtyPaletteFixture) -SharedNames $script:sharedNames)
     Assert-True ($plantedPalette.Count -eq 2 -and @($plantedPalette | Where-Object { $_ -like '*defines shared helper Format-Rgb*' }).Count -eq 1 -and @($plantedPalette | Where-Object { $_ -like '*defines shared helper Invoke-PaletteCommand*' }).Count -eq 1) 'duplicate guard catches planted palette and colour helpers'
     Assert-True (@(Get-MissingLibFindings -File $dirtyFixture -LibName 'harness-results.ps1').Count -eq 1) 'lib guard catches a missing dot-source'
+    $nestedLibFixture = Join-Path $fixtureRoot 'nested-lib.ps1'
+    [System.IO.File]::WriteAllText($nestedLibFixture, "function Never { . (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1') }`n")
+    $nestedLibFindings = @(Get-MissingLibFindings -File $nestedLibFixture -LibName 'harness-ui.ps1')
+    Assert-True ($nestedLibFindings.Count -eq 1 -and $nestedLibFindings[0] -like '*does not dot-source lib/harness-ui.ps1 at top level*') 'lib guard refuses a dot-source nested in a never-called function'
+    $deadBranchLibFixture = Join-Path $fixtureRoot 'dead-branch-lib.ps1'
+    [System.IO.File]::WriteAllText($deadBranchLibFixture, "if (`$false) { . (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1') }`n")
+    Assert-True (@(Get-MissingLibFindings -File $deadBranchLibFixture -LibName 'harness-ui.ps1').Count -eq 1) 'lib guard refuses a dot-source inside a dead branch'
+    $wrongLibFixture = Join-Path $fixtureRoot 'wrong-lib.ps1'
+    [System.IO.File]::WriteAllText($wrongLibFixture, ". (Join-Path `$PSScriptRoot 'lib/other-harness-ui.ps1')`n")
+    Assert-True (@(Get-MissingLibFindings -File $wrongLibFixture -LibName 'harness-ui.ps1').Count -eq 1) 'lib guard requires the exact library file name'
+    $newConsumerRoot = Join-Path $fixtureRoot 'new-consumer'
+    New-Item -ItemType Directory -Force -Path $newConsumerRoot | Out-Null
+    $newConsumerFixture = Join-Path $newConsumerRoot 'new-consumer.ps1'
+    [System.IO.File]::WriteAllText($newConsumerFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nfunction Shot { 1 }`n")
+    $discoveredFixtures = @(Get-LibConsumerFiles -Root $newConsumerRoot -LibName 'harness-ui.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1'))
+    Assert-True ($discoveredFixtures.Count -eq 1 -and [System.IO.Path]::GetFileName($discoveredFixtures[0]) -eq 'new-consumer.ps1') 'consumer discovery finds a newly added harness that dot-sources the library'
+    $newConsumerFindings = @(Get-DuplicateHelperFindings -Files $discoveredFixtures -SharedNames $script:sharedNames)
+    Assert-True ($newConsumerFindings.Count -eq 1 -and $newConsumerFindings[0] -like 'new-consumer.ps1:*defines shared helper Shot*') 'full guard catches a planted duplicate in an unlisted new consumer'
+    $listMismatch = @(Compare-Object @('clean.ps1') @($discoveredFixtures | ForEach-Object { [System.IO.Path]::GetFileName($_) }))
+    Assert-True ($listMismatch.Count -gt 0) 'guarded-list comparison reports a consumer the list does not name'
     $plantedNew = @(Get-DuplicateHelperFindings -Files @($dirtyNewFixture) -SharedNames $script:sharedNames)
     Assert-True ($plantedNew.Count -eq 3 -and @($plantedNew | Where-Object { $_ -like '*defines shared helper Get-WinUiWindows*' }).Count -eq 1 -and @($plantedNew | Where-Object { $_ -like '*defines shared helper Find-NameOnPid*' }).Count -eq 1 -and @($plantedNew | Where-Object { $_ -like '*defines shared helper Invoke-SeamScenario*' }).Count -eq 1) 'duplicate guard catches planted enumerator and scenario-wrapper helpers'
     Assert-True (@(Get-ShotPidDesktopScopeFindings -File $goodScopeFixture).Count -eq 0) 'desktop-scope guard accepts -DesktopScope Current'

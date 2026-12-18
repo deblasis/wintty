@@ -101,6 +101,21 @@ function Format-RgbCsv($Color) {
     return ('{0},{1},{2}' -f $r, $g, $b)
 }
 
+# A shot target is either a numeric hwnd or a seam session carrying Hwnd64.
+# Start-SeamSession returns a Hashtable holding Hwnd64 as a key; some callers
+# pass a pscustomobject with it as a property. Both spellings resolve here.
+function Get-ShotHwnd64($Target) {
+    if ($null -eq $Target) { return [int64]0 }
+    if ($Target -is [ValueType] -or $Target -is [string]) { return [int64]$Target }
+    if ($Target -is [System.Collections.IDictionary]) {
+        if ($Target.Contains('Hwnd64')) { return [int64]$Target['Hwnd64'] }
+        return [int64]$Target
+    }
+    $hwnd = $Target.PSObject.Properties['Hwnd64']
+    if ($null -ne $hwnd) { return [int64]$hwnd.Value }
+    return [int64]$Target
+}
+
 # $Target is either an hwnd (int64/uint32/...) or a seam session carrying
 # Hwnd64. A missing rect returns silently unless -ThrowOnMiss asks for the
 # loud HARVEST_MISS the pixel oracles use.
@@ -116,9 +131,7 @@ function Shot {
         [switch]$Flat,
         [switch]$AssertClear
     )
-    $hwnd64 = if ($Target -is [ValueType]) { [int64]$Target }
-              elseif ($null -ne $Target -and $null -ne $Target.PSObject.Properties['Hwnd64']) { [int64]$Target.Hwnd64 }
-              else { [int64]$Target }
+    $hwnd64 = Get-ShotHwnd64 $Target
     $rc = [SeamWin]::RectOf($hwnd64)
     if ($null -eq $rc) {
         if ($ThrowOnMiss) { throw "HARVEST_MISS: degenerate rect for $Name" }
@@ -159,15 +172,19 @@ function Save-Shot {
         [switch]$PassThru
     )
     if ($null -eq $Target) { return }
-    if ($Target -isnot [ValueType] -and
-        $null -eq $Target.PSObject.Properties['Hwnd64'] -and
-        $null -ne $Target.PSObject.Properties['Bmp']) {
+    $isDictionary = $Target -is [System.Collections.IDictionary]
+    $hasHwnd = if ($isDictionary) { $Target.Contains('Hwnd64') }
+               else { $null -ne $Target.PSObject.Properties['Hwnd64'] }
+    $hasBmp = if ($isDictionary) { $Target.Contains('Bmp') }
+              else { $null -ne $Target.PSObject.Properties['Bmp'] }
+    if ($Target -isnot [ValueType] -and -not $hasHwnd -and $hasBmp) {
+        $bmp = if ($isDictionary) { $Target['Bmp'] } else { $Target.Bmp }
         $path = if ($Flat) { Join-Path $OutDir "$Name.png" } else { Join-Path $OutDir "shots\$Name.png" }
         $dir = Split-Path -Parent $path
         if ($dir -and -not (Test-Path -LiteralPath $dir)) {
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
         }
-        $Target.Bmp.Save($path)
+        $bmp.Save($path)
         if ($PassThru) { return $path }
         return
     }
