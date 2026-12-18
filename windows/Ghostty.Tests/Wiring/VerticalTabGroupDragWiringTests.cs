@@ -432,25 +432,6 @@ public class VerticalTabGroupDragWiringTests
         Assert.Equal("(item, batch)", parked.Right.ToString());
     }
 
-    /// <summary>
-    /// The order pass's drift check must expect what the projection
-    /// RENDERS. The old formula (tabs minus pinned) predates chip'd
-    /// collapses: the rebuild correctly removes a hidden member's row,
-    /// dropping the count below the formula, so every pass re-detected
-    /// drift and re-ran RebuildAllItems -- a dispatcher-looped rebuild
-    /// that spun the UI thread and ballooned the working set.
-    /// </summary>
-    [Fact]
-    public void The_order_drift_check_counts_what_the_projection_renders()
-    {
-        var strip = Strip();
-        var order = strip.Method("ReconcileRowOrder");
-        var gate = order.DescendantNodes().OfType<IfStatementSyntax>()
-            .Single(i => i.Condition.ToString().Contains("_items.Count !=", StringComparison.Ordinal));
-        Assert.Contains("_items.Count != shown.Count", gate.Condition.ToString(), StringComparison.Ordinal);
-        Assert.DoesNotContain("_manager.Tabs.Count - pinCount", gate.Condition.ToString(), StringComparison.Ordinal);
-    }
-
     // --- The capture-less engine (iv): the host refuses CapturePointer
     // for every gesture -- human hand 5/5 holder=none -- so the vertical
     // runs on hover-routed events exactly like the horizontal. ---
@@ -526,30 +507,6 @@ public class VerticalTabGroupDragWiringTests
         Assert.NotNull(stream);
         using var reader = new System.IO.StreamReader(stream);
         return reader.ReadToEnd();
-    }
-
-    /// <summary>
-    /// The drift gate's rebuild is the last resort, and its worst failure
-    /// mode was landing inside MUXC's still-open container realization
-    /// (the state spans frames with virtualized hosts). The gate must
-    /// hand the rebuild to the retry executor -- which yields off the
-    /// foreign frame and re-queues -- instead of running it bare on
-    /// whatever frame the drift was detected on.
-    /// </summary>
-    [Fact]
-    public void The_drift_gate_defers_its_rebuild_off_the_foreign_frame()
-    {
-        var order = Strip().Method("ReconcileRowOrder");
-        var gate = order.DescendantNodes().OfType<IfStatementSyntax>()
-            .Single(i => i.Condition.ToString().Contains("_items.Count != shown.Count", StringComparison.Ordinal));
-        var retry = gate.DescendantNodes().OfType<InvocationExpressionSyntax>()
-            .Single(c => c.CalleeText() == "ReconcileRetry.Rebuild");
-        Assert.True(
-            gate.SpanStart < retry.Span.Start,
-            "The drift gate must route its rebuild through the retry: a bare "
-            + "rebuild lands on whatever frame detected the drift, and that "
-            + "frame can be MUXC's own container realization.");
-        Assert.Equal("RebuildAllItems", retry.Arg(1));
     }
 
     /// <summary>

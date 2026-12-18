@@ -506,13 +506,14 @@ public sealed class TabGroupFieldWiringTests
         var pass = ShellSource.Load(HorizontalStrip).Method("UpdateGroupFieldTerminals");
 
         // The pass opens by leaving, not hiding: its first statement is an
-        // early return, so nothing below it -- no projection walk, no
-        // TransformToVisual sweep -- runs on the strength of that return.
+        // unbraced early return, so nothing below it -- no projection walk,
+        // no TransformToVisual sweep -- runs on the strength of that return.
         // WHETHER it returns is the engine's decision, tested in
         // TabStripEngineTests.The_group_field_is_measured_only_while_no_drag_is_live.
-        Assert.IsType<ReturnStatementSyntax>(pass.Body!.Statements[0]);
+        var guard = Assert.IsType<IfStatementSyntax>(pass.Body!.Statements[0]);
+        Assert.IsType<ReturnStatementSyntax>(guard.Statement);
         Assert.DoesNotContain(
-            pass.Body.Statements[0].DescendantNodes().OfType<AssignmentExpressionSyntax>(),
+            guard.DescendantNodes().OfType<AssignmentExpressionSyntax>(),
             a => a.Left.ToString().EndsWith("Visibility", StringComparison.Ordinal));
     }
 

@@ -3333,9 +3333,9 @@ internal sealed partial class TabHost : UserControl, ITabHost, ITabStripSyncHost
             TabDragTrace.Line($"COMMIT drop at chip slot={chipSlot}");
             ResolveDropAtChip(drag.Item, chipSlot);
         }
-        SettleDragExit();
         // The bridge re-places itself from the settled strip's slots.
         QueueBridgeUpdate();
+        SettleDragExit();
     }
 
     /// <summary>
@@ -3353,10 +3353,10 @@ internal sealed partial class TabHost : UserControl, ITabHost, ITabStripSyncHost
         _engine.RunDragExit(
             steps,
             restartLabel: () => ApplyLabelPhase(_labelRules.DragEnded()),
-            sweepPinZone: ApplyPinZoneChrome,
-            reconcileOrder: _engine.ReconcileOrder,
-            landSelection: SelectActive,
-            settleLift: SettleLift);
+            sweepPinZone: () => ApplyPinZoneChrome(),
+            reconcileOrder: () => _engine.ReconcileOrder(),
+            landSelection: () => SelectActive(),
+            settleLift: () => SettleLift());
     }
 
     private void CancelHorizontalDrag(string reason)

@@ -387,49 +387,18 @@ public class PinnedPanelWiringTests
     }
 
     /// <summary>
-    /// Membership comes from the collection events, order from the
-    /// projection: with pinned rows outside MenuItems, a manager index
-    /// counts slots the list does not hold, so the event index can no
-    /// longer be the order authority for the body. The reconcile applies
-    /// the projection to both containers, repairs membership skew with a
-    /// rebuild, fences the MUXC list it reorders, and refreshes the shelf.
-    /// Group headers join the projection's output: the desired sequence and
-    /// the visible set are one GroupedRows pass.
+    /// The vertical reconcile still owns the host-side work its repair
+    /// depends on: it refreshes the pinned shelf after seating rows, routes
+    /// its skew rebuild through the retry executor, and fences the MUXC list
+    /// before the repair mutates it. The skew predicate itself lives in
+    /// <c>VerticalStripOrder</c> and is tested behaviourally.
     /// </summary>
     [Fact]
-    public void Order_ComesFromTheProjection_AndSkewRebuilds()
+    public void ReconcileRowOrder_fences_its_repair_and_refreshes_the_shelf()
     {
         var reconcile = Strip().Method("ReconcileRowOrder");
-
-        // One consult, and it is the group-aware walk: a header projected
-        // but not rendered, or a hidden member the strip still shows, is
-        // exactly the drift this walk exists to catch.
-        Assert.Single(reconcile.Calls("TabStripProjection.GroupedRows"));
-        Assert.Empty(reconcile.Calls("TabStripProjection.Rows"));
         Assert.Single(reconcile.Calls("UpdatePinnedShelfChrome"));
-        // The drift gate's rebuild routes through the retry executor (the
-        // attempt is RebuildAllItems, pinned by the vertical drag's own
-        // fact) -- a bare rebuild lands on MUXC's frames and wedges.
         Assert.Single(reconcile.Calls("ReconcileRetry.Rebuild"));
-
-        // Skew is checked against BOTH registries, plus the rows the
-        // projection named but the strip holds no element for -- counts can
-        // agree while a row is missing on both sides, and only the walk's
-        // miss flag sees that. The body-row expectation is the
-        // projection's rendered count (shown.Count), NOT tabs-minus-pinned:
-        // a chip'd run hides members on purpose, and a formula that counts
-        // them would disagree with the rebuild's own output every pass
-        // forever. Dropping any of these passes a drifted container
-        // straight into an indexer miss or a wrong order.
-        var skew = reconcile.DescendantNodes().OfType<IfStatementSyntax>()
-            .Single(i => i.DescendantNodes().OfType<InvocationExpressionSyntax>()
-                             .Any(c => c.CalleeText() == "ReconcileRetry.Rebuild"));
-        var condition = skew.Condition.ToString();
-        Assert.Contains("missing", condition);
-        Assert.Contains("_pinnedRows.Count != pinCount", condition);
-        Assert.Contains("_items.Count != shown.Count", condition);
-        Assert.Contains("_pinnedPanel.Children.Count != pinCount", condition);
-        Assert.Contains("NavView.MenuItems.Count != desired.Count", condition);
 
         // The MUXC list is fenced while the reconcile mutates it: reordering
         // under a live selection raises SelectionChanged for a row the user
@@ -438,9 +407,9 @@ public class PinnedPanelWiringTests
             .Where(a => a.Right.ToString() == "true")
             .ToList();
         Assert.Single(fence);
-        var firstInsert = reconcile.Calls("items.Insert").Single();
-        Assert.True(fence[0].Span.Start < firstInsert.Span.Start,
-            "the reconcile must fence MUXC selection before its first list insert");
+        var repair = reconcile.Calls("TabStripOrder.Repair").Single();
+        Assert.True(fence[0].Span.Start < repair.Span.Start,
+            "the reconcile must fence MUXC selection before its first repair mutation");
     }
 
     /// <summary>

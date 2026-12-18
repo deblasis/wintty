@@ -93,9 +93,10 @@ public class TabHorizontalMotionWiringTests
 
         var finish = host.Method("FinishHorizontalDrag");
         var bridge = finish.Calls("QueueBridgeUpdate").Single();
-        var settleCall = finish.Calls("SettleLift").Single();
+        var settleCall = finish.Calls("SettleDragExit").Single();
         Assert.True(bridge.Span.Start < settleCall.Span.Start,
             "the settle is decoration and stands last in the drag finish");
+        Assert.Single(host.Method("SettleDragExit").Calls("SettleLift"));
     }
 
     /// <summary>

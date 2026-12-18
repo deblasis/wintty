@@ -48,9 +48,11 @@ public sealed class TabRunLabelWiringTests
         // hover may show it again. Without this the next ordinary hide
         // would still read the drag's cut.
         var dragEnd = ShellSource.Load(TabHostSource).Method("FinishHorizontalDrag");
+        var settle = ShellSource.Load(TabHostSource).Method("SettleDragExit");
+        Assert.Single(dragEnd.Calls("SettleDragExit"));
         Assert.True(
-            dragEnd.InvocationWithArgument("_labelRules.DragEnded") is not null,
-            "FinishHorizontalDrag must end the label's drag state.");
+            settle.InvocationWithArgument("_labelRules.DragEnded") is not null,
+            "the shared drag exit must end the label's drag state.");
 
         // The cross-host half: the vertical strip raises its drag-live
         // moment, and the window closes the horizontal label with it --
