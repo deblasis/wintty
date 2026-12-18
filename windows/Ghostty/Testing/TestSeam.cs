@@ -998,14 +998,25 @@ internal static class TestSeam
 
             case "clipboard-answer":
             {
-                // Arms ONE grant that answers the next OSC 52 clipboard-read prompt with Allow
-                // (never remember), so an unattended run can observe the reply a person would
-                // have allowed. A grant decides a security prompt, so it sits behind the input
-                // opt-in like the other ops that act on a live shell. The grant is consumed by
-                // the first prompt it answers and never touches the configured default.
+                // Arms ONE grant that answers the next OSC 52 clipboard-read prompt from the
+                // named tab/leaf with Allow (never remember), so an unattended run can observe
+                // the reply a person would have allowed. A grant decides a security prompt, so
+                // it sits behind the input opt-in like the other ops that act on a live shell.
+                // It is scoped to that surface and lapses after a minute: a read from another
+                // pane, or one arriving once the harness has moved on, is prompted as usual. The
+                // grant never touches the configured default.
                 if (!_inputAllowed)
                     return Error(op, $"clipboard-answer is off; set {InputEnvVar}=1 to arm it");
-                Ghostty.Core.Clipboard.SeamClipboardGrant.Current.Arm();
+                var index = ArgInt(args, "index", manager.IndexOf(manager.ActiveTab));
+                var tab = TabAt(manager, index);
+                if (tab is null) return Error(op, $"no tab at index {index}");
+                var host = (Panes.PaneHost)tab.PaneHost;
+                var terminal = host.TestSeamLeafTerminal(ArgInt(args, "leaf", -1))
+                    ?? host.ActiveLeaf.Terminal();
+                if (terminal.SurfaceHandle == IntPtr.Zero)
+                    return Error(op, $"tab {index} has no live surface");
+                Ghostty.Core.Clipboard.SeamClipboardGrant.Current.Arm(
+                    terminal.SurfaceHandle, TimeSpan.FromSeconds(60));
                 return Json(json =>
                 {
                     json.WriteStartObject();

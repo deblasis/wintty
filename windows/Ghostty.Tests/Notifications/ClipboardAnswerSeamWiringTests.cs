@@ -34,7 +34,8 @@ public class ClipboardAnswerSeamWiringTests
         Assert.Contains("InputEnvVar", first.Statement.ToString());
 
         var text = op.ToString();
-        Assert.Contains("SeamClipboardGrant.Current.Arm()", text);
+        Assert.Contains("SeamClipboardGrant.Current.Arm(", text);
+        Assert.Contains("SurfaceHandle", text);
     }
 
     [Fact]
@@ -118,7 +119,7 @@ public class ClipboardAnswerSeamWiringTests
             };
             var name = declared.FirstOrDefault() ?? member.ToString();
             var seamOnly = name is "Arm" or "Disarm" or "IsArmed" or "Grants" or "TryTakePending" or "Answer"
-                or "_pending" or "_grants";
+                or "_pending" or "_grants" or "_pendingSurface" or "_expiresAt";
             var passThrough = name is "Current" or "Install" or "ConfirmAsync" or "SeamClipboardGrant" or "_inner";
             Assert.True(seamOnly || passThrough, $"SeamClipboardGrant.{name} is neither known seam-only nor known pass-through; sort it into one");
 

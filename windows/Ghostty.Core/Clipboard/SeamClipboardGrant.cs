@@ -56,26 +56,49 @@ public sealed class SeamClipboardGrant : IClipboardConfirmer
 #if TESTSEAM
     private int _pending;
     private int _grants;
+    private long _pendingSurface;
+    private long _expiresAt;
 
-    /// <summary>True when an armed grant is waiting to answer the next OSC 52 read prompt.</summary>
-    public bool IsArmed => Volatile.Read(ref _pending) > 0;
+    /// <summary>True when an armed grant is waiting, for its surface, before its lifetime lapses.</summary>
+    public bool IsArmed =>
+        Volatile.Read(ref _pending) > 0 && Environment.TickCount64 < Volatile.Read(ref _expiresAt);
 
     /// <summary>How many prompts this grant has answered.</summary>
     public int Grants => Volatile.Read(ref _grants);
 
-    /// <summary>Arm one grant. Arming twice before it is taken still leaves exactly one.</summary>
-    public void Arm() => Volatile.Write(ref _pending, 1);
+    /// <summary>
+    /// Arm one grant for the next OSC 52 read prompt from <paramref name="originSurface"/>, good
+    /// until <paramref name="lifetime"/> elapses. Arming again replaces any pending grant.
+    /// </summary>
+    public void Arm(IntPtr originSurface, TimeSpan lifetime)
+    {
+        if (originSurface == IntPtr.Zero)
+            throw new ArgumentException("a grant must name the surface it answers for", nameof(originSurface));
+        // Deadline and surface before the pending flag: a consumer that sees the flag must not
+        // read a deadline or surface left over from an earlier arm.
+        Volatile.Write(ref _expiresAt, Environment.TickCount64 + (long)lifetime.TotalMilliseconds);
+        Volatile.Write(ref _pendingSurface, originSurface.ToInt64());
+        Volatile.Write(ref _pending, 1);
+    }
 
     /// <summary>Release an unconsumed grant. A grant already taken stays counted.</summary>
     public void Disarm() => Volatile.Write(ref _pending, 0);
 
     /// <summary>
-    /// Take the grant for <paramref name="request"/> when one is pending and the request is the
-    /// one kind a grant may answer. True only for the caller that actually consumed it.
+    /// Take the grant for <paramref name="request"/> when one is pending for its surface and the
+    /// request is the one kind a grant may answer. True only for the caller that consumed it.
     /// </summary>
-    public bool TryTakePending(ClipboardConfirmRequest request)
+    public bool TryTakePending(ClipboardConfirmRequest request, IntPtr originSurface)
     {
         if (request != ClipboardConfirmRequest.Osc52Read) return false;
+        if (Volatile.Read(ref _pending) == 0) return false;
+        if (originSurface.ToInt64() != Volatile.Read(ref _pendingSurface)) return false;
+        if (Environment.TickCount64 >= Volatile.Read(ref _expiresAt))
+        {
+            // A lapsed grant is gone, not left waiting for a later read from the same surface.
+            Interlocked.Exchange(ref _pending, 0);
+            return false;
+        }
         // Exchange rather than a read-then-clear: two prompts racing for one grant must not both take it.
         if (Interlocked.Exchange(ref _pending, 0) == 0) return false;
         Interlocked.Increment(ref _grants);
@@ -97,7 +120,7 @@ public sealed class SeamClipboardGrant : IClipboardConfirmer
         IntPtr originSurface)
     {
 #if TESTSEAM
-        if (TryTakePending(request)) return new ValueTask<ClipboardConfirmResult>(Answer());
+        if (TryTakePending(request, originSurface)) return new ValueTask<ClipboardConfirmResult>(Answer());
 #endif
         if (_inner is null) return new ValueTask<ClipboardConfirmResult>(ClipboardConfirmResult.Denied);
         return _inner.ConfirmAsync(snapshot, request, originSurface);
