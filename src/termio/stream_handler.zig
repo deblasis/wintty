@@ -3405,7 +3405,7 @@ test "OSC 701: a platform with no locale answers nothing" {
     try testing.expectEqual(@as(usize, 0), answered.items.len);
 }
 
-test "OSC 7777: the query reaches the surface with the request's terminator" {
+test "OSC 7777: a query reaches the surface with the request's terminator" {
     const testing = std.testing;
     var th: TestHandler = undefined;
     try th.init(testing.allocator);
@@ -3421,6 +3421,10 @@ test "OSC 7777: the query reaches the surface with the request's terminator" {
         },
         else => {},
     };
+    // Name a dropped query as a failure. Unwrapping `seen` would crash on
+    // it instead, and a crash reads as a broken test rather than as the
+    // parser having dropped the sequence.
+    try testing.expect(seen != null);
     try testing.expectEqual(terminal.osc.Terminator.st, seen.?);
 }
 

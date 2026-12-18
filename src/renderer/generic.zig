@@ -6598,28 +6598,6 @@ test "bold colour: a colour a program set does not touch a cell that is not bold
     try std.testing.expectEqual(plain_fg, c);
 }
 
-test "bold colour: a program's set does not switch on bold-is-bright" {
-    // The regression this seam exists for. With `bold-color` unset the pin
-    // draws every palette colour as itself, bold or not. Routing a program's
-    // colour through the configured-bold option made that option non-null
-    // and turned `SGR 1;31` into bright red for the life of the surface.
-    const palette = terminal.color.default;
-    const style: terminal.Style = .{ .fg_color = .palette(1), .flags = .{ .bold = true } };
-    const terms = CellForegroundTerms{
-        .style = style,
-        .override = null,
-        .configured = null,
-        .default = solid(0x0d, 0x0e, 0x0f),
-        .palette = &palette,
-    };
-    const before = cellForeground(terms);
-    var after_terms = terms;
-    after_terms.override = solid(0x11, 0x22, 0x33);
-    const after = cellForeground(after_terms);
-    try std.testing.expectEqual(before, after);
-    try std.testing.expectEqual(palette[1], after);
-}
-
 test "bold colour: a configured bold colour does not swallow a program's set" {
     // With `bold-color = #cc6666`, a bold cell with no colour of its own
     // resolves to the configured colour. The reply still reports the

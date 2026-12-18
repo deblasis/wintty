@@ -948,16 +948,30 @@ test "Terminal: scrollbackReading never reports fewer total than screen lines" {
     var t = try init(io_impl, alloc, .{ .cols = 10, .rows = 4 });
     defer t.deinit(alloc);
 
-    // Empty, then scrolled, then alt-screen active: every state a reader
-    // can be asked about.
-    try testing.expect(t.scrollbackReading().total_lines >= t.scrollbackReading().screen_lines);
+    // Every state a reader can be asked about, with the counts it must
+    // report: the reader subtracts screen from total to size the history.
+    // Empty: nothing in history, so total is the screen and a reader's
+    // `total - screen` is zero, not negative.
+    var r = t.scrollbackReading();
+    try testing.expectEqual(@as(usize, 4), r.screen_lines);
+    try testing.expectEqual(r.screen_lines, r.total_lines);
+
+    // Six lines into a four-row screen leave the cursor on a blank bottom
+    // row, so three lines scrolled off (6 - 4 + 1) and history holds them.
     try t.printString("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n");
-    try testing.expect(t.scrollbackReading().total_lines >= t.scrollbackReading().screen_lines);
+    r = t.scrollbackReading();
+    try testing.expectEqual(@as(usize, 4), r.screen_lines);
+    try testing.expectEqual(@as(usize, 3), r.total_lines - r.screen_lines);
+    try testing.expectEqual(@as(usize, 7), r.total_lines);
+
+    // An alternate screen that overflows adds nothing to primary history:
+    // the reading is the primary's, unchanged while the alt screen is shown.
     try t.switchScreenMode(.@"1049", true);
     try t.printString("alt\r\nalt\r\nalt\r\nalt\r\nalt\r\n");
     const while_alt = t.scrollbackReading();
     try testing.expectEqual(.alternate, t.screens.active_key);
-    try testing.expect(while_alt.total_lines >= while_alt.screen_lines);
+    try testing.expectEqual(@as(usize, 7), while_alt.total_lines);
+    try testing.expectEqual(@as(usize, 4), while_alt.screen_lines);
 }
 
 /// Print UTF-8 encoded string to the terminal.

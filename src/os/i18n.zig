@@ -225,8 +225,14 @@ pub fn getLocale(buf: []u8) ?[]const u8 {
 test "getLocale returns a name that can be framed as OSC 701" {
     const testing = std.testing;
     var buf: [max_locale_bytes]u8 = undefined;
-    if (getLocale(&buf)) |locale| {
-        try testing.expect(locale.len > 0);
-        try testing.expect(locale.len <= buf.len);
-    }
+
+    // With no locale in the environment there is nothing to check. Say so
+    // and skip: a test that asserts nothing passes on any code, which is
+    // how this one read as green on a shell with LANG unset.
+    const locale = getLocale(&buf) orelse return error.SkipZigTest;
+    try testing.expect(locale.len > 0);
+
+    // OSC 701 carries the name inside an OSC string, so a separator or a
+    // control byte in it would end the sequence early or forge the rest.
+    for (locale) |c| try testing.expect(c > 0x1f and c != 0x7f and c != ';');
 }
