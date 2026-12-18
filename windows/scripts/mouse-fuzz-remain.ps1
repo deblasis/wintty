@@ -64,26 +64,6 @@ $paste = $false
 $quakeTried = $false
 $quakeExtras = 0
 
-function Invoke-PaletteCommand($Session, [int64]$Hwnd64, [string]$Filter, [string]$Title) {
-    [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
-    $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = 0x50; ctrl = $true; shift = $true }
-    if (-not $r.dispatched) {
-        throw "HARVEST_MISS: the palette chord was not dispatched (focus was '$($r.focus)')"
-    }
-    Start-Sleep -Milliseconds 400
-    # By AutomationId: the terminal's 1x1 IME sink is also an Edit.
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'SearchBox')
-    $edit = (Get-UiaRoot $Hwnd64).FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-    if ($null -eq $edit) { throw 'HARVEST_MISS: no SearchBox in the palette' }
-    $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Filter)
-    Start-Sleep -Milliseconds 350
-    $el = Wait-Name $Hwnd64 $Title 1500
-    if ($null -eq $el) { throw "HARVEST_MISS: palette row '$Title' not found after filter '$Filter'" }
-    Invoke-El (Get-ListItemAncestor $el) $Title
-    Start-Sleep -Milliseconds 1200
-}
-
 function Get-MenuItems($Response) {
     return @($Response.menus | ForEach-Object { $_.items } | ForEach-Object { $_.text })
 }

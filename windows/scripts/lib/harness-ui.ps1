@@ -45,6 +45,16 @@ function Wait-Name([int64]$Hwnd64, [string]$Name, [int]$Ms = 3000) {
     return $null
 }
 
+function Wait-UiaById([int64]$Hwnd64, [string]$Id, [int]$Ms = 3000) {
+    $deadline = (Get-Date).AddMilliseconds($Ms)
+    while ((Get-Date) -lt $deadline) {
+        $el = Find-ById (Get-UiaRoot $Hwnd64) $Id
+        if ($null -ne $el) { return $el }
+        Start-Sleep -Milliseconds 120
+    }
+    return $null
+}
+
 function Get-ListItemAncestor($El) {
     $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
     $cur = $El
@@ -71,6 +81,26 @@ function ConvertTo-ShotSlug([AllowEmptyString()][string]$Title) {
     return $safe
 }
 
+function Format-Rgb($Color) {
+    if ($null -ne $Color -and $null -ne $Color.PSObject.Properties['R']) {
+        $r = $Color.R; $g = $Color.G; $b = $Color.B
+    }
+    else {
+        $r = $Color[0]; $g = $Color[1]; $b = $Color[2]
+    }
+    return ('#{0:X2}{1:X2}{2:X2}' -f $r, $g, $b)
+}
+
+function Format-RgbCsv($Color) {
+    if ($null -ne $Color -and $null -ne $Color.PSObject.Properties['R']) {
+        $r = $Color.R; $g = $Color.G; $b = $Color.B
+    }
+    else {
+        $r = $Color[0]; $g = $Color[1]; $b = $Color[2]
+    }
+    return ('{0},{1},{2}' -f $r, $g, $b)
+}
+
 # $Target is either an hwnd (int64/uint32/...) or a seam session carrying
 # Hwnd64. A missing rect returns silently unless -ThrowOnMiss asks for the
 # loud HARVEST_MISS the pixel oracles use.
@@ -81,6 +111,9 @@ function Shot {
         [switch]$ThrowOnMiss,
         [switch]$PassThru,
         [switch]$Log,
+        [switch]$LogTitle,
+        [switch]$LogSaved,
+        [switch]$Flat,
         [switch]$AssertClear
     )
     $hwnd64 = if ($Target -is [ValueType]) { [int64]$Target }
@@ -98,7 +131,7 @@ function Shot {
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     try {
         $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-        $path = Join-Path $OutDir "shots\$Name.png"
+        $path = if ($Flat) { Join-Path $OutDir "$Name.png" } else { Join-Path $OutDir "shots\$Name.png" }
         $dir = Split-Path -Parent $path
         if ($dir -and -not (Test-Path -LiteralPath $dir)) {
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -110,14 +143,147 @@ function Shot {
         $bmp.Dispose()
     }
     if ($Log) { Write-Host "shot $Name $($rc.W)x$($rc.Hh)" }
+    if ($LogTitle) { Write-Host "shot $Name $($rc.W)x$($rc.Hh) title=$([SeamWin]::TitleOf([SeamWin]::P($hwnd64)))" }
+    if ($LogSaved) { Write-Host "saved $Name ($($rc.W)x$($rc.Hh))" }
     if ($PassThru) { return $path }
 }
 
-function Shot-Pid([uint32]$ProcId, [string]$Prefix) {
+function Save-Shot {
+    param(
+        $Target,
+        [Parameter(Mandatory)][string]$Name,
+        [switch]$Flat,
+        [switch]$LogSaved,
+        [switch]$ThrowOnMiss,
+        [switch]$AssertClear,
+        [switch]$PassThru
+    )
+    if ($null -eq $Target) { return }
+    if ($Target -isnot [ValueType] -and
+        $null -eq $Target.PSObject.Properties['Hwnd64'] -and
+        $null -ne $Target.PSObject.Properties['Bmp']) {
+        $path = if ($Flat) { Join-Path $OutDir "$Name.png" } else { Join-Path $OutDir "shots\$Name.png" }
+        $dir = Split-Path -Parent $path
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        }
+        $Target.Bmp.Save($path)
+        if ($PassThru) { return $path }
+        return
+    }
+    Shot $Target $Name -Flat:$Flat -LogSaved:$LogSaved -ThrowOnMiss:$ThrowOnMiss `
+        -AssertClear:$AssertClear -PassThru:$PassThru
+}
+
+function Shot-Pid([uint32]$ProcId, [string]$Prefix, [switch]$ThrowOnMiss, [switch]$LogTitle, [switch]$LogCount) {
     $i = 0
     foreach ($w in @(Get-SeamWinUiWindows $ProcId)) {
         $safe = ConvertTo-ShotSlug $w.Title
-        Shot $w.Hwnd64 ("{0}-{1}-{2}" -f $Prefix, $i, $safe)
+        Shot $w.Hwnd64 ("{0}-{1}-{2}" -f $Prefix, $i, $safe) `
+            -ThrowOnMiss:$ThrowOnMiss -LogTitle:$LogTitle
         $i++
     }
+    if ($LogCount) { Write-Host "pid windows: $i" }
+}
+
+function Get-WindowShot {
+    param(
+        [Parameter(Mandatory)][int64]$Hwnd64,
+        [string]$SavePath = '',
+        [string]$MissMessage = 'HARVEST_MISS: degenerate window rect'
+    )
+    $rc = [SeamWin]::RectOf($Hwnd64)
+    if ($null -eq $rc) { throw $MissMessage }
+    Assert-WinttyCaptureClear -Hwnd64 $Hwnd64 -X $rc.L -Y $rc.T -Width $rc.W -Height $rc.Hh -What 'the window shot' -Raise
+    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
+    $g.Dispose()
+    if ($SavePath) { $bmp.Save($SavePath) }
+    return [pscustomobject]@{ Bmp = $bmp; L = $rc.L; T = $rc.T }
+}
+
+function Invoke-Chord {
+    param(
+        $Session,
+        [Parameter(Mandatory)][int]$Key,
+        [switch]$Plain
+    )
+    [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
+    $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = $Key; ctrl = $true; shift = -not $Plain.IsPresent }
+    if (-not $r.dispatched) {
+        throw ("HARVEST_MISS: chord 0x{0:X2} was not dispatched (focus was '{1}')" -f $Key, $r.focus)
+    }
+}
+
+function Open-Palette {
+    param($Session)
+    [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
+    $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = 0x50; ctrl = $true; shift = $true }
+    if (-not $r.dispatched) {
+        throw "HARVEST_MISS: the palette chord was not dispatched (focus was '$($r.focus)')"
+    }
+    Start-Sleep -Milliseconds 400
+}
+
+function Set-PaletteFilter {
+    param(
+        [Parameter(Mandatory)][int64]$Hwnd64,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
+        [switch]$Log,
+        [string]$MissingMessage = 'HARVEST_MISS: no SearchBox in the palette'
+    )
+    $cond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'SearchBox')
+    $edit = (Get-UiaRoot $Hwnd64).FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    if ($null -eq $edit) { throw $MissingMessage }
+    $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Text)
+    if ($Log) { Write-Host "filter '$Text'" }
+    Start-Sleep -Milliseconds 350
+}
+
+function Invoke-PaletteRow {
+    param(
+        [Parameter(Mandatory)][int64]$Hwnd64,
+        [Parameter(Mandatory)][string]$Filter,
+        [Parameter(Mandatory)][string]$Title
+    )
+    Set-PaletteFilter $Hwnd64 $Filter -Log
+    $el = Wait-Name $Hwnd64 $Title 1500
+    if ($null -eq $el) { throw "HARVEST_MISS: palette row '$Title' not found after filter '$Filter'" }
+    Invoke-El (Get-ListItemAncestor $el) $Title
+    Start-Sleep -Milliseconds 1200
+}
+
+function Invoke-PaletteCommand {
+    param(
+        $Session,
+        [Parameter(Mandatory)][int64]$Hwnd64,
+        [Parameter(Mandatory)][string]$Filter,
+        [Parameter(Mandatory)][string]$Title,
+        [switch]$LogFilter,
+        [int]$RowTimeoutMs = 1500,
+        [int]$RowPollMs = 120,
+        [string]$SearchBoxMiss = 'HARVEST_MISS: no SearchBox in the palette',
+        [string]$RowMiss = ''
+    )
+    Open-Palette $Session
+    Set-PaletteFilter $Hwnd64 $Filter -Log:$LogFilter -MissingMessage $SearchBoxMiss
+    $el = $null
+    if ($RowPollMs -eq 120 -and $RowTimeoutMs -eq 1500) {
+        $el = Wait-Name $Hwnd64 $Title $RowTimeoutMs
+    }
+    else {
+        $deadline = (Get-Date).AddMilliseconds($RowTimeoutMs)
+        while ((Get-Date) -lt $deadline -and $null -eq $el) {
+            $el = Find-Name (Get-UiaRoot $Hwnd64) $Title
+            Start-Sleep -Milliseconds $RowPollMs
+        }
+    }
+    if ($null -eq $el) {
+        if ($RowMiss) { throw $RowMiss }
+        throw "HARVEST_MISS: palette row '$Title' not found after filter '$Filter'"
+    }
+    Invoke-El (Get-ListItemAncestor $el) $Title
+    Start-Sleep -Milliseconds 1200
 }

@@ -61,6 +61,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -89,19 +90,6 @@ $oscTitle = ''
 $kittyHits = 0
 $baselineHits = -1
 $conptyPresent = $false
-
-function Shot($Session, [string]$Name) {
-    $rc = [SeamWin]::RectOf($Session.Hwnd64)
-    if ($null -eq $rc) { throw "HARVEST_MISS: degenerate rect for $Name" }
-    # The kitty oracle counts pixels in this shot, so it is hit-tested.
-    Assert-WinttyCaptureClear -Hwnd64 $Session.Hwnd64 -X $rc.L -Y $rc.T -Width $rc.W -Height $rc.Hh -What "the shot '$Name'" -Raise
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $p = Join-Path $OutDir "shots\$Name.png"
-    $bmp.Save($p); $g.Dispose(); $bmp.Dispose()
-    return $p
-}
 
 function New-KittyCommand {
     # 32x16 solid #FF00CC RGBA, placed in 10x5 cells. Distinct vs dark theme.
@@ -171,7 +159,7 @@ try {
     # oracle still gets the OSC verdict.
     [void][SeamWin]::MoveWindow([SeamWin]::P($hwnd64), 60, 60, 1280, 820, $true)
     Start-Sleep -Milliseconds 600
-    [void](Shot $session '00-launch')
+    [void](Shot $session '00-launch' -ThrowOnMiss -AssertClear -PassThru)
 
     # The paste needs real clipboard content; snapshot the owner's TEXT and
     # restore it in the finally. Get-Clipboard returns EMPTY both for no text
@@ -191,7 +179,7 @@ try {
     # Scenario 1: OSC title round trip. The backtick escapes are the
     # SHELL's (single-quoted here so they survive to pwsh).
     Invoke-PastePayload $session ('Write-Host "`e]0;' + $oscMarker + '`a"' + "`r") 'OSC title command + CR'
-    [void](Shot $session '02-osc-pasted')
+    [void](Shot $session '02-osc-pasted' -ThrowOnMiss -AssertClear -PassThru)
 
     # 15s: the budget starts at the chord and must absorb a cold pwsh
     # start, profile load, and the queued paste - not just the OSC.
@@ -204,7 +192,7 @@ try {
         Start-Sleep -Milliseconds 400
     }
     Write-Host "shellTitle=$oscTitle"
-    [void](Shot $session '03-osc-title')
+    [void](Shot $session '03-osc-title' -ThrowOnMiss -AssertClear -PassThru)
     if ($oscTitle -notmatch $oscMarker) {
         $script:Findings.Add(("the OSC marker did not arrive in the shell-reported title: '$oscTitle' " +
             '(clipboard read, paste dispatch, shell start, or title plumbing)'))
@@ -230,7 +218,7 @@ try {
     }
     [void][SeamWin]::PlaceOnTop($hwnd64)
     Start-Sleep -Milliseconds 300
-    $baselineHits = Count-KittyPixels (Shot $session '04-kitty-baseline')
+    $baselineHits = Count-KittyPixels (Shot $session '04-kitty-baseline' -ThrowOnMiss -AssertClear -PassThru)
     Write-Host "baselineHits=$baselineHits"
     if ($baselineHits -gt 0) {
         throw (("HARVEST_MISS: the baseline capture already contains {0} pixels matching the kitty filter; " +
@@ -239,7 +227,7 @@ try {
     if ($conptyPresent) {
         Invoke-PastePayload $session ((New-KittyCommand) + "`r") 'kitty RGBA transmit+place + CR'
         Start-Sleep -Milliseconds 1800
-        $kittyHits = Count-KittyPixels (Shot $session '05-kitty')
+        $kittyHits = Count-KittyPixels (Shot $session '05-kitty' -ThrowOnMiss -AssertClear -PassThru)
         Write-Host "kittyHits=$kittyHits"
         if ($kittyHits -lt 8) {
             $script:Findings.Add("the kitty sequence drew nothing the pixel oracle can find (hits=$kittyHits, want >=8)")

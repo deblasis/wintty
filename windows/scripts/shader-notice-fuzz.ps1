@@ -45,6 +45,8 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/test-config.ps1')
+. (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 # Resolved once against the PowerShell location, so the same-exe gate, the
 # guard and the launches all name one file.
@@ -152,33 +154,11 @@ function Wait-Ready($proc) {
     throw "HARVEST_MISS: splash never dropped"
 }
 
-function Save-Shot([int64]$Hwnd64, [string]$Name) {
-    $rc = [SNz]::RectOf($Hwnd64)
-    if ($null -eq $rc) { return }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path $OutDir "shots\$Name.png"))
-    $g.Dispose(); $bmp.Dispose()
-}
-
-function Get-UiaRoot([int64]$Hwnd64) {
-    try { return [System.Windows.Automation.AutomationElement]::FromHandle([SNz]::P($Hwnd64)) }
-    catch { return $null }
-}
-
-function Find-Name($root, [string]$name) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::NameProperty, $name)
-    return $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-}
-
 # Every named element under the window, walked exactly the way Get-Notices
 # walks it. The reachability probe uses this so it exercises the oracle's own
 # call path rather than a cheaper one that could succeed where that fails.
 function Get-DescendantNames([int64]$Hwnd64) {
-    $root = Get-UiaRoot $Hwnd64
+    $root = Get-UiaRoot $Hwnd64 -Quiet
     if ($null -eq $root) { throw "HARVEST_MISS: no UIA root for hwnd $Hwnd64" }
     $out = [System.Collections.Generic.List[string]]::new()
     foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
@@ -190,7 +170,7 @@ function Get-DescendantNames([int64]$Hwnd64) {
 }
 
 function Measure-TabItems([int64]$Hwnd64) {
-    $root = Get-UiaRoot $Hwnd64
+    $root = Get-UiaRoot $Hwnd64 -Quiet
     if ($null -eq $root) { return 0 }
     $cond = New-Object System.Windows.Automation.PropertyCondition(
         [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -207,7 +187,7 @@ function Measure-TabItems([int64]$Hwnd64) {
 # cases assert "no banner at all" - a misrouted action tag can land on any
 # handler, not only this one.
 function Get-Notices([int64]$Hwnd64) {
-    $root = Get-UiaRoot $Hwnd64
+    $root = Get-UiaRoot $Hwnd64 -Quiet
     if ($null -eq $root) { throw "HARVEST_MISS: no UIA root for hwnd $Hwnd64" }
     $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
                          [System.Windows.Automation.Condition]::TrueCondition)
@@ -379,7 +359,7 @@ function Invoke-Case($Case, [int]$ExtraTabs, [string]$Exe) {
         # dimension quietly not being tested.
         $tabsBefore = Measure-TabItems $hwnd64
         for ($i = 0; $i -lt $ExtraTabs; $i++) {
-            $btn = Find-Name (Get-UiaRoot $hwnd64) 'New tab'
+            $btn = Find-Name (Get-UiaRoot $hwnd64 -Quiet) 'New tab'
             if ($null -eq $btn) { break }
             try {
                 $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()

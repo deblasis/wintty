@@ -28,6 +28,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -50,16 +51,6 @@ $script:Findings = [System.Collections.Generic.List[string]]::new()
 $harnessError = ''
 $session = $null
 
-function Shot($Session, [string]$Name) {
-    $rc = [SeamWin]::RectOf($Session.Hwnd64)
-    if ($null -eq $rc) { return }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path $OutDir "shots\$Name.png"))
-    $g.Dispose(); $bmp.Dispose()
-}
-
 # The active tab's leaf count, straight out of the seam's state block.
 function LeafCount($Session) {
     $st = Invoke-SeamCommand $Session @{ op = 'get-state' }
@@ -75,14 +66,6 @@ function TabCount($Session) {
     # argument mode parses as separate arguments and binds $Command null.
     $r = Invoke-SeamCommand $Session @{ op = 'get-state' }
     return @($r.state.tabs).Count
-}
-
-function Invoke-Chord($Session, [int]$Key) {
-    [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
-    $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = $Key; ctrl = $true; shift = $true }
-    if (-not $r.dispatched) {
-        throw ("HARVEST_MISS: chord 0x{0:X2} was not dispatched (focus was '{1}')" -f $Key, $r.focus)
-    }
 }
 
 try {

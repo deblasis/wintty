@@ -82,6 +82,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
 
@@ -95,25 +96,11 @@ Add-Type -AssemblyName UIAutomationTypes
 $UIA = [System.Windows.Automation.AutomationElement]
 $TS  = [System.Windows.Automation.TreeScope]
 
-function Get-Root { return $UIA::FromHandle([SeamWin]::P($script:Hwnd64)) }
-
 function Find-ByType($root, $controlType) {
     if ($null -eq $root) { return @() }
     $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, $controlType)
     $found = $root.FindAll($TS::Descendants, $cond)
     $out = @(); foreach ($i in $found) { $out += $i }; return $out
-}
-
-function Find-ByName($root, [string]$name) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $name)
-    return $root.FindFirst($TS::Descendants, $cond)
-}
-
-function Find-ById($root, [string]$id) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $id)
-    return $root.FindFirst($TS::Descendants, $cond)
 }
 
 # The terminal pane exposes ClassName TerminalControl and supports TextPattern
@@ -133,7 +120,7 @@ function Get-Term([int]$timeoutMs = 8000) {
         # No @() here: these helpers already comma-return, and wrapping that
         # in @() yields a one-element array holding the inner array, so the
         # count guard is always true and the retry never retries.
-        $els = Get-TerminalElements (Get-Root)
+        $els = Get-TerminalElements (Get-UiaRoot $script:Hwnd64)
         if ($els.Count -gt 0) { return $els[0] }
         Start-Sleep -Milliseconds 200
     }
@@ -174,7 +161,7 @@ function Get-Counter($root) {
     return [string]$all[0]
 }
 
-function Get-NeedleBox($root) { return Find-ByName $root 'Search scrollback' }
+function Get-NeedleBox($root) { return Find-Name $root 'Search scrollback' }
 
 function Get-NeedleText($root) {
     $box = Get-NeedleBox $root
@@ -230,16 +217,6 @@ function Assert-That([bool]$ok, [string]$kind, [string]$detail, [hashtable]$data
     $script:Checks++
     if (-not $ok) { Add-Finding $kind $detail $data }
     return $ok
-}
-
-function Shot([string]$name) {
-    $rc = [SeamWin]::RectOf($script:Hwnd64)
-    if ($null -eq $rc) { return }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path $OutDir "shots\$name.png"))
-    $g.Dispose(); $bmp.Dispose()
 }
 
 # Counting pixels close to the search highlight colors is the only way to
@@ -333,7 +310,7 @@ function Press-Escape {
     Start-Sleep -Milliseconds 300
 }
 function Close-SearchBar {
-    $btn = Find-ByName (Get-Root) 'Close search'
+    $btn = Find-Name (Get-UiaRoot $script:Hwnd64) 'Close search'
     if ($null -eq $btn) { throw 'the search bar has no Close search button' }
     $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 350
@@ -342,7 +319,7 @@ function Close-SearchBar {
 # Set the needle box's text, the way typing lands it: TextChanged fires and
 # the debounce starts the search.
 function Set-Needle([string]$text) {
-    $box = Get-NeedleBox (Get-Root)
+    $box = Get-NeedleBox (Get-UiaRoot $script:Hwnd64)
     if ($null -eq $box) { throw 'the needle box is not in the tree' }
     $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($text)
 }
@@ -369,7 +346,7 @@ function Send-SeedText([string]$text, [string]$dumpPath) {
     # A dump from a previous run reads as evidence about this one, and OutDir
     # is reused. Clear it so its presence means this attempt wrote it.
     if ($dumpPath -and (Test-Path $dumpPath)) { Remove-Item $dumpPath -Force }
-    if (Test-SearchBarOpen (Get-Root)) { return 'bar-open' }
+    if (Test-SearchBarOpen (Get-UiaRoot $script:Hwnd64)) { return 'bar-open' }
 
     for ($try = 1; $try -le $script:SeedAttempts; $try++) {
         $before = Get-TerminalText (Get-Term)
@@ -405,7 +382,7 @@ function Wait-Counter([int]$timeoutMs = 6000, [int]$stableMs = 400) {
     $dl = (Get-Date).AddMilliseconds($timeoutMs)
     $last = $null; $since = Get-Date
     while ((Get-Date) -lt $dl) {
-        $cur = Get-Counter (Get-Root)
+        $cur = Get-Counter (Get-UiaRoot $script:Hwnd64)
         if ($cur -ne $last) { $last = $cur; $since = Get-Date }
         elseif (((Get-Date) - $since).TotalMilliseconds -ge $stableMs) { return $cur }
         Start-Sleep -Milliseconds 90
@@ -465,7 +442,7 @@ try {
     [SeamWin]::PlaceOnTop($script:Hwnd64)
     Start-Sleep -Milliseconds 800
 
-    $terms = Get-TerminalElements (Get-Root)
+    $terms = Get-TerminalElements (Get-UiaRoot $script:Hwnd64)
     if ($terms.Count -lt 1) { throw 'no TerminalControl exposed to UIA' }
     Write-Host "terminal panes: $($terms.Count)"
 
@@ -608,7 +585,7 @@ try {
         [void](Assert-That $ok 'count-mismatch' `
             "needle '$needle': reported $total, oracle expects $expected" `
             @{ needle = $needle; reported = $total; oracle = $expected; counter = $counter })
-        if (-not $ok) { Shot ("mismatch-{0:d3}" -f $script:Iter) }
+        if (-not $ok) { Shot $script:Hwnd64 ("mismatch-{0:d3}" -f $script:Iter) }
     }
 
     # ---- baseline invariants ---------------------------------------------
@@ -616,7 +593,7 @@ try {
 
     Open-SearchBar
     Assert-Alive 'open'
-    [void](Assert-That (Test-SearchBarOpen (Get-Root)) 'bar-missing' 'Ctrl+Shift+F did not surface the search bar' @{})
+    [void](Assert-That (Test-SearchBarOpen (Get-UiaRoot $script:Hwnd64)) 'bar-missing' 'Ctrl+Shift+F did not surface the search bar' @{})
 
     # Focus must land in the needle box, or the user types into the shell.
     $focused = Get-FocusedName
@@ -679,20 +656,20 @@ try {
     $litHighlight = Measure-HighlightPixels 255 224 130
     $litSelected = Measure-HighlightPixels 242 165 126
     Write-Host "  highlight pixels: base=$baseHighlight lit=$litHighlight selected=$litSelected"
-    Shot 'highlight-plmk'
+    Shot $script:Hwnd64 'highlight-plmk'
     [void](Assert-That ($litHighlight -gt ($baseHighlight + 200)) 'no-match-highlight' `
         "search matches are not painted: $baseHighlight highlight-colored pixels before, $litHighlight after" `
         @{ before = $baseHighlight; after = $litHighlight })
     Press-Next
     Start-Sleep -Milliseconds 700
     $selAfter = Measure-HighlightPixels 242 165 126
-    Shot 'highlight-plmk-selected'
+    Shot $script:Hwnd64 'highlight-plmk-selected'
     [void](Assert-That ($selAfter -gt ($litSelected + 50)) 'no-selected-highlight' `
         "the selected match is not painted in its own color: $litSelected before next, $selAfter after" `
         @{ before = $litSelected; after = $selAfter })
 
     Press-Escape
-    [void](Assert-That (-not (Test-SearchBarOpen (Get-Root))) 'esc-did-not-close' 'Escape left the search bar open' @{})
+    [void](Assert-That (-not (Test-SearchBarOpen (Get-UiaRoot $script:Hwnd64))) 'esc-did-not-close' 'Escape left the search bar open' @{})
 
     # After closing, focus must be back in the terminal, or the next thing
     # the user types goes nowhere. The seam reads it off the app's own focus.
@@ -706,7 +683,7 @@ try {
     $barOpen = $false
     for ($script:Iter = 1; $script:Iter -le $Iterations; $script:Iter++) {
         Assert-Alive "iteration $script:Iter"
-        $barOpen = Test-SearchBarOpen (Get-Root)
+        $barOpen = Test-SearchBarOpen (Get-UiaRoot $script:Hwnd64)
 
         # Draw unconditionally, even when the op is forced: letting product
         # state decide whether the RNG advances makes the seed stop
@@ -727,7 +704,7 @@ try {
         switch ($op) {
             'open' {
                 Open-SearchBar
-                [void](Assert-That (Test-SearchBarOpen (Get-Root)) 'bar-missing' 'Ctrl+Shift+F did not open the bar' @{})
+                [void](Assert-That (Test-SearchBarOpen (Get-UiaRoot $script:Hwnd64)) 'bar-missing' 'Ctrl+Shift+F did not open the bar' @{})
                 $f = Get-FocusedName
                 [void](Assert-That ($f -eq 'Search scrollback') 'focus-not-in-needle' `
                     "focus is '$f' after opening" @{ focused = $f })
@@ -737,7 +714,7 @@ try {
                 # The counter next to it therefore has to describe that
                 # needle's live results, not whatever the previous search
                 # left behind and not a torn-down search's -1.
-                $keptNeedle = Get-NeedleText (Get-Root)
+                $keptNeedle = Get-NeedleText (Get-UiaRoot $script:Hwnd64)
                 if ($keptNeedle -and $keptNeedle.Length -gt 0) {
                     $c = Wait-Counter 3000 300
                     $detail += " kept='$keptNeedle' counter='$c'"
@@ -764,14 +741,14 @@ try {
                             "non-ASCII needle '$needle' produced '$c'" @{ needle = $needle; counter = $c })
                     }
                 }
-                $box = Get-NeedleText (Get-Root)
+                $box = Get-NeedleText (Get-UiaRoot $script:Hwnd64)
                 if ($null -ne $box -and $needle -match '^[\x20-\x7E]+$') {
                     [void](Assert-That ($box -ceq $needle) 'needle-box-drift' `
                         "set '$needle' but the box holds '$box'" @{ typed = $needle; box = $box })
                 }
             }
             'next' {
-                $before = Get-CounterParts (Get-Counter (Get-Root))
+                $before = Get-CounterParts (Get-Counter (Get-UiaRoot $script:Hwnd64))
                 Press-Next
                 $c = Wait-Counter 4000 250
                 $after = Get-CounterParts $c
@@ -784,7 +761,7 @@ try {
                 }
             }
             'prev' {
-                $before = Get-CounterParts (Get-Counter (Get-Root))
+                $before = Get-CounterParts (Get-Counter (Get-UiaRoot $script:Hwnd64))
                 Press-Prev
                 $c = Wait-Counter 4000 250
                 $after = Get-CounterParts $c
@@ -799,7 +776,7 @@ try {
             'clear' {
                 Set-Needle ''
                 Start-Sleep -Milliseconds 500
-                $c = Get-Counter (Get-Root)
+                $c = Get-Counter (Get-UiaRoot $script:Hwnd64)
                 $detail = "cleared -> '$c'"
                 [void](Assert-That ($c -eq '') 'counter-not-cleared' `
                     "empty needle left the counter showing '$c'" @{ counter = $c })
@@ -808,19 +785,19 @@ try {
                 $useEsc = $rng.Next(2) -eq 0
                 if ($useEsc) { Press-Escape } else { Close-SearchBar }
                 $detail = if ($useEsc) { 'esc' } else { 'button' }
-                [void](Assert-That (-not (Test-SearchBarOpen (Get-Root))) 'esc-did-not-close' `
+                [void](Assert-That (-not (Test-SearchBarOpen (Get-UiaRoot $script:Hwnd64))) 'esc-did-not-close' `
                     "close via $detail left the bar open" @{ via = $detail })
 
                 # A torn-down search must leave no counter at all. Anything
                 # else means the teardown sentinel is being rendered as a
                 # number again ("0 of -1").
-                $after = Get-Counter (Get-Root)
+                $after = Get-Counter (Get-UiaRoot $script:Hwnd64)
                 [void](Assert-That ($after -eq '') 'counter-survived-close' `
                     "closing via $detail left the counter showing '$after'" `
                     @{ via = $detail; counter = $after })
             }
             'scroll' {
-                $before = Get-CounterParts (Get-Counter (Get-Root))
+                $before = Get-CounterParts (Get-Counter (Get-UiaRoot $script:Hwnd64))
                 $notches = $rng.Next(-6, 7)
                 $detail = "wheel $notches"
                 if ($notches -ne 0) {
@@ -840,7 +817,7 @@ try {
                     }
                 }
                 Start-Sleep -Milliseconds 500
-                $after = Get-CounterParts (Get-Counter (Get-Root))
+                $after = Get-CounterParts (Get-Counter (Get-UiaRoot $script:Hwnd64))
                 if ($null -ne $before -and $null -ne $after) {
                     [void](Assert-That ($after[1] -eq $before[1]) 'total-changed-on-scroll' `
                         "scrolling changed the total from $($before[1]) to $($after[1])" `
@@ -848,7 +825,7 @@ try {
                 }
             }
             'resize' {
-                $before = Get-CounterParts (Get-Counter (Get-Root))
+                $before = Get-CounterParts (Get-Counter (Get-UiaRoot $script:Hwnd64))
                 $w = $rng.Next(700, 1400); $h = $rng.Next(500, 900)
                 $rc = [SeamWin]::RectOf($script:Hwnd64)
                 if ($null -eq $rc -or -not [SeamWin]::MoveWindow([SeamWin]::P($script:Hwnd64), $rc.L, $rc.T, $w, $h, $true)) {
@@ -856,7 +833,7 @@ try {
                     break
                 }
                 Start-Sleep -Milliseconds 900
-                $after = Get-CounterParts (Get-Counter (Get-Root))
+                $after = Get-CounterParts (Get-Counter (Get-UiaRoot $script:Hwnd64))
                 $detail = "resize ${w}x${h}"
                 # Reflow can legitimately change how content wraps, so the doc
                 # is re-read and the oracle recomputed rather than assumed.

@@ -47,6 +47,7 @@ param(
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
 . (Join-Path $PSScriptRoot 'lib/contrast.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -127,8 +128,6 @@ function Get-ThemeBackground([string]$Path) {
     }
     throw "HARNESS: theme file '$Path' declares no plain background line"
 }
-
-function Format-Rgb($Rgb) { return ('#{0:X2}{1:X2}{2:X2}' -f $Rgb[0], $Rgb[1], $Rgb[2]) }
 
 function Get-MaxChannelDelta($A, $B) {
     $d = 0

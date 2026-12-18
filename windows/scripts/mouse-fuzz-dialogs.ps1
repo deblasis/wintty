@@ -59,40 +59,6 @@ $copyMd = $false
 $saveMd = $false
 $extraTitles = @()
 
-function Open-Palette($Session) {
-    [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
-    $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = 0x50; ctrl = $true; shift = $true }
-    if (-not $r.dispatched) {
-        throw "HARVEST_MISS: the palette chord was not dispatched (focus was '$($r.focus)')"
-    }
-    Start-Sleep -Milliseconds 400
-}
-
-function Set-PaletteFilter([int64]$Hwnd64, [string]$Text) {
-    # By AutomationId: the terminal's 1x1 IME sink is also an Edit and sorts
-    # ahead of the palette in the tree.
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'SearchBox')
-    $edit = (Get-UiaRoot $Hwnd64).FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-    if ($null -eq $edit) { throw 'HARVEST_MISS: no SearchBox in the palette' }
-    $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Text)
-    Write-Host "filter '$Text'"
-    Start-Sleep -Milliseconds 350
-}
-
-function Invoke-PaletteRow([int64]$Hwnd64, [string]$Filter, [string]$Title) {
-    Set-PaletteFilter $Hwnd64 $Filter
-    $el = Wait-Name $Hwnd64 $Title 1500
-    if ($null -eq $el) { throw "HARVEST_MISS: palette row '$Title' not found after filter '$Filter'" }
-    Invoke-El (Get-ListItemAncestor $el) $Title
-    Start-Sleep -Milliseconds 1200
-}
-
-function Invoke-PaletteCommand($Session, [int64]$Hwnd64, [string]$Filter, [string]$Title) {
-    Open-Palette $Session
-    Invoke-PaletteRow $Hwnd64 $Filter $Title
-}
-
 # The caption's Close is also named "Close"; a dialog's own sits below it.
 function Find-DialogCloseButton([int64]$Hwnd64) {
     $rc = [SeamWin]::RectOf($Hwnd64)
@@ -160,7 +126,7 @@ try {
     $closeSearch = Find-Name (Get-UiaRoot $hwnd64) 'Close search'
     if ($null -ne $closeSearch) { Invoke-El $closeSearch 'Close search' }
 
-    Invoke-PaletteCommand $session $hwnd64 'inspector' 'Toggle Inspector'
+    Invoke-PaletteCommand $session $hwnd64 'inspector' 'Toggle Inspector' -LogFilter
     $extras = Wait-Extras $pid32 $hwnd64 3000
     Shot-Pid $pid32 '02-inspector'
     $inspectorOpened = @($extras | Where-Object { $_.Title -match 'Inspector' }).Count -gt 0
@@ -169,7 +135,7 @@ try {
     $extraTitles += @($extras | ForEach-Object { $_.Title })
     Close-Extras $pid32 $hwnd64
 
-    Invoke-PaletteCommand $session $hwnd64 'about' 'About'
+    Invoke-PaletteCommand $session $hwnd64 'about' 'About' -LogFilter
     $extras = Wait-Extras $pid32 $hwnd64
     $aboutOpened = $extras.Count -gt 0
     $extraTitles += @($extras | ForEach-Object { $_.Title })
@@ -177,7 +143,7 @@ try {
     Shot-Pid $pid32 '03-about'
     Close-Extras $pid32 $hwnd64
 
-    Invoke-PaletteCommand $session $hwnd64 'keyboard' 'Keyboard Shortcuts'
+    Invoke-PaletteCommand $session $hwnd64 'keyboard' 'Keyboard Shortcuts' -LogFilter
     $cheatsheet = $null -ne (Wait-Name $hwnd64 'Search shortcuts...' 4000)
     $copyMd = $null -ne (Find-Name (Get-UiaRoot $hwnd64) 'Copy as Markdown')
     $saveMd = $null -ne (Find-Name (Get-UiaRoot $hwnd64) 'Save...')

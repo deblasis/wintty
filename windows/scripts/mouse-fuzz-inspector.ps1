@@ -100,16 +100,6 @@ function Wait-InspectorGone([uint32]$ProcId, [int64]$MainHwnd, [int]$seconds) {
     return $false
 }
 
-# Every chord here is Ctrl+Shift except Ctrl+T, the config-bound new_tab,
-# which is plain Ctrl.
-function Invoke-Chord($Session, [int]$Key, [switch]$Plain) {
-    [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
-    $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = $Key; ctrl = $true; shift = -not $Plain.IsPresent }
-    if (-not $r.dispatched) {
-        throw ("HARVEST_MISS: chord 0x{0:X2} was not dispatched (focus was '{1}')" -f $Key, $r.focus)
-    }
-}
-
 try {
     Assert-NoWinttyFrom -ExePath $ExePath -Context 'The inspector harness'
     $session = Start-SeamSession -ExePath $ExePath -AumId $AumId -ConfigText $Config -AllowInput
