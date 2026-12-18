@@ -42,4 +42,5 @@ test {
     _ = @import("termio/conpty_handshake.zig");
     _ = @import("termio/windows_command.zig");
     _ = @import("termio/terminfo_env.zig");
+    _ = @import("termio/windows_reader.zig");
 }
