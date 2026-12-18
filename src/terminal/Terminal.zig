@@ -319,9 +319,14 @@ pub const SgrStack = struct {
 
     entries: [max]Entry = undefined,
     stored: [max]bool = @splat(false),
-    used: u8 = 0,
+    /// The depth, and the highest depth ever reached. xterm lets its depth
+    /// run past the bound: a push past it stores nothing and the matching
+    /// pop restores nothing. A program can push without limit, so the
+    /// counters saturate at their maximum instead of wrapping: a wrapped
+    /// depth would make a later pop restore an entry that was never pushed.
+    used: u16 = 0,
     /// The highest number of entries ever used.
-    last: u8 = 0,
+    last: u16 = 0,
 
     /// XTPUSHSGR: save the cursor's rendition under the mask.
     pub fn push(self: *SgrStack, pen: style.Style, mask: Mask) void {
@@ -329,7 +334,9 @@ pub const SgrStack = struct {
             self.entries[self.used] = .{ .style = pen, .mask = mask };
             self.stored[self.used] = true;
         }
-        self.used += 1;
+        // Test the limit before adding: `@min(used + 1, max)` would overflow
+        // in the addition when used is already max, before @min sees it.
+        if (self.used < std.math.maxInt(@TypeOf(self.used))) self.used += 1;
         self.last = @max(self.last, self.used);
     }
 

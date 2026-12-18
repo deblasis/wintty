@@ -8938,6 +8938,58 @@ test "XTPUSHSGR and XTPOPSGR answer xterm's aliases, CSI Pm # p and CSI # q" {
     try testing.expect(penAttribute(&t, 1) and penAttribute(&t, 3));
 }
 
+test "XTPUSHSGR past the bound does not overflow the depth counter" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // xterm keeps ten entries and lets its depth counter run past them: a
+    // push past the bound stores nothing, and the matching pop restores
+    // nothing. The counter must still be a number afterwards. Far more
+    // pushes than any integer width could hold on a small type, so an
+    // overflow shows as the panic it is rather than as a wrong value.
+    s.nextSlice("\x1b[0m\x1b[1m");
+    for (0..300) |_| s.nextSlice("\x1b[#{");
+    // Widen before comparing, so the assertion compiles on whatever integer
+    // width the counter has: the overflow is the test's subject, and a
+    // literal that does not fit the type would stop the build instead.
+    try testing.expect(@as(u32, t.saved_sgr.used) == 300);
+
+    // Reset the pen, then pop the 290 empty entries: each restores nothing,
+    // so the pen stays reset and the ten stored entries stay underneath.
+    s.nextSlice("\x1b[0m");
+    for (0..290) |_| s.nextSlice("\x1b[#}");
+    try testing.expect(!penAttribute(&t, 1));
+    try testing.expectEqual(@as(u32, 10), t.saved_sgr.used);
+
+    // The next pop reaches the stored entries, each of which holds the bold
+    // pen from push time, and the last one leaves the stack empty.
+    for (0..9) |_| s.nextSlice("\x1b[#}");
+    try testing.expect(penAttribute(&t, 1));
+    try testing.expectEqual(@as(u32, 1), t.saved_sgr.used);
+    s.nextSlice("\x1b[#}");
+    try testing.expectEqual(@as(u32, 0), t.saved_sgr.used);
+}
+
+test "XTPUSHSGR depth saturates instead of wrapping" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = .init(&t) });
+    defer s.deinit();
+
+    // A program can push without limit, so no integer width is wide enough
+    // on its own. Past the type's maximum the depth stops counting. It must
+    // not wrap: a depth of 0 would hide the stored entries from the next
+    // pop, and a depth below the bound would restore one never pushed.
+    const cap = std.math.maxInt(@TypeOf(t.saved_sgr.used));
+    const push = "\x1b[#{";
+    // One slice is one push: count pushes, not bytes.
+    for (0..@as(usize, cap) + 1) |_| s.nextSlice(push);
+    try testing.expectEqual(cap, t.saved_sgr.used);
+    try testing.expectEqual(cap, t.saved_sgr.last);
+}
+
 test "XTWINOPS CSI 22/23 t push and pop the window title" {
     const S = struct {
         var changed: usize = 0;
