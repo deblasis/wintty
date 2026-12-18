@@ -552,6 +552,34 @@ fn legacy(
     // If we're in a dead key state then we never emit a sequence.
     if (event.composing) return;
 
+    // In modify other keys state 3, xterm reports every key, including the
+    // unmodified Tab, Enter, Backspace and Escape. The PC-style table below
+    // has legacy-byte rows for these four that do not carry the modify
+    // state, so its lookup would win over the state 3 report. The modifier
+    // number for a key with none held is 1.
+    if (opts.modify_other_keys_state_3) state3: {
+        var mods = event.mods.binding();
+        if (comptime builtin.target.os.tag.isDarwin()) alt: {
+            switch (opts.macos_option_as_alt) {
+                .false => {},
+                .true => break :alt,
+                .left => if (event.mods.sides.alt == .left) break :alt,
+                .right => if (event.mods.sides.alt == .right) break :alt,
+            }
+            mods.alt = false;
+        }
+        if (!mods.empty()) break :state3;
+
+        const codepoint: u21 = switch (event.key) {
+            .tab => 9,
+            .enter => 13,
+            .backspace => 127,
+            .escape => 27,
+            else => break :state3,
+        };
+        return try writer.print("\x1B[27;1;{}~", .{codepoint});
+    }
+
     // If we match a PC style function key then that is our result.
     if (pcStyleFunctionKey(
         event.key,
@@ -2497,6 +2525,46 @@ test "legacy: modify other keys state 3 keeps state 2's reports" {
         .mods = .{ .alt = true },
     }, .{ .modify_other_keys_state_3 = true });
     try testing.expectEqualStrings("\x1b[27;3;27~", writer.buffered());
+}
+
+test "legacy: modify other keys state 3 reports an unmodified tab" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .tab,
+        .utf8 = "\t",
+    }, .{ .modify_other_keys_state_3 = true });
+    try testing.expectEqualStrings("\x1b[27;1;9~", writer.buffered());
+}
+
+test "legacy: modify other keys state 3 reports an unmodified enter" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .enter,
+        .utf8 = "\r",
+    }, .{ .modify_other_keys_state_3 = true });
+    try testing.expectEqualStrings("\x1b[27;1;13~", writer.buffered());
+}
+
+test "legacy: modify other keys state 3 reports an unmodified backspace" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .backspace,
+        .utf8 = "\x7f",
+    }, .{ .modify_other_keys_state_3 = true });
+    try testing.expectEqualStrings("\x1b[27;1;127~", writer.buffered());
+}
+
+test "legacy: modify other keys state 3 reports an unmodified escape" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try legacy(&writer, .{
+        .key = .escape,
+        .utf8 = "\x1b",
+    }, .{ .modify_other_keys_state_3 = true });
+    try testing.expectEqualStrings("\x1b[27;1;27~", writer.buffered());
 }
 
 test "legacy: a plain key with no modify other state is still text" {
