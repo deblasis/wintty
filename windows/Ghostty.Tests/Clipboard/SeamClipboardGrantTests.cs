@@ -12,6 +12,12 @@ namespace Ghostty.Tests.Clipboard;
 /// request, never remembered), refuses every other request kind, and is recorded so a
 /// measurement can cite the grant it ran under rather than presenting itself as the default.
 /// </summary>
+/// <remarks>
+/// Two halves, because the grant has two. A build without the test seam compiles nothing that
+/// arms, reads or takes a grant, so those tests exist only under TESTSEAM, and the one that
+/// stays is what a shipping build carries: a pass-through to the real confirmer. A shipping
+/// build that failed it would fail every clipboard prompt in the app.
+/// </remarks>
 public sealed class SeamClipboardGrantTests
 {
     private static readonly ClipboardConfirmSnapshot Snapshot = new(
@@ -19,6 +25,24 @@ public sealed class SeamClipboardGrantTests
 
     private static SeamClipboardGrant Confirmer(FakeClipboardConfirmer inner) => new(inner);
 
+    [Fact]
+    public async Task Unarmed_passes_every_request_through_unchanged()
+    {
+        var inner = new FakeClipboardConfirmer();
+        inner.EnqueueResponse(ClipboardConfirmResult.Allow(remember: true));
+        var grant = Confirmer(inner);
+
+        var result = await grant.ConfirmAsync(Snapshot, ClipboardConfirmRequest.Osc52Read, new IntPtr(9));
+
+        Assert.Equal(ClipboardConfirmResult.Allow(remember: true), result);
+        var call = Assert.Single(inner.Calls);
+        Assert.Equal(new IntPtr(9), call.OriginSurface);
+#if TESTSEAM
+        Assert.Equal(0, grant.Grants);
+#endif
+    }
+
+#if TESTSEAM
     [Fact]
     public async Task A_pending_read_is_answered_Allow_without_remember()
     {
@@ -90,21 +114,6 @@ public sealed class SeamClipboardGrantTests
     }
 
     [Fact]
-    public async Task Unarmed_passes_every_request_through_unchanged()
-    {
-        var inner = new FakeClipboardConfirmer();
-        inner.EnqueueResponse(ClipboardConfirmResult.Allow(remember: true));
-        var grant = Confirmer(inner);
-
-        var result = await grant.ConfirmAsync(Snapshot, ClipboardConfirmRequest.Osc52Read, new IntPtr(9));
-
-        Assert.Equal(ClipboardConfirmResult.Allow(remember: true), result);
-        var call = Assert.Single(inner.Calls);
-        Assert.Equal(new IntPtr(9), call.OriginSurface);
-        Assert.Equal(0, grant.Grants);
-    }
-
-    [Fact]
     public async Task Disarm_releases_the_grant_without_answering_anything()
     {
         var inner = new FakeClipboardConfirmer();
@@ -120,4 +129,5 @@ public sealed class SeamClipboardGrantTests
         Assert.Single(inner.Calls);
         Assert.Equal(0, grant.Grants);
     }
+#endif
 }

@@ -79,13 +79,52 @@ public class ShippingBuildGateTests
             + "installed. Check for a DefineConstants or TestSeamEnabled set outside "
             + "windows/Directory.Build.targets.");
 #endif
-        // Deliberately no reflection half. The seam lives in the app assembly
-        // and no test project references it, so this leg speaks only for the
-        // constant reaching a project under windows/ -- which is the shared
-        // property, and therefore evidence about the app only insofar as the
-        // property is shared. RefuseAGateLeakIntoARelease is what actually
-        // binds Ghostty.csproj, and it binds it at build time.
-        Assert.True(true);
+        // The pipe's own ops live in the app assembly, which no test project
+        // references, so for those this leg speaks only for the constant
+        // reaching a project under windows/. The seam's clipboard grant is
+        // different: it decorates the confirmer every clipboard prompt goes
+        // through, it is compiled into Ghostty.Core, and these tests can reach
+        // that. What it may carry into a build users install is a pass-through
+        // and nothing that arms, reads or takes a grant.
+        //
+        // An allow list over every public member the type declares, not a lookup
+        // of the names known today: a grant can be armed by a renamed or a newly
+        // added member as well, and both fail here. DeclaredOnly because what the
+        // type inherits from object is not a seam, and its property accessors are
+        // read by the property's name.
+        var core = typeof(Ghostty.Core.Tabs.TabModel).Assembly;
+        var grant = core.GetType("Ghostty.Core.Clipboard.SeamClipboardGrant");
+        Assert.NotNull(grant);
+        var shipped = new HashSet<string>(StringComparer.Ordinal)
+        {
+            // Current is how the host reaches the one shared confirmer, Install is
+            // how it is given the real one, and ConfirmAsync is the pass-through.
+            "Current", "Install", "ConfirmAsync", ".ctor",
+        };
+        const System.Reflection.BindingFlags DeclaredPublic = System.Reflection.BindingFlags.Public
+            | System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.Static
+            | System.Reflection.BindingFlags.DeclaredOnly;
+        var carried = grant!
+            .GetMembers(DeclaredPublic)
+            // A property arrives as its accessors, named get_X and set_X. Count it
+            // once, as X: the property is the member, and the allow list names it.
+            .Select(m => m is System.Reflection.MethodInfo { IsSpecialName: true } method
+                && (method.Name.StartsWith("get_", StringComparison.Ordinal)
+                    || method.Name.StartsWith("set_", StringComparison.Ordinal))
+                    ? method.Name[(method.Name.IndexOf('_') + 1)..]
+                    : m.Name)
+            .Distinct()
+            .Where(m => !shipped.Contains(m))
+            .OrderBy(m => m, StringComparer.Ordinal)
+            .ToList();
+
+        Assert.True(
+            carried.Count == 0,
+            "a shipping build carries members on SeamClipboardGrant that only the test "
+            + "seam has a use for: " + string.Join(", ", carried)
+            + ". Only Current, Install and ConfirmAsync may ship: they are the pass-through "
+            + "every clipboard prompt goes through.");
     }
 #endif
 

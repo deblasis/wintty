@@ -16,7 +16,8 @@ namespace Ghostty.Core.Clipboard;
 /// <item>every grant taken is counted, so a measurement can cite the grant it ran under.</item>
 /// </list>
 /// It decorates the real confirmer and is transparent while unarmed. Nothing arms it outside
-/// the test seam.
+/// the test seam, and a build without the seam compiles nothing that could: it keeps only the
+/// pass-through that every clipboard prompt goes through.
 /// </summary>
 public sealed class SeamClipboardGrant : IClipboardConfirmer
 {
@@ -31,8 +32,6 @@ public sealed class SeamClipboardGrant : IClipboardConfirmer
     /// dialog confirmer is installed, and then read-only.
     /// </summary>
     private IClipboardConfirmer? _inner;
-    private int _pending;
-    private int _grants;
 
     private SeamClipboardGrant() { }
 
@@ -53,6 +52,10 @@ public sealed class SeamClipboardGrant : IClipboardConfirmer
         ArgumentNullException.ThrowIfNull(inner);
         Interlocked.CompareExchange(ref _inner, inner, null);
     }
+
+#if TESTSEAM
+    private int _pending;
+    private int _grants;
 
     /// <summary>True when an armed grant is waiting to answer the next OSC 52 read prompt.</summary>
     public bool IsArmed => Volatile.Read(ref _pending) > 0;
@@ -81,18 +84,21 @@ public sealed class SeamClipboardGrant : IClipboardConfirmer
 
     /// <summary>The answer a taken grant gives: Allow, and never Remember.</summary>
     public static ClipboardConfirmResult Answer() => ClipboardConfirmResult.Allow(remember: false);
+#endif
 
     /// <summary>
     /// Answer a granted OSC 52 read here; hand everything else to the real confirmer. The grant
     /// is consulted first and on the caller's thread, so an armed grant is never left waiting
-    /// behind a dialog gate.
+    /// behind a dialog gate. In a build without the seam this is the pass-through alone.
     /// </summary>
     public ValueTask<ClipboardConfirmResult> ConfirmAsync(
         ClipboardConfirmSnapshot snapshot,
         ClipboardConfirmRequest request,
         IntPtr originSurface)
     {
+#if TESTSEAM
         if (TryTakePending(request)) return new ValueTask<ClipboardConfirmResult>(Answer());
+#endif
         if (_inner is null) return new ValueTask<ClipboardConfirmResult>(ClipboardConfirmResult.Denied);
         return _inner.ConfirmAsync(snapshot, request, originSurface);
     }

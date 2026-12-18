@@ -1,9 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using Ghostty.Tests.Shell;
 using Ghostty.Tests.Wiring;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 using Xunit;
 
 namespace Ghostty.Tests.Notifications;
@@ -58,6 +62,77 @@ public class ClipboardAnswerSeamWiringTests
         Assert.True(install > start, "the dialog confirmer is no longer installed as the grant's inner");
         Assert.True(service > install, "the clipboard service is no longer built on the grant after the install");
         Assert.DoesNotContain("new ClipboardService(clipboardBackend, clipboardConfirmer)", host);
+    }
+
+    /// <summary>
+    /// What a shipping build may carry of the grant, read from the source. The Release
+    /// reflection half of this lives in <c>ShippingBuildGateTests</c> and is compiled out of
+    /// a Debug run, so without this a member moved back outside the gate would wait for a
+    /// Release run to be caught. Two directions, because the gate can be wrong both ways:
+    /// every member that arms, reads or takes a grant sits inside a TESTSEAM region, and
+    /// the pass-through sits outside all of them, since it is what every clipboard prompt
+    /// goes through in a build users install.
+    /// </summary>
+    [Fact]
+    public void EveryMemberThatArmsReadsOrTakesAGrantIsBehindTheBuildGate_AndThePassThroughIsNot()
+    {
+        var grant = ShellSource.Load("Clipboard.SeamClipboardGrant.cs");
+        var text = grant.Root.SyntaxTree.GetText();
+
+        // The directives survive the parse as trivia; the tree sees the gated code because
+        // TESTSEAM is defined for the parse, so the regions have to be read back.
+        var directives = grant.Root.DescendantTrivia()
+            .Where(t => t.IsKind(SyntaxKind.IfDirectiveTrivia) || t.IsKind(SyntaxKind.EndIfDirectiveTrivia))
+            .OrderBy(t => t.SpanStart)
+            .ToList();
+        var regions = new List<(TextSpan Open, TextSpan Close)>();
+        TextSpan? open = null;
+        foreach (var t in directives)
+        {
+            if (t.IsKind(SyntaxKind.IfDirectiveTrivia))
+            {
+                if (open is not null) Assert.Fail("SeamClipboardGrant.cs nests a conditional region; flatten it so each gate can be read");
+                open = t.Span;
+            }
+            else if (open is not null)
+            {
+                regions.Add((open.Value, t.Span));
+                open = null;
+            }
+        }
+        Assert.True(open is null, "SeamClipboardGrant.cs leaves a #if unclosed");
+
+        bool InsideAGate(SyntaxNode node) => regions.Any(r => node.Span.Start > r.Open.End && node.Span.End < r.Close.Start);
+        string GateName(TextSpan directive) => text.GetSubText(directive).ToString().Trim();
+
+        var type = grant.Root.DescendantNodes().OfType<ClassDeclarationSyntax>().Single();
+        foreach (var member in type.Members)
+        {
+            var declared = member switch
+            {
+                FieldDeclarationSyntax f => f.Declaration.Variables.Select(v => v.Identifier.Text),
+                PropertyDeclarationSyntax p => new[] { p.Identifier.Text },
+                MethodDeclarationSyntax m => new[] { m.Identifier.Text },
+                ConstructorDeclarationSyntax c => new[] { c.Identifier.Text },
+                _ => Array.Empty<string>(),
+            };
+            var name = declared.FirstOrDefault() ?? member.ToString();
+            var seamOnly = name is "Arm" or "Disarm" or "IsArmed" or "Grants" or "TryTakePending" or "Answer"
+                or "_pending" or "_grants";
+            var passThrough = name is "Current" or "Install" or "ConfirmAsync" or "SeamClipboardGrant" or "_inner";
+            Assert.True(seamOnly || passThrough, $"SeamClipboardGrant.{name} is neither known seam-only nor known pass-through; sort it into one");
+
+            if (seamOnly)
+            {
+                Assert.True(InsideAGate(member), $"SeamClipboardGrant.{name} is outside every '#if TESTSEAM' region, so a shipping build would carry it");
+                var region = regions.Single(r => member.Span.Start > r.Open.End && member.Span.End < r.Close.Start);
+                Assert.StartsWith("#if TESTSEAM", GateName(region.Open), StringComparison.Ordinal);
+            }
+            else
+            {
+                Assert.False(InsideAGate(member), $"SeamClipboardGrant.{name} is inside a '#if TESTSEAM' region, so a build users install would lose the pass-through");
+            }
+        }
     }
 
     private static string ReadEmbedded(string suffix)
