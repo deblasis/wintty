@@ -296,17 +296,17 @@ public class TestSeamWiringTests
             .OfType<BlockSyntax>().SelectMany(b => b.Statements).First());
         Assert.Equal("!_inputAllowed", livenessFirst.Condition.ToString());
 
-        // The IME input ops moved to Testing.TestSeamImeOps.cs; their gate
-        // lives there, and CreateRegistry hands the same flag to the module.
-        // The mouse-pos/mouse block is the pre-existing read, surface-focus
-        // reaches focus reporting, notification-control asks the real toast
-        // sink, and clipboard-answer decides a clipboard prompt.
-        // Nothing else in this file consults the flag, so the gate stays the
-        // exact width of the ops that can put bytes or focus into a shell.
+        // The IME input ops moved to Testing.TestSeamImeOps.cs and
+        // surface-focus to Testing.TestSeamSurfaceOps.cs; their gates live
+        // there, and CreateRegistry hands the same flag to each module. The
+        // reads left in this file are send-text, ui-liveness,
+        // terminal-character, host-key, mouse, notification-control and
+        // clipboard-answer: the ops that can put bytes or focus into a shell.
+        // Nothing else here consults the flag, so that is the gate's width.
         var mentions = source.Root.DescendantNodes()
             .OfType<IdentifierNameSyntax>()
             .Count(i => i.Identifier.ValueText == "_inputAllowed");
-        Assert.Equal(10, mentions); // the one write, eight reads, one module handoff
+        Assert.Equal(10, mentions); // the one write, seven reads, two module handoffs
     }
 
     /// <summary>
@@ -538,11 +538,13 @@ public class TestSeamWiringTests
     [Fact]
     public void TheGestureOps_DriveTheStripsRealHandlers()
     {
-        var seam = ShellSource.Load("Testing.TestSeam.cs");
-        var dispatch = seam.Method("ExecuteOnUiThreadAsync");
-        Assert.Single(dispatch.Calls("strip.TestSeamDragPacedAsync"));
-        Assert.Single(dispatch.Calls("strip.TestSeamDragZoneAsync"));
-        Assert.Single(dispatch.Calls("strip.TestSeamDragToHeaderAsync"));
+        // The gesture ops live in their own module; select, which goes
+        // through the manager, has not left the legacy switch.
+        var drag = ShellSource.Load("Testing.TestSeamDragOps.cs");
+        Assert.Single(drag.Root.Calls("strip.TestSeamDragPacedAsync"));
+        Assert.Single(drag.Root.Calls("strip.TestSeamDragZoneAsync"));
+        Assert.Single(drag.Root.Calls("strip.TestSeamDragToHeaderAsync"));
+        var dispatch = ShellSource.Load("Testing.TestSeam.cs").Method("ExecuteOnUiThreadAsync");
         Assert.Single(dispatch.Calls("manager.Activate"));
 
         var strip = ShellSource.Load("Tabs.VerticalTabStrip.xaml.cs");
@@ -656,10 +658,12 @@ public class TestSeamWiringTests
         Assert.Contains("_manager.IndexOf(tab) != from", walked);
         Assert.Contains("outcome.CommitMs = clock.ElapsedMilliseconds", walked);
 
-        var seam = ShellSource.Load("Testing.TestSeam.cs");
-        var response = seam.Method("DragJson").ToString();
+        var drag = ShellSource.Load("Testing.TestSeamDragOps.cs");
+        var response = drag.Method("DragJson").ToString();
         Assert.Contains("\"commitMs\"", response);
         Assert.Contains("\"releaseMs\"", response);
+
+        var seam = ShellSource.Load("Testing.TestSeam.cs");
 
         // And the state block names the active tab through the manager's
         // own index, for the guard scenario that asserts the fold moved

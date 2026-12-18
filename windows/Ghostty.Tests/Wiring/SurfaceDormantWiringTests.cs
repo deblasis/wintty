@@ -27,11 +27,11 @@ public class SurfaceDormantWiringTests
             .Where(kv => kv.Text.Contains("Interop.NativeMethods.SurfaceGoDormant("))
             .ToList();
         Assert.Single(drivers);
-        Assert.EndsWith("Testing.TestSeam.cs", drivers[0].Tail);
+        Assert.EndsWith("Testing.TestSeamSurfaceOps.cs", drivers[0].Tail);
 
         // And that one driver sends exactly once, with one shared
         // readback serving both "go"'s report and "check"'s.
-        var seam = ShellSource.Load("Ghostty.Testing.TestSeam.cs");
+        var seam = ShellSource.Load("Ghostty.Testing.TestSeamSurfaceOps.cs");
         Assert.Single(seam.Root.DescendantNodes().OfType<InvocationExpressionSyntax>()
             .Where(i => i.CalleeText() == "Interop.NativeMethods.SurfaceGoDormant"));
         Assert.Single(seam.Root.DescendantNodes().OfType<InvocationExpressionSyntax>()

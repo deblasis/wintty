@@ -429,6 +429,8 @@ internal static class TestSeam
         var registry = new TestSeamOpRegistry();
         TestSeamImeOps.Register(registry, window, _inputAllowed);
         TestSeamProfileOps.Register(registry, window);
+        TestSeamDragOps.Register(registry, window);
+        TestSeamSurfaceOps.Register(registry, window, _inputAllowed);
         TestSeamOpHandler legacy =
             request => ExecuteOnUiThreadAsync(window, request.Op, request.Args);
         registry.Register("chord", IsObserver("chord"), legacy);
@@ -440,11 +442,6 @@ internal static class TestSeam
         registry.Register("consumed-close-arms", IsObserver("consumed-close-arms"), legacy);
         registry.Register("consumed-close-drive", IsObserver("consumed-close-drive"), legacy);
         registry.Register("cycle", IsObserver("cycle"), legacy);
-        registry.Register("drag", IsObserver("drag"), legacy);
-        registry.Register("drag-header", IsObserver("drag-header"), legacy);
-        registry.Register("drag-join", IsObserver("drag-join"), legacy);
-        registry.Register("drag-paced", IsObserver("drag-paced"), legacy);
-        registry.Register("drag-zone", IsObserver("drag-zone"), legacy);
         registry.Register("element-rects", IsObserver("element-rects"), legacy);
         registry.Register("focus", IsObserver("focus"), legacy);
         registry.Register("focus-pane", IsObserver("focus-pane"), legacy);
@@ -479,14 +476,6 @@ internal static class TestSeam
         registry.Register("selected-paint", IsObserver("selected-paint"), legacy);
         registry.Register("send-text", IsObserver("send-text"), legacy);
         registry.Register("split", IsObserver("split"), legacy);
-        registry.Register("surface-colors", IsObserver("surface-colors"), legacy);
-        registry.Register("surface-dormant", IsObserver("surface-dormant"), legacy);
-        registry.Register("surface-fault", IsObserver("surface-fault"), legacy);
-        registry.Register("surface-focus", IsObserver("surface-focus"), legacy);
-        registry.Register("surface-mem", IsObserver("surface-mem"), legacy);
-        registry.Register("surface-refresh", IsObserver("surface-refresh"), legacy);
-        registry.Register("surface-size", IsObserver("surface-size"), legacy);
-        registry.Register("surface-state", IsObserver("surface-state"), legacy);
         registry.Register("switcher-cells", IsObserver("switcher-cells"), legacy);
         registry.Register("system-color-scheme", IsObserver("system-color-scheme"), legacy);
         registry.Register("tab-color", IsObserver("tab-color"), legacy);
@@ -787,43 +776,6 @@ internal static class TestSeam
                 return OkWithState(window, manager, op);
             }
 
-            case "drag":
-            case "drag-paced":
-            case "drag-zone":
-            case "drag-header":
-            case "drag-join":
-            {
-                var strip = window.TestSeamVerticalStrip;
-                if (strip is null)
-                    return Error(op, "the vertical strip is not the active host");
-                var outcome = op switch
-                {
-                    // The paced walk films: fine steps on a wall clock so a
-                    // capture harness has frames between the moves.
-                    "drag-paced" => await strip.TestSeamDragPacedAsync(
-                        ArgInt(args, "from", -1), ArgInt(args, "to", -1),
-                        ArgInt(args, "tickMs", 45)),
-                    // Both halves of the release-classified pin contract.
-                    "drag-zone" => await strip.TestSeamDragZoneAsync(
-                        ArgInt(args, "from", -1), ArgString(args, "release") == "in"),
-                    // The drop on a group header; the product's own drop
-                    // grammar decides what the landing means.
-                    "drag-header" => await strip.TestSeamDragToHeaderAsync(
-                        ArgInt(args, "from", -1), ArgString(args, "group") ?? ""),
-                    // Both outcomes of the hold-with-a-ring join: hold
-                    // fills the ring and the release groups the pair,
-                    // hold=false is the quick release that still sorts.
-                    // The dwell's clock is the seam's for the length of
-                    // the gesture, so neither outcome is a race.
-                    "drag-join" => await strip.TestSeamDragJoinAsync(
-                        ArgInt(args, "from", -1), ArgInt(args, "to", -1),
-                        ArgBool(args, "hold", true)),
-                    _ => await strip.TestSeamDragAsync(
-                        ArgInt(args, "from", -1), ArgInt(args, "to", -1)),
-                };
-                return DragJson(op, outcome);
-            }
-
             case "split":
             {
                 // The chord's own dispatch, so a seam split cannot drift
@@ -970,29 +922,6 @@ internal static class TestSeam
                 });
             }
 
-            case "surface-refresh":
-            {
-                // Probe: ask libghostty to schedule a fresh frame for the
-                // tab's active pane. A capture harness uses it to separate
-                // "the cells hold the text but no frame presented it"
-                // (refresh revives the text) from "the cells never got the
-                // text" (refresh changes nothing). Read-only.
-                var index = ArgInt(args, "index", -1);
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var handle = tab.PaneHost.ActiveLeaf.Terminal().SurfaceHandle;
-                if (handle == IntPtr.Zero)
-                    return Error(op, $"tab {index} has no live surface");
-                Interop.NativeMethods.SurfaceRefresh(new Interop.GhosttySurface(handle));
-                await WaitForLowPriorityAsync(window.DispatcherQueue);
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteEndObject();
-                });
-            }
             case "screen-text":
             {
                 // Read-only: a leaf's viewport as libghostty sees it,
@@ -1589,177 +1518,6 @@ internal static class TestSeam
                 return OkWithState(window, manager, op);
             }
 
-            case "surface-mem":
-            {
-                var index = ArgInt(args, "index", -1);
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var handle = tab.PaneHost.ActiveLeaf.Terminal().SurfaceHandle;
-                if (handle == IntPtr.Zero)
-                    return Error(op, $"tab {index} has no live surface");
-                var s = Interop.NativeMethods.GetSurfaceMemoryStats(
-                    new Interop.GhosttySurface(handle));
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("totalPages", s.TotalPages);
-                    json.WriteNumber("compressedPages", s.CompressedPages);
-                    json.WriteNumber("residentRawBytes", s.ResidentRawBytes);
-                    json.WriteNumber("decommittedRawBytes", s.DecommittedRawBytes);
-                    json.WriteNumber("encodedBytes", s.EncodedBytes);
-                    json.WriteNumber("activitySerial", s.ActivitySerial);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "surface-size":
-            {
-                // The size libghostty holds for a tab's active pane (the
-                // size its pty was last told) and the size it was created
-                // at (the size its pty started with). Read-only. A pane
-                // whose surface does not exist yet answers live=false: no
-                // pty has been started, which is a state and not an error.
-                var index = ArgInt(args, "index", -1);
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var terminal = tab.PaneHost.ActiveLeaf.Terminal();
-                var handle = terminal.SurfaceHandle;
-                var scale = terminal.TestSeamCompositionScale;
-                if (handle == IntPtr.Zero)
-                {
-                    return Json(json =>
-                    {
-                        json.WriteStartObject();
-                        json.WriteBoolean("ok", true);
-                        json.WriteString("op", op);
-                        json.WriteBoolean("live", false);
-                        json.WriteNumber("scale", scale);
-                        json.WriteEndObject();
-                    });
-                }
-                var sz = Interop.NativeMethods.SurfaceSize(
-                    new Interop.GhosttySurface(handle));
-                var spawn = terminal.SpawnSize;
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteBoolean("live", true);
-                    json.WriteNumber("scale", scale);
-                    json.WriteNumber("cols", sz.Columns);
-                    json.WriteNumber("rows", sz.Rows);
-                    json.WriteNumber("widthPx", sz.WidthPx);
-                    json.WriteNumber("heightPx", sz.HeightPx);
-                    json.WriteNumber("cellWidthPx", sz.CellWidthPx);
-                    json.WriteNumber("cellHeightPx", sz.CellHeightPx);
-                    json.WriteNumber("spawnCols", spawn.Cols);
-                    json.WriteNumber("spawnRows", spawn.Rows);
-                    json.WriteNumber("spawnWidthPx", spawn.WidthPx);
-                    json.WriteNumber("spawnHeightPx", spawn.HeightPx);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "surface-dormant":
-            {
-                // Tier C dormancy driver: "go" asks the surface's
-                // terminal to freeze into its snapshot (fire-and-forget
-                // across the IO thread; read back with "check", which a
-                // harness polls), "check" only reads the flag. The
-                // product trigger is deliberately unwired, so this op
-                // is the only driver the dormancy machinery has.
-                var index = ArgInt(args, "index", -1);
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var handle = tab.PaneHost.ActiveLeaf.Terminal().SurfaceHandle;
-                if (handle == IntPtr.Zero)
-                    return Error(op, $"tab {index} has no live surface");
-                var mode = ArgString(args, "mode") ?? "go";
-                var sent = false;
-                if (mode == "go")
-                    sent = Interop.NativeMethods.SurfaceGoDormant(
-                        new Interop.GhosttySurface(handle));
-                else if (mode != "check")
-                    return Error(op, $"unknown mode '{mode}' (go or check)");
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteBoolean("sent", sent);
-                    json.WriteBoolean("dormant", Interop.NativeMethods.SurfaceIsDormant(
-                        new Interop.GhosttySurface(handle)));
-                    json.WriteEndObject();
-                });
-            }
-
-            case "surface-fault":
-            {
-                // Reproduce the GPU-less startup crash's precondition on
-                // healthy hardware: the next N surface creations report
-                // what libghostty reports when the renderer device cannot
-                // be built (a zero handle), which is the state that used
-                // to AV (pin era) or throw out of the layout handler.
-                // {"count": N} arms N failures, {"count": 0} disarms.
-                // Strict numeric parse: a non-numeric count silently
-                // disarming would be indistinguishable from an armed one.
-                if (!args.TryGetProperty("count", out var countEl)
-                    || countEl.ValueKind != JsonValueKind.Number
-                    || !countEl.TryGetInt32(out var count)
-                    || count < 0)
-                {
-                    return Error(op, "surface-fault needs a non-negative integer count (0 disarms)");
-                }
-                Controls.TerminalControl.TestSeamFaultSurfaceNew = count;
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("armed", count);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "surface-state":
-            {
-                // Readback for the surface-creation retry: what the fault
-                // left behind, with no native call on a zero handle.
-                // retriesLeft is -1 when no retry is armed; attempted says
-                // whether a creation ever ran, so "never attempted"
-                // (false/-1) is distinguishable from "gave up" (true/-1).
-                // An observer op: polls must not force layout passes, or
-                // the polls would share the retry's creation path and a
-                // driver could never tell which one recovered the pane.
-                // leaf (optional) reads a specific leaf instead of the
-                // active one; panelW/panelH report the measured size the
-                // creation gate keys on (zero = never measured).
-                var index = ArgInt(args, "index", -1);
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var stateHost = (Panes.PaneHost)tab.PaneHost;
-                var terminal = stateHost.TestSeamLeafTerminal(
-                    ArgInt(args, "leaf", -1))
-                    ?? tab.PaneHost.ActiveLeaf.Terminal();
-                var panelSize = terminal.TestSeamPanelSize;
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("index", index);
-                    json.WriteBoolean("hasSurface", terminal.TestSeamHasSurface);
-                    json.WriteBoolean("attempted", terminal.TestSeamSurfaceAttempted);
-                    json.WriteNumber("retriesLeft", terminal.TestSeamSurfaceRetriesLeft);
-                    json.WriteNumber("panelW", panelSize.Width);
-                    json.WriteNumber("panelH", panelSize.Height);
-                    json.WriteEndObject();
-                });
-            }
-
             case "selected-paint":
             {
                 // Read-only: what each horizontal header's Selected-state
@@ -2058,31 +1816,6 @@ internal static class TestSeam
                 });
             }
 
-            case "surface-focus":
-            {
-                // Focus lost/gained through the app's real focus-state setter
-                // (TerminalControl.SetFocusState, what OnGotFocus and OnLostFocus
-                // call), so the terminal's focus-reporting mode (1004) answers
-                // CSI O / CSI I on the pty. A change the shell can see, so this
-                // shares terminal-key's opt-in.
-                if (!_inputAllowed)
-                    return Error(op, $"surface-focus is off; set {InputEnvVar}=1 to arm it");
-                if (LeafTerminal(manager, args) is not { } terminal)
-                    return Error(op, "no such tab or leaf");
-                var focused = ArgBool(args, "focused", false);
-                var state = terminal.TestSeamSetFocus(focused);
-                if (state is null)
-                    return Error(op, "the surface is gone");
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteBoolean("focused", state.Value);
-                    json.WriteEndObject();
-                });
-            }
-
             case "terminal-retire":
             {
                 // The retire a real key press performs as OnKeyDown's first
@@ -2106,40 +1839,6 @@ internal static class TestSeam
                 // app was handed (the preview's while one is up), next to what
                 // the chrome resolved and what the file says.
                 return PaletteThemeJson(window, op);
-
-            case "surface-colors":
-            {
-                // The renderer's config-derived pair and generation for one
-                // leaf. A dormant surface is woken by the native read; a
-                // leaf with no surface answers hasSurface:false without a
-                // native call.
-                var index = ArgInt(args, "index", -1);
-                var host = window.TestSeamActivePaneHost;
-                var terminal = index >= 0
-                    ? host.TestSeamLeafTerminal(index)
-                    : host.TestSeamLeafTerminal(host.TestSeamActiveLeafIndex);
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    if (terminal is null || terminal.SurfaceHandle == IntPtr.Zero)
-                    {
-                        json.WriteBoolean("hasSurface", false);
-                    }
-                    else
-                    {
-                        // One lock acquisition for the pair and generation:
-                        // three separate reads can mix two config swaps.
-                        var colors = terminal.TestSeamSurfaceColors;
-                        json.WriteBoolean("hasSurface", true);
-                        WriteHex(json, "background", colors.Background);
-                        WriteHex(json, "foreground", colors.Foreground);
-                        json.WriteNumber("generation", colors.Generation);
-                    }
-                    json.WriteEndObject();
-                });
-            }
 
             case "system-color-scheme":
             {
@@ -2786,7 +2485,7 @@ internal static class TestSeam
         var b = rgb & 0xFF;
         return (b << 16) | (g << 8) | r;
     }
-    private static void WriteHex(Utf8JsonWriter json, string name, uint? rgb)
+    internal static void WriteHex(Utf8JsonWriter json, string name, uint? rgb)
     {
         if (rgb is { } value) json.WriteString(name, $"#{value:X6}");
         else json.WriteNull(name);
@@ -2832,36 +2531,6 @@ internal static class TestSeam
     }
 
     // ---- responses ---------------------------------------------------
-
-    /// <summary>
-    /// The one drag response: every gesture command answers with where the
-    /// row landed and the manager order it left, plus the gesture-clock
-    /// timestamps when the walker recorded them (the paced drag's commit
-    /// and release, for a filming driver to align frames against).
-    /// </summary>
-    private static string DragJson(string op, TestSeamDragOutcome outcome)
-        => Json(json =>
-        {
-            json.WriteStartObject();
-            json.WriteBoolean("ok", outcome.Ok);
-            json.WriteString("op", op);
-            if (outcome.Error is { } error) json.WriteString("error", error);
-            json.WriteNumber("landed", outcome.Landed);
-            json.WriteBoolean("pinned", outcome.Pinned);
-            // The join gesture's two answers: what the ring had reached
-            // by the release, and the group the release actually landed
-            // the row in -- read off the manager, so a driver asserts the
-            // commit rather than the promise.
-            if (outcome.Armed is { } armed) json.WriteBoolean("armed", armed);
-            if (outcome.Group is { } group) json.WriteString("group", group);
-            if (outcome.CommitMs >= 0) json.WriteNumber("commitMs", outcome.CommitMs);
-            if (outcome.ReleaseMs >= 0) json.WriteNumber("releaseMs", outcome.ReleaseMs);
-            json.WriteStartArray("order");
-            foreach (var title in outcome.Order)
-                json.WriteStringValue(title);
-            json.WriteEndArray();
-            json.WriteEndObject();
-        });
 
     /// <summary>
     /// The focus/chord response: where the router read focus, whether the
@@ -3622,7 +3291,7 @@ internal static class TestSeam
         return null;
     }
 
-    private static TabModel? TabAt(TabManager manager, int index)
+    internal static TabModel? TabAt(TabManager manager, int index)
         => index >= 0 && index < manager.Tabs.Count ? manager.Tabs[index] : null;
 
     /// <summary>
