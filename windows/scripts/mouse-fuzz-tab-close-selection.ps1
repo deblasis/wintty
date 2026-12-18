@@ -83,6 +83,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -191,17 +192,6 @@ $GroundFlat = 3
 $CaptureAlive = 24
 
 # ---- UIA: reading the strip -------------------------------------------------
-
-function Get-UiaRoot([int64]$Hwnd64) {
-    return $UIA::FromHandle([SeamWin]::P($Hwnd64))
-}
-
-function Find-ById($root, [string]$Id) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        $UIA::AutomationIdProperty, $Id)
-    return $root.FindFirst($TREE, $cond)
-}
 
 function Get-RuntimeKey($el) {
     return (($el.GetRuntimeId()) -join '.')

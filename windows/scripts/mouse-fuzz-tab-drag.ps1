@@ -74,6 +74,7 @@ param(
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/env-guard.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -89,14 +90,6 @@ Add-Type -AssemblyName UIAutomationTypes
 $UIA = [System.Windows.Automation.AutomationElement]
 $TREE = [System.Windows.Automation.TreeScope]::Descendants
 $CTRL = [System.Windows.Automation.ControlType]
-
-function Get-UiaRoot([int64]$Hwnd64) { return $UIA::FromHandle([SeamWin]::P($Hwnd64)) }
-
-function Find-ById($root, [string]$Id) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $Id)
-    return $root.FindFirst($TREE, $cond)
-}
 
 # One row per tab, ordered the way the strip paints them. The vertical
 # header rides this list too - it is a list item named after the group -

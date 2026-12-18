@@ -124,6 +124,7 @@ param(
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/env-guard.ps1')
 . (Join-Path $PSScriptRoot 'lib/test-config.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 # Same convention as the other harnesses here: a PRODUCT_FAIL throw is a defect
@@ -392,16 +393,6 @@ function Wait-Ready($proc) {
     throw 'HARVEST_MISS: splash never dropped'
 }
 
-function Get-UiaRoot([int64]$Hwnd64) {
-    try { return $UIA::FromHandle([FSz]::P($Hwnd64)) } catch { return $null }
-}
-
-function Find-ById($root, [string]$Id) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $Id)
-    return $root.FindFirst($TREE, $cond)
-}
-
 function Find-ByName($root, [string]$Name) {
     if ($null -eq $root) { return $null }
     $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $Name)
@@ -638,7 +629,7 @@ function Get-ChromeGroundStyle($Case) {
 function Get-Surfaces([int64]$Hwnd64) {
     $rc = [FSz]::RectOf($Hwnd64)
     if ($null -eq $rc) { throw 'HARVEST_MISS: degenerate window rect' }
-    $root = Get-UiaRoot $Hwnd64
+    $root = Get-UiaRoot $Hwnd64 -Quiet
     if ($null -eq $root) { throw 'HARVEST_MISS: no UIA root' }
 
     $titleEl = Find-ById $root 'VerticalTitleText'
@@ -1008,7 +999,7 @@ function Write-CaseConfig($Case) {
 $SettleMs = 4500
 
 function Add-Tab([int64]$Hwnd64) {
-    $btn = Find-ByName (Get-UiaRoot $Hwnd64) 'New tab'
+    $btn = Find-ByName (Get-UiaRoot $Hwnd64 -Quiet) 'New tab'
     if ($null -eq $btn) { return $false }
     try {
         $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -1026,7 +1017,7 @@ function Add-Tab([int64]$Hwnd64) {
 # that quietly can only pass: Ensure-VerticalLayout in the tab-colours harness
 # bailed out early on exactly that and still reported a clean parity check.
 function Expand-Sidebar([int64]$Hwnd64) {
-    $root = Get-UiaRoot $Hwnd64
+    $root = Get-UiaRoot $Hwnd64 -Quiet
     $btn = Find-ById $root 'PaneToggleButton'
     if ($null -eq $btn) { throw 'HARVEST_MISS: no PaneToggleButton, so the strip cannot be expanded' }
     if ("$($btn.Current.Name)" -eq 'Collapse sidebar') { return }
@@ -1036,7 +1027,7 @@ function Expand-Sidebar([int64]$Hwnd64) {
         throw "HARVEST_MISS: the sidebar toggle refused the invoke: $_"
     }
     Start-Sleep -Milliseconds 1200
-    $again = Find-ById (Get-UiaRoot $Hwnd64) 'PaneToggleButton'
+    $again = Find-ById (Get-UiaRoot $Hwnd64 -Quiet) 'PaneToggleButton'
     $name = if ($null -ne $again) { "$($again.Current.Name)" } else { '<gone>' }
     if ($name -ne 'Collapse sidebar') {
         throw ("HARVEST_MISS: the sidebar toggle still reads '$name' after being invoked, so the strip " +

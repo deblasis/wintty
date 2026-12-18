@@ -283,6 +283,7 @@ $Harnesses = [System.Collections.Generic.List[object]]@(
 # directory has to be classified, and prose does not fail a run.
 $NotInSuite = [ordered]@{
     'ShellIntegrationPs1.Tests.ps1' = 'plain-assert tests with their own 0/1 exit (see its header), run by its own command line; deliberately unautomated - no recipe, no CI, no suite entry'
+    'HarnessHelpers.Tests.ps1'      = 'plain-assert tests for lib/harness-ui.ps1 and lib/harness-results.ps1 with their own 0/1 exit (see its header), run by its own command line; deliberately unautomated - no recipe, no CI, no suite entry'
     'fuzz-suite.ps1'                = 'this runner'
     'aot-fuzz.ps1'                  = 'a runner; targets the NativeAOT publish, which this suite can also do with -ExePath'
     'vtabs-visual-qa.ps1'           = 'a runner'

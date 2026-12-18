@@ -39,6 +39,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-results.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -102,12 +103,6 @@ function Wait-Screen($s, [string]$p, [int]$sec) {
 }
 
 $script:Results = [System.Collections.Generic.List[object]]::new()
-
-function Add-Result([string]$Name, [bool]$Ok, [string]$Class, [string]$Detail) {
-    $script:Results.Add([pscustomobject]@{ name = $Name; ok = $Ok; class = $Class; detail = $Detail })
-    if ($Ok) { Write-Host "PASS $Name $Detail" -ForegroundColor Green }
-    else { Write-Host "FAIL $Name [$Class] $Detail" -ForegroundColor Red }
-}
 
 # One scenario: $Steps is the seam script, $Expect the hex the pty must
 # receive for it (bytes in order, spaces between). A trailing release the

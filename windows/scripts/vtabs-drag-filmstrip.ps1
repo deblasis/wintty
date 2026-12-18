@@ -66,6 +66,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'frames'), (Join-Path $OutDir 'shots') | Out-Null
@@ -81,14 +82,6 @@ Add-Type -AssemblyName UIAutomationTypes
 $UIA = [System.Windows.Automation.AutomationElement]
 $TREE = [System.Windows.Automation.TreeScope]::Descendants
 $CTRL = [System.Windows.Automation.ControlType]
-
-function Get-UiaRoot([int64]$Hwnd64) { return $UIA::FromHandle([SeamWin]::P($Hwnd64)) }
-
-function Find-ById($root, [string]$Id) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $Id)
-    return $root.FindFirst($TREE, $cond)
-}
 
 # The vertical strip's rows in paint order, area-gated like the drag
 # harness's reader.

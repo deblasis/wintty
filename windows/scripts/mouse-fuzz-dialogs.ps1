@@ -29,6 +29,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -58,67 +59,6 @@ $copyMd = $false
 $saveMd = $false
 $extraTitles = @()
 
-function Shot([int64]$Hwnd64, [string]$Name) {
-    $rc = [SeamWin]::RectOf($Hwnd64)
-    if ($null -eq $rc) { return }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path $OutDir "shots\$Name.png"))
-    $g.Dispose(); $bmp.Dispose()
-}
-
-function Shot-Pid([uint32]$ProcId, [string]$Prefix) {
-    $i = 0
-    foreach ($w in @(Get-SeamWinUiWindows $ProcId)) {
-        $safe = ($w.Title -replace '[^A-Za-z0-9]+', '-').Trim('-')
-        if (-not $safe) { $safe = 'untitled' }
-        Shot $w.Hwnd64 ("{0}-{1}-{2}" -f $Prefix, $i, $safe)
-        $i++
-    }
-}
-
-function Get-Root([int64]$Hwnd64) {
-    return [System.Windows.Automation.AutomationElement]::FromHandle([SeamWin]::P($Hwnd64))
-}
-
-function Find-Name($Root, [string]$Name) {
-    if ($null -eq $Root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
-    return $Root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-}
-
-function Wait-Name([int64]$Hwnd64, [string]$Name, [int]$Ms = 3000) {
-    $deadline = (Get-Date).AddMilliseconds($Ms)
-    do {
-        $el = Find-Name (Get-Root $Hwnd64) $Name
-        if ($null -ne $el) { return $el }
-        Start-Sleep -Milliseconds 120
-    } while ((Get-Date) -lt $deadline)
-    return $null
-}
-
-function Get-ListItemAncestor($El) {
-    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-    $cur = $El
-    while ($null -ne $cur) {
-        try {
-            if ($cur.Current.ControlType.ProgrammaticName -eq 'ControlType.ListItem') { return $cur }
-        } catch { return $El }
-        $cur = $walker.GetParent($cur)
-    }
-    return $El
-}
-
-function Invoke-El($El, [string]$What) {
-    if ($null -eq $El) { throw "HARVEST_MISS: no UIA element for $What" }
-    # InvokePattern or a loud miss - never a bounds click.
-    $El.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    Write-Host "invoke $What"
-    Start-Sleep -Milliseconds 400
-}
-
 function Open-Palette($Session) {
     [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
     $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = 0x50; ctrl = $true; shift = $true }
@@ -133,7 +73,7 @@ function Set-PaletteFilter([int64]$Hwnd64, [string]$Text) {
     # ahead of the palette in the tree.
     $cond = New-Object System.Windows.Automation.PropertyCondition(
         [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'SearchBox')
-    $edit = (Get-Root $Hwnd64).FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    $edit = (Get-UiaRoot $Hwnd64).FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
     if ($null -eq $edit) { throw 'HARVEST_MISS: no SearchBox in the palette' }
     $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Text)
     Write-Host "filter '$Text'"
@@ -156,7 +96,7 @@ function Invoke-PaletteCommand($Session, [int64]$Hwnd64, [string]$Filter, [strin
 # The caption's Close is also named "Close"; a dialog's own sits below it.
 function Find-DialogCloseButton([int64]$Hwnd64) {
     $rc = [SeamWin]::RectOf($Hwnd64)
-    $root = Get-Root $Hwnd64
+    $root = Get-UiaRoot $Hwnd64
     if ($null -eq $rc -or $null -eq $root) { return $null }
     $cond = New-Object System.Windows.Automation.PropertyCondition(
         [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -217,14 +157,14 @@ try {
     $searchBar = $null -ne (Wait-Name $hwnd64 'Search scrollback')
     Write-Host "searchBar=$searchBar"
     Shot $hwnd64 '01-search'
-    $closeSearch = Find-Name (Get-Root $hwnd64) 'Close search'
+    $closeSearch = Find-Name (Get-UiaRoot $hwnd64) 'Close search'
     if ($null -ne $closeSearch) { Invoke-El $closeSearch 'Close search' }
 
     Invoke-PaletteCommand $session $hwnd64 'inspector' 'Toggle Inspector'
     $extras = Wait-Extras $pid32 $hwnd64 3000
     Shot-Pid $pid32 '02-inspector'
     $inspectorOpened = @($extras | Where-Object { $_.Title -match 'Inspector' }).Count -gt 0
-    $inspectorNotice = $null -ne (Find-Name (Get-Root $hwnd64) 'Inspector unavailable')
+    $inspectorNotice = $null -ne (Find-Name (Get-UiaRoot $hwnd64) 'Inspector unavailable')
     Write-Host "inspector window=$inspectorOpened notice=$inspectorNotice"
     $extraTitles += @($extras | ForEach-Object { $_.Title })
     Close-Extras $pid32 $hwnd64
@@ -239,8 +179,8 @@ try {
 
     Invoke-PaletteCommand $session $hwnd64 'keyboard' 'Keyboard Shortcuts'
     $cheatsheet = $null -ne (Wait-Name $hwnd64 'Search shortcuts...' 4000)
-    $copyMd = $null -ne (Find-Name (Get-Root $hwnd64) 'Copy as Markdown')
-    $saveMd = $null -ne (Find-Name (Get-Root $hwnd64) 'Save...')
+    $copyMd = $null -ne (Find-Name (Get-UiaRoot $hwnd64) 'Copy as Markdown')
+    $saveMd = $null -ne (Find-Name (Get-UiaRoot $hwnd64) 'Save...')
     Write-Host "cheatsheet=$cheatsheet copy=$copyMd save=$saveMd"
     Shot $hwnd64 '04-cheatsheet'
     $close = Find-DialogCloseButton $hwnd64
