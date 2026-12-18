@@ -145,6 +145,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// marks rows with a blinking cell dirty so they rebuild.
         text_blink_visible: bool = true,
 
+        /// Whether the last update saw at least one visible row holding a
+        /// cell with the SGR 5 blink flag. The renderer thread arms its text
+        /// blink timer only while this holds, so an idle surface stops waking.
+        has_blinking_text: bool = false,
+
         /// True if the window is visible.
         visible: bool,
 
@@ -2072,9 +2077,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // SGR 5 blink: the renderer thread's blink timer toggles the text
             // phase alongside the cursor phase. When it changes, rows that
             // hold a blinking cell rebuild so their foreground follows the
-            // phase; rows without one stay cached.
+            // phase; rows without one stay cached. The same walk records
+            // whether any row blinks at all, so the thread can arm its text
+            // timer only while there is something to blink.
             if (self.text_blink_visible != text_blink_visible) {
                 self.text_blink_visible = text_blink_visible;
+                var any_blink = false;
                 const row_data = self.terminal_state.row_data.slice();
                 const row_cells = row_data.items(.cells);
                 const row_dirty = row_data.items(.dirty);
@@ -2088,11 +2096,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     ) |raw, style| {
                         if (!raw.hasStyling()) continue;
                         if (style.flags.blink) {
+                            any_blink = true;
                             dirty.* = true;
                             break;
                         }
                     }
                 }
+                self.has_blinking_text = any_blink;
+            } else if (self.terminal_state.dirty != .false) {
+                // A terminal update can add or remove the last blinking row
+                // without a phase flip; rescan then. Idle frames skip this.
+                self.has_blinking_text = self.anyBlinkingRow();
             }
 
             // Latch whether the terminal has produced its first content yet.
@@ -2289,6 +2303,28 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Start the display link now that the rebuilt frame is ready.
             self.syncDisplayLink(null, null);
+        }
+
+        /// Whether any visible row currently holds a styled cell with the
+        /// SGR 5 blink flag set.
+        fn anyBlinkingRow(self: *Self) bool {
+            const row_data = self.terminal_state.row_data.slice();
+            for (row_data.items(.cells)) |*cells| {
+                const cell_slice = cells.slice();
+                for (
+                    cell_slice.items(.raw),
+                    cell_slice.items(.style),
+                ) |raw, style| {
+                    if (raw.hasStyling() and style.flags.blink) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Whether the last frame had at least one visible blinking cell. The
+        /// renderer thread arms its text blink timer only while true.
+        pub fn hasBlinkingText(self: *Self) bool {
+            return self.has_blinking_text;
         }
 
         /// Draw the frame to the screen.
