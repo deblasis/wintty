@@ -324,6 +324,9 @@ pub const SgrStack = struct {
     /// pop restores nothing. A program can push without limit, so the
     /// counters saturate at their maximum instead of wrapping: a wrapped
     /// depth would make a later pop restore an entry that was never pushed.
+    /// The counters stop at 65,535: a program pushing further keeps the
+    /// stack safe (no wrap, no out-of-bounds) and only differs from xterm's
+    /// unbounded int in the depth it reports for pops past that point.
     used: u16 = 0,
     /// The highest number of entries ever used.
     last: u16 = 0,
