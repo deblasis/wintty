@@ -28,25 +28,6 @@ public class VerticalTabGroupHeaderWiringTests
         source.Root.DescendantNodes().OfType<PropertyDeclarationSyntax>()
             .Single(p => p.Identifier.ValueText == name);
 
-    /// <summary>The switch arms are the routing: one row kind per projection kind.</summary>
-    [Fact]
-    public void Headers_AreFlatTopLevelItems_InProjectionOrder()
-    {
-        var rebuild = Strip().Method("RebuildAllItems");
-        var walk = rebuild.Calls("TabStripProjection.GroupedRows").Single();
-        var cases = walk.Ancestors().OfType<ForEachStatementSyntax>().First()
-            .Statement.DescendantNodes().OfType<SwitchSectionSyntax>().ToList();
-        Assert.Equal(2, cases.Count);
-
-        var headerArm = cases.Single(s => s.Labels.ToString().Contains("ProjectedRow.Header"));
-        Assert.Contains("ProjectedRow.Header { Group: { } group }", headerArm.Labels.ToString());
-        Assert.Contains("AddGroupRow(group);", headerArm.ToString());
-
-        var itemArm = cases.Single(s => s.Labels.ToString().Contains("ProjectedRow.Item"));
-        Assert.Contains("ProjectedRow.Item { Tab: { } tab }", itemArm.Labels.ToString());
-        Assert.Contains("AddItem(tab);", itemArm.ToString());
-    }
-
     /// <summary>
     /// A selected header would blank the active row's paint while the
     /// manager's active tab did not move; and the ItemStatus polarity is

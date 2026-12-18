@@ -200,13 +200,12 @@ public class TabHorizontalMotionWiringTests
 
     /// <summary>
     /// The collapse swap fades what appears and lingers over nothing.
-    /// The chip fades in where it mints; a retiring chip arms the swap
-    /// flag and the rebuild that re-enters its members fades exactly
-    /// those -- rows the strip did not hold -- and never its own repair
-    /// re-adds. The flag is cleared by the pass that consumed it, so a
-    /// retirement with nothing to re-enter cannot fade some later pass.
-    /// Removals are immediate: TabView has no item exit, and neither the
-    /// chip's nor a tab's removal fades.
+    /// The chip fades in where it mints, and removals are immediate:
+    /// TabView has no item exit, and neither the chip's nor a tab's
+    /// removal fades. Which rows a rebuild fades, and the swap flag's
+    /// lifetime, are the strip engine's and are tested there
+    /// (TabStripEngineTests.RebuildFromManager_fades_only_rows_the_swap_revealed_and_not_held_rows,
+    /// ReconcileOrder_clears_the_swap_fade_flag_even_with_no_rows_to_repair).
     /// </summary>
     [Fact]
     public void TheSwapFadesWhatAppears_AndItsClearIsPassOwned()
@@ -217,24 +216,11 @@ public class TabHorizontalMotionWiringTests
         Assert.Equal("chip", mint.Call("FadeInAppearing").Arg(0));
 
         var retire = host.Method("RemoveGroupChip");
-        Assert.Single(retire.AssignsTo("_swapFadePending"));
         Assert.Empty(retire.Calls("FadeInAppearing"));
-        Assert.Empty(host.Method("RemoveItem").Calls("FadeInAppearing"));
-
-        var rebuild = host.Method("RebuildStripFromManager");
-        var fade = rebuild.Calls("FadeInAppearing").Single();
-        var guard = Assert.IsType<IfStatementSyntax>(
-            fade.Ancestors().OfType<IfStatementSyntax>().First());
-        Assert.Equal("_swapFadePending && !held.Contains(item)",
-            guard.Condition.ToString());
-
-        // Only the pass's own clear counts: the catch's deferred rebuild
-        // lands in a lambda that also clears the flag for its deferred
-        // landing, and that pair is not this pass's clear.
-        var clear = host.Method("ReconcileStripOrder").AssignsTo("_swapFadePending")
-            .Where(a => !a.Ancestors().OfType<ParenthesizedLambdaExpressionSyntax>().Any())
-            .Single();
-        Assert.Equal("false", clear.Right.ToString());
+        // A tab's removal is the host's removal adapter (the fenced remove
+        // itself is the engine's); it takes the row out and fades nothing.
+        Assert.Empty(host.Method("RemoveTabElement").Calls("FadeInAppearing"));
+        Assert.Empty(host.Method("ForgetTabElement").Calls("FadeInAppearing"));
 
         // What appears arrives on the fade token -- the crossfade the
         // pin flight's handoff uses -- not on a duration of its own.

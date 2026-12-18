@@ -266,9 +266,11 @@ public class ConsumedCloseKeyWiringTests
     public void HorizontalStrip_AnItemsSelectionRaisesBeforeItActivates()
     {
         var host = ShellSource.Load("Tabs.TabHost.xaml.cs");
+        // That an item's selection reaches ActivateFromSelection, and
+        // nothing else reaches the manager directly, is the strip engine's
+        // selection decision now (TabStripEngineTests:
+        // Selection_of_a_tab_activates_it_without_landing_selection).
         Assert.Equal(Signal + ".RaiseForHeldKeys", AssertRaisesFirst(host, "ActivateFromSelection"));
-        Assert.Single(CallsTo(host.Method("OnSelectionChanged"), "ActivateFromSelection"));
-        Assert.Empty(CallsTo(host.Method("OnSelectionChanged"), "_manager.Activate"));
     }
 
     [Fact]

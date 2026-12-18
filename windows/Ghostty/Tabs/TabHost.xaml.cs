@@ -37,11 +37,12 @@ namespace Ghostty.Tabs;
 /// sharing this same TabManager; LayoutCoordinator cross-fades between
 /// the two.
 /// </summary>
-internal sealed partial class TabHost : UserControl, ITabHost
+internal sealed partial class TabHost : UserControl, ITabHost, ITabStripSyncHost
 {
     private readonly TabManager _manager;
     private readonly PaneActionRouter _router;
     private readonly DialogTracker _dialogs;
+    private readonly TabStripEngine _engine;
     private readonly Dictionary<TabModel, TabViewItem> _itemByModel = new();
     // Header title TextBlock per tab. Kept so ApplyShellTheme can update
     // the Foreground directly without replacing the StackPanel header
@@ -78,10 +79,6 @@ internal sealed partial class TabHost : UserControl, ITabHost
     // above alone no longer describe what TabItems holds.
     private readonly Dictionary<TabGroup, ChipVisuals> _chipByGroup = new();
 
-    // Groups this strip is listening to. Deliberately not keyed off
-    // _chipByGroup: see ReconcileGroupHooks for why the two must not
-    // share a lifetime.
-    private readonly HashSet<TabGroup> _hookedGroups = new();
 
     // The 2px group rail per tab, in the header's top slot. Kept like the
     // header TextBlock so a group change repaints the live element instead
@@ -110,7 +107,6 @@ internal sealed partial class TabHost : UserControl, ITabHost
     private sealed record ChipVisuals(
         TabViewItem Item, TextBlock Title, TextBlock Count, Border Swatch, FontIcon Chevron);
 
-    private bool _suppressSelectionEvent;
     // From the process-wide factory rather than injected: this control is
     // built before DI contexts exist and logs one terminal condition only.
     private readonly ILogger _log =
@@ -362,21 +358,16 @@ internal sealed partial class TabHost : UserControl, ITabHost
         _router = router;
         _dialogs = dialogs;
 
+        _engine = new TabStripEngine(manager, this);
+        _engine.GroupPropertyChanged += OnGroupPropertyChanged;
+
         foreach (var t in _manager.Tabs) AddItem(t);
         SelectActive();
 
-        // ReconcileChips rides every manager event because chip presence
-        // is a projection function all four can move: a restore can
-        // arrive grouped, a close can retire a run's last member, a move
-        // can join a chip'd run, and activation is what decides which
-        // collapsed run shows its member versus its chip. The events
-        // raise whether or not this host is the visible layout, so the
-        // strip stays in step while hidden; RefreshSeam re-derives the
-        // whole pass as belt and braces.
-        _manager.TabAdded += (_, t) => { AddItem(t); ReconcileChips(); ReconcileStripOrder(); SelectActive(); QueueBridgeUpdate(); };
-        _manager.TabRemoved += (_, t) => { RemoveItem(t); ReconcileChips(); ReconcileStripOrder(); ApplyPinZoneChrome(); QueueBridgeUpdate(); };
-        _manager.TabMoved += (_, e) => { MoveItem(e.tab, e.to); ReconcileChips(); ReconcileStripOrder(); ApplyPinZoneChrome(); QueueBridgeUpdate(); };
-        _manager.ActiveTabChanged += (_, _) => { ReconcileChips(); ReconcileStripOrder(); SelectActive(); QueueBridgeUpdate(); };
+        // The engine owns the manager subscriptions and re-derives chip
+        // presence, order and selection on every event, whether or not this
+        // host is the visible layout. RefreshSeam carries the same pass as
+        // belt and braces.
 
         // Every one of the calls above can run before the strip has arranged,
         // and the bridge is placed from the selected item's layout slot, so
@@ -387,7 +378,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
         // deaf to its groups is the #871 shape again by a second door.
         Loaded += (_, _) =>
         {
-            ReconcileGroupHooks();
+            _engine.HookGroups();
             QueueBridgeUpdate();
         };
         TabViewControl.SizeChanged += (_, _) => UpdateSelectedTabBridge();
@@ -398,7 +389,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
         Unloaded += (_, _) =>
         {
             FinishLift("teardown");
-            UnhookAllGroups();
+            _engine.UnhookAllGroups();
             if (_tabStripScroller is { } scroller)
             {
                 scroller.ViewChanged -= OnTabStripScrollerViewChanged;
@@ -745,8 +736,8 @@ internal sealed partial class TabHost : UserControl, ITabHost
                 // reconcile's SelectActive neighbors already run -- but a
                 // move that lands neither selection nor chip still needs
                 // the line to follow the tab, so paint it here too.
-                ReconcileChips();
-                ReconcileStripOrder();
+                _engine.ReconcileChips();
+                _engine.ReconcileOrder();
                 ApplyTabChrome(item, headerPanel, tab,
                     ReferenceEquals(tab, _manager.ActiveTab));
                 // The run the tab sits in rides ItemStatus, so leaving this
@@ -784,38 +775,6 @@ internal sealed partial class TabHost : UserControl, ITabHost
         AutomationProperties.SetItemStatus(item, TabAccessibleText.Status(tab));
     }
 
-    private void RemoveItem(TabModel tab)
-    {
-        if (!_itemByModel.TryGetValue(tab, out var item)) return;
-        // The row leaving is the SELECTED one whenever the closing tab is
-        // the active tab, and CloseTab raises TabRemoved before it picks
-        // the next active tab, so WinUI's synchronous re-target raise
-        // inside this Remove would reach OnSelectionChanged as if a user
-        // had clicked: Activate runs for whatever the re-target picked,
-        // ahead of the manager's own next-choice rule (the steal happens
-        // while _activeTab still names the closing tab), and a re-target
-        // onto a collapsed run's chip is read as the expand gesture. The
-        // manager row and the strip row leave together, so counts agree
-        // and the presence refusal never fires: the damage is silent.
-        // Fenced saved-and-restored like MoveItem's swap; the manager's
-        // own ActiveTabChanged, raised once CloseTab picks the next tab,
-        // lands the selection.
-        var outerSuppress = _suppressSelectionEvent;
-        _suppressSelectionEvent = true;
-        try
-        {
-            TabViewControl.TabItems.Remove(item);
-        }
-        finally
-        {
-            _suppressSelectionEvent = outerSuppress;
-        }
-        _itemByModel.Remove(tab);
-        _headerTextByModel.Remove(tab);
-        _iconRowByModel.Remove(tab);
-        _railByModel.Remove(tab);
-        // PaneHost detach from the shared container is MainWindow's job.
-    }
 
     // -----------------------------------------------------------------
     // The group run label. The rules live in
@@ -1029,105 +988,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
         // re-enter through the rebuild that follows, and that pass fades
         // them in. The removal itself stays immediate -- TabView has no
         // item exit, and a retiring chip must not linger.
-        _swapFadePending = true;
         TabViewControl.TabItems.Remove(chip.Item);
-    }
-
-    /// <summary>
-    /// Chip presence, the pass before every order pass: build the chips
-    /// the projection names, retire the ones it dropped, and re-read every
-    /// survivor. The standing subscriptions keep this current event by
-    /// event; it stays a pass so a rebuild and the switch-on seam refresh
-    /// can re-derive presence outright instead of trusting the events.
-    /// </summary>
-    /// <summary>
-    /// Listen to every group the manager holds, collapsed or not, and drop
-    /// the ones it no longer does.
-    ///
-    /// The hook used to be minted with the chip, which made it circular:
-    /// an expanded run has no chip, so nothing was listening when its
-    /// collapse bit flipped, so no chip was ever minted for it. The strip
-    /// went on rendering the run's members until some unrelated tab event
-    /// or a layout switch's <see cref="RefreshSeam"/> re-derived presence
-    /// -- which is why a collapse looked like it only took hold on the way
-    /// INTO horizontal, showing the run expanded for the length of the
-    /// switch and folding it at the landing (issue #871). Chip presence is
-    /// a projection of the collapse bit, so the listener has to outlive
-    /// the chip rather than be minted by it.
-    ///
-    /// Idempotent, and cheap enough to ride the presence pass: the set is
-    /// as long as the window has groups.
-    /// </summary>
-    private void ReconcileGroupHooks()
-    {
-        foreach (var group in _hookedGroups.ToArray())
-        {
-            if (_manager.Groups.Contains(group)) continue;
-            group.PropertyChanged -= OnGroupPropertyChanged;
-            _hookedGroups.Remove(group);
-        }
-        foreach (var group in _manager.Groups)
-            if (_hookedGroups.Add(group))
-                group.PropertyChanged += OnGroupPropertyChanged;
-    }
-
-    /// <summary>
-    /// Stop listening to every group on the way out. The manager outlives
-    /// this strip (a layout switch keeps both hosts, and a window teardown
-    /// disposes them in an order this control does not own), so a live
-    /// subscription would hold the whole strip alive through the group.
-    /// </summary>
-    private void UnhookAllGroups()
-    {
-        foreach (var group in _hookedGroups)
-            group.PropertyChanged -= OnGroupPropertyChanged;
-        _hookedGroups.Clear();
-    }
-
-    private void ReconcileChips()
-    {
-        // Presence first needs to be able to HEAR: hooking here means the
-        // pass that reads the collapse bit is also the pass that arms the
-        // listener for the next change to it.
-        ReconcileGroupHooks();
-
-        var desired = new HashSet<TabGroup>();
-        foreach (var row in TabStripProjection.HorizontalRows(_manager))
-            if (row is TabStripProjection.HorizontalRow.Chip { Group: { } group })
-                desired.Add(group);
-
-        // The swap's mutations raise SelectionChanged -- hiding the
-        // previously-active member removes the SELECTED item, and TabView
-        // re-targets its selection synchronously. Suppressed here, the
-        // raise cannot re-enter Activate and chain a second reconcile
-        // onto a strip this pass is still mid-swap on. Saved and
-        // restored, not disarmed: this pass runs inside
-        // RebuildStripFromManager's own fence window on the rebuild path,
-        // and a naive disarm there would cut the outer window short (the
-        // RemoveGroupChip fence lesson, at the pass that owns the swap).
-        var outerSuppress = _suppressSelectionEvent;
-        _suppressSelectionEvent = true;
-        try
-        {
-            foreach (var group in _chipByGroup.Keys.ToArray())
-                if (!desired.Contains(group))
-                {
-                    RemoveGroupChip(group);
-                    RestoreRunMembers(group);
-                }
-            foreach (var group in desired)
-                if (!_chipByGroup.ContainsKey(group))
-                {
-                    AddGroupChip(group);
-                    HideRunMembers(group);
-                }
-        }
-        finally
-        {
-            _suppressSelectionEvent = outerSuppress;
-        }
-        foreach (var group in desired)
-            RefreshChip(group);
     }
 
     /// <summary>
@@ -1155,7 +1016,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
     /// restore spends it: each re-entering row fades in, the swap's
     /// appear-hand.
     /// </summary>
-    private void RestoreRunMembers(TabGroup group)
+    private void RestoreRunMembers(TabGroup group, bool fade)
     {
         foreach (var member in _manager.MembersOf(group))
         {
@@ -1163,14 +1024,13 @@ internal sealed partial class TabHost : UserControl, ITabHost
                 && !TabViewControl.TabItems.Contains(item))
             {
                 TabViewControl.TabItems.Add(item);
-                if (_swapFadePending) FadeInAppearing(item);
+                if (fade) FadeInAppearing(item);
             }
         }
     }
 
-    private void OnGroupPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    private void OnGroupPropertyChanged(TabGroup group, PropertyChangedEventArgs e)
     {
-        if (sender is not TabGroup group) return;
         if (e.PropertyName == nameof(TabGroup.IsCollapsed))
         {
             // Only the bit changes what the strip HOLDS: expanding retires
@@ -1180,8 +1040,8 @@ internal sealed partial class TabHost : UserControl, ITabHost
             // A collapse is a hide rule for the label: the run it named
             // is about to stop being a run of visible members.
             ApplyLabelPhase(_labelRules.Collapsed());
-            ReconcileChips();
-            ReconcileStripOrder();
+            _engine.ReconcileChips();
+            _engine.ReconcileOrder();
         }
         else
         {
@@ -1292,7 +1152,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
     /// </summary>
     internal void CollapseGroupFromCommand(TabGroup group, bool collapsed)
     {
-        if (_stripDragActive) return; // the strip stands down under a drag
+        if (_engine.IsDragActive) return; // the strip stands down under a drag
         if (_manager.Groups.Contains(group) && group.IsCollapsed != collapsed)
             _manager.CollapseGroup(group, collapsed);
         if (_chipByGroup.TryGetValue(group, out var chip))
@@ -1301,73 +1161,6 @@ internal sealed partial class TabHost : UserControl, ITabHost
             SelectActive();
     }
 
-    private void MoveItem(TabModel tab, int to)
-    {
-        if (!_itemByModel.TryGetValue(tab, out var item)) return;
-        var current = TabViewControl.TabItems.IndexOf(item);
-        // The event's index counts TABS; the strip's slots also hold
-        // chips, so the raw `to` is not a slot index and must not reach a
-        // strip comparison. The projection translates it, and answers -1
-        // for a tab its run's chip hides: no slot equals -1, so the
-        // in-place guard declines that case and the reconcile below
-        // re-derives the strip -- the chip stands, the stray slot goes.
-        var slot = TabStripProjection.ModelIndexToVisibleIndex(_manager, to);
-        // A drag drop raises this event after TabView has applied the
-        // move itself, so the common case is in-place, and re-inserting
-        // at the index the item already occupies churns the strip for
-        // nothing. But "in-place" is measured against the moved item only
-        // -- Normalize can have repaired the rest of the strip around it
-        // (group re-gather), so the early return still runs the reconcile.
-        if (current == slot)
-        {
-            ReconcileStripOrder();
-            return;
-        }
-        if (slot >= 0)
-        {
-            // The moved row is usually the SELECTED one: a pin relocates
-            // the active tab, and a keyboard move relocates whatever holds
-            // selection. WinUI re-targets the strip selection synchronously
-            // when the selected item leaves TabItems, so an unfenced swap
-            // raises SelectionChanged between the Remove and the Insert;
-            // that raise is not intent, but OnSelectionChanged reads it as
-            // one, Activate runs its whole reconcile pass against a strip
-            // that is one row short, and the projection's presence refusal
-            // fires: the "strip order reconcile failed" Err and the
-            // mass-reparenting rebuild that follows it. The drag engine
-            // stands these raises down with _stripDragActive for its own
-            // remove-then-insert commits; a manager-driven relocation is
-            // the same raise class and owes the same fence. Saved and
-            // restored, not disarmed: this can run inside the reconcile's
-            // own fence window, and a naive disarm would cut it short.
-            var outerSuppress = _suppressSelectionEvent;
-            _suppressSelectionEvent = true;
-            try
-            {
-                TabViewControl.TabItems.Remove(item);
-                TabViewControl.TabItems.Insert(slot, item);
-            }
-            finally
-            {
-                _suppressSelectionEvent = outerSuppress;
-            }
-        }
-        // _paneHostContainer order does not matter — Visibility picks
-        // the active one. No reorder needed there.
-
-        // The event's indices are the raw op's, and Normalize may have
-        // repaired further than the op asked; the reconcile re-derives
-        // the strip from the manager's state and owns the last word.
-        ReconcileStripOrder();
-
-        // The fence swallowed the swap's own raise, so the strip selection
-        // sits wherever WinUI's re-target left it while the manager's
-        // active tab never moved. Land it once the strip has settled, the
-        // same debt the drag release pays after its own commits: a
-        // relocation is not a tab switch, and the strip must not keep
-        // saying it was one.
-        SelectActive();
-    }
 
     /// <summary>A row's trace name: which kind, and whose. A chip and a
     /// tab can carry the same title, so the kind prefix is the identity.
@@ -1379,169 +1172,6 @@ internal sealed partial class TabHost : UserControl, ITabHost
         _ => row?.GetType().Name ?? "null",
     };
 
-    /// <summary>
-    /// Bring TabItems back into the order the projection holds, chips
-    /// included -- a chip occupies a slot, so the flat tab list stopped
-    /// describing the strip the run chips landed. The repair for every
-    /// seam where the two can disagree: Normalize's silent relocations
-    /// after a raw move, TabView's own reorder that the manager refused
-    /// or clamped, and chip presence drift. Zero ops when they already
-    /// agree, so the calls on the happy paths cost one comparison per
-    /// row.
-    /// </summary>
-    private void ReconcileStripOrder()
-    {
-        var repairedRows = 0;
-        var rebuilt = false;
-        var actualOrder = new List<string>();
-        // ListView drops its selection when the selected item is removed
-        // and does not restore it on re-insert; live, that drop surfaces
-        // as an activation of whatever TabView picked instead. A repair
-        // must never read as a tab switch.
-        _suppressSelectionEvent = true;
-        try
-        {
-            // The desired slot sequence off the projection: items AND
-            // chips. A row this host holds no element for is skew an
-            // order pass cannot repair -- counts can agree while a row is
-            // missing on both sides -- so the miss flag and the count
-            // funnel into one refusal, and the refusal is the rebuild.
-            var desired = new List<object>(TabViewControl.TabItems.Count);
-            var missing = false;
-            foreach (var row in TabStripProjection.HorizontalRows(_manager))
-            {
-                switch (row)
-                {
-                    case TabStripProjection.HorizontalRow.Chip { Group: { } group }:
-                        if (_chipByGroup.TryGetValue(group, out var chip))
-                            desired.Add(chip.Item);
-                        else
-                            missing = true;
-                        break;
-                    case TabStripProjection.HorizontalRow.Item { Tab: { } tab }:
-                        if (_itemByModel.TryGetValue(tab, out var item))
-                            desired.Add(item);
-                        else
-                            missing = true;
-                        break;
-                }
-                if (missing) break;
-            }
-            if (missing || TabViewControl.TabItems.Count != desired.Count)
-                throw new InvalidOperationException(
-                    "TabHost reconcile: the strip and the projection hold " +
-                    "different rows. Order is repairable; presence skew " +
-                    "is a wiring bug, not a projection.");
-            // The strip's order as the pass found it, taken before any
-            // repair: the repair trace's "actual" half must describe what
-            // was wrong, not the already-fixed strip.
-            if (TabDragTrace.Enabled)
-                actualOrder.AddRange(TabViewControl.TabItems.Select(RowName));
-            for (var i = 0; i < desired.Count; i++)
-            {
-                if (ReferenceEquals(TabViewControl.TabItems[i], desired[i])) continue;
-                // Counts agreeing is not presence agreeing: a stray element
-                // no desired row names removes nothing here and would ride
-                // out the pass stranded with the repair flag claiming
-                // health. Same refusal as above, same funnel.
-                if (!TabViewControl.TabItems.Remove(desired[i]))
-                    throw new InvalidOperationException(
-                        "TabHost reconcile: the strip holds a row the " +
-                        "projection does not name. Order is repairable; " +
-                        "presence skew is a wiring bug, not a projection.");
-                TabViewControl.TabItems.Insert(i, desired[i]);
-                repairedRows++;
-            }
-            if (repairedRows > 0)
-                TabDragTrace.Line($"COMMIT reconcile repaired={repairedRows} " +
-                    $"desired=[{string.Join(",", desired.Select(RowName))}] " +
-                    $"actual=[{string.Join(",", actualOrder)}]");
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or KeyNotFoundException)
-        {
-            // Skew is not producible today: the subscriptions and the
-            // handlers above hold presence in step. The projection keeps
-            // its refusal as the contract; here a terminal's strip must
-            // not die, so rebuild from the manager.
-            _log.LogReconcileFailed(ex);
-            // The skew is named in the log; this line is the trace half
-            // of the same fact -- the rebuild is the last resort, and a
-            // rung that lands one must be able to see it fire.
-            TabDragTrace.Line($"DIAG reconcile failed items={TabViewControl.TabItems.Count} " +
-                $"ex={ex.Message}");
-            // The rebuild may land inside MUXC's still-open container
-            // state (the raise that led here came from a strip commit).
-            // The retry yields off the foreign frame; every attempt
-            // carries its own saved/restored selection fence and re-reads
-            // manager truth at run time.
-            ReconcileRetry.Rebuild(
-                "horizontal rebuild",
-                () =>
-                {
-                    var outerSuppress = _suppressSelectionEvent;
-                    _suppressSelectionEvent = true;
-                    try { RebuildStripFromManager(); }
-                    finally { _suppressSelectionEvent = outerSuppress; }
-                },
-                () =>
-                {
-                    _swapFadePending = false;
-                    SelectActive();
-                    TabDragTrace.Line("COMMIT reconcile rebuilt from manager");
-                },
-                m => TabDragTrace.Line($"DIAG {m}"),
-                next => global::Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().TryEnqueue(
-                    global::Microsoft.UI.Dispatching.DispatcherQueuePriority.Normal,
-                    () => next()));
-            return;
-        }
-        finally
-        {
-            _suppressSelectionEvent = false;
-        }
-        // The swap pass ends here, whatever it did: a chip that retired
-        // without a rebuild (a run's last member closed; nothing
-        // re-entered) must not fade some later pass's re-adds. One
-        // clear, owned by the pass, so the flag can never outlive the
-        // retirement that set it.
-        _swapFadePending = false;
-        if (repairedRows > 0 || rebuilt) SelectActive();
-    }
-
-    /// <summary>
-    /// The reconcile's last resort: rebuild TabItems in projection order
-    /// from the rows this host owns -- chips included, else a rebuild
-    /// would silently drop every group's chip from the strip -- repairing
-    /// skew in both directions (a row the strip lost, an element the
-    /// manager does not hold).
-    /// </summary>
-    private void RebuildStripFromManager()
-    {
-        // Presence first: the walk below reads chips this host must hold.
-        ReconcileChips();
-        // The swap's appear-hand is measured against the slots this pass
-        // started with: a row the strip did not hold is one the chip <->
-        // members swap just revealed, and it fades in. Every other
-        // re-add is the rebuild's own repair, and a repair is not motion.
-        var held = new HashSet<object>(TabViewControl.TabItems);
-        TabViewControl.TabItems.Clear();
-        foreach (var row in TabStripProjection.HorizontalRows(_manager))
-        {
-            switch (row)
-            {
-                case TabStripProjection.HorizontalRow.Chip { Group: { } group }
-                    when _chipByGroup.TryGetValue(group, out var chip):
-                    TabViewControl.TabItems.Add(chip.Item);
-                    break;
-                case TabStripProjection.HorizontalRow.Item { Tab: { } tab }
-                    when _itemByModel.TryGetValue(tab, out var item):
-                    TabViewControl.TabItems.Add(item);
-                    if (_swapFadePending && !held.Contains(item))
-                        FadeInAppearing(item);
-                    break;
-            }
-        }
-    }
 
     private void SelectActive()
     {
@@ -1582,8 +1212,8 @@ internal sealed partial class TabHost : UserControl, ITabHost
         // The already-selected arm has no such event, and it is the one a
         // remove/re-insert lands on: WinUI re-targets the strip selection
         // synchronously as the selected item leaves TabItems, so a member
-        // restored by RestoreRunMembers, ReconcileStripOrder's repair or
-        // the rebuild comes back ALREADY being SelectedItem. Returning
+        // restored by RestoreRunMembers, the order pass's repair or the
+        // rebuild comes back ALREADY being SelectedItem. Returning
         // there left the claim unpainted, and the fallback is transparent
         // by design (the stock selected fill is overridden to Transparent
         // precisely so the real one can only come from the per-item
@@ -1591,9 +1221,9 @@ internal sealed partial class TabHost : UserControl, ITabHost
         // until a resize, a hover or a tab switch re-evaluated the state
         // group -- #1283, where the titles and the seam cover drew anyway
         // because those are direct assignments. Hence the nudge: it is
-        // this arm's visual-state lever, it carries its own
-        // _suppressSelectionEvent fence, and the arm below deliberately
-        // does not also nudge, because toggling twice for one activation
+        // this arm's visual-state lever, it carries its own selection
+        // fence, and the arm below deliberately does not also nudge,
+        // because toggling twice for one activation
         // would flicker the field's settle.
         if (ReferenceEquals(TabViewControl.SelectedItem, item))
         {
@@ -1602,9 +1232,9 @@ internal sealed partial class TabHost : UserControl, ITabHost
         }
         else
         {
-            _suppressSelectionEvent = true;
+            _engine.SetSelectionSuppressed(true);
             TabViewControl.SelectedItem = item;
-            _suppressSelectionEvent = false;
+            _engine.SetSelectionSuppressed(false);
             OnSelectionLanded(item);
         }
     }
@@ -1775,9 +1405,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
         // find nothing. It exists for drift a missed subscription cannot
         // confess to: re-derive presence, order, and selection from the
         // projection before the seam reads a slot.
-        ReconcileChips();
-        ReconcileStripOrder();
-        SelectActive();
+        _engine.RefreshSeam();
         QueueBridgeUpdate();
         ArmBridgeRetry();
     }
@@ -1790,7 +1418,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
         // would be a second thing to remember on every one of those doors.
         UpdateGroupFieldTerminals();
 
-        if (_stripDragActive)
+        if (_engine.IsDragActive)
         {
             // Mid-drag the strip's slots are TabView's reorder preview,
             // not the manager's order; placing from them paints the cover
@@ -1938,15 +1566,12 @@ internal sealed partial class TabHost : UserControl, ITabHost
         // Mid-drag the strip's slots are TabView's reorder preview rather
         // than the manager's order, so a run's ends are not where the
         // projection says they are. The drop re-places them -- the same
-        // rule the seam cover above follows, for the same reason.
-        //
-        // Left where they were, rather than collapsed. Falling through to the
-        // tail loop below hid every bar for the length of the gesture while
-        // the wash on the members stayed, so a run read as a tint with no
-        // beginning and no end -- and the vertical field, which returns here,
-        // did not do that. The suppression is the same rule in both strips
-        // now, which is the only way one gesture means one thing.
-        if (_stripDragActive) return;
+        // rule the seam cover above follows, for the same reason. The
+        // engine owns the decision, so this pass asks it before measuring
+        // anything; left where they were rather than collapsed, because
+        // falling through to the tail loop hid every bar for the length of
+        // the gesture while the wash on the members stayed.
+        if (!_engine.ShouldMeasureGroupField()) return;
 
         var used = 0;
         {
@@ -2735,13 +2360,13 @@ internal sealed partial class TabHost : UserControl, ITabHost
     private void NudgeTabViewItemVisual(TabViewItem item)
     {
         if (!ReferenceEquals(TabViewControl.SelectedItem, item)) return;
-        _suppressSelectionEvent = true;
+        _engine.SetSelectionSuppressed(true);
         try
         {
             TabViewControl.SelectedItem = null;
             TabViewControl.SelectedItem = item;
         }
-        finally { _suppressSelectionEvent = false; }
+        finally { _engine.SetSelectionSuppressed(false); }
     }
 
     private SolidColorBrush TabColorForegroundBrush(TabModel tab, bool selected)
@@ -2959,65 +2584,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
     internal Action? FocusReturn { get; set; }
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressSelectionEvent) return;
-        // A live drag holds the strip, and nothing raised while it does is
-        // an intent. The engine's crossings commit through the manager as
-        // they land, each a remove-then-insert on TabItems, and the
-        // selection model's reaction to the remove re-targets the
-        // selection -- raising this event while the dragged tab is still
-        // settling. Acting on that raise would reconcile mid-crossing.
-        // The drag's release is where the selection truth lands instead:
-        // the engine's finish re-asserts the manager's active tab after
-        // the last commit. No MUXC drag batch can be open under the
-        // engine, so the old batch-collision constraint is gone; what
-        // remains is that a crossing's churn is not an intent.
-        if (_stripDragActive)
-        {
-            _stoodDownSelectionRaises++;
-            TabDragTrace.Line($"COMMIT selection stood-down " +
-                $"count={_stoodDownSelectionRaises} item={RowName(TabViewControl.SelectedItem)}");
-            return;
-        }
-        if (TabViewControl.SelectedItem is TabViewItem item)
-        {
-            // A chip's selection is not an activation. Selecting the chip
-            // is the expand gesture: it asks the run to unfold through the
-            // same command path every other source uses -- never an
-            // Activate, and never onto the chip itself.
-            if (item.Tag is TabGroup group)
-            {
-                // Expanding retires this very chip on this same stack: the
-                // command reaches the manager, the group's INPC raise
-                // reconciles, and the chip the selection is parked on is
-                // removed -- which TabView answers by re-targeting the
-                // selection and raising this event again. Unfenced, that
-                // re-entry cascade-expands a neighbouring chip or
-                // activates whatever it picked. Hold the fence across the
-                // command so the nested raises no-op; the SelectActive
-                // after it lands the real active tab once the strip has
-                // settled. This is the one site that can hold a chip
-                // selection, so the fence lives here and not in
-                // RemoveGroupChip, whose disarm would cut short the
-                // reconcile's own fence window during a rebuild.
-                _suppressSelectionEvent = true;
-                try
-                {
-                    _router.RequestCollapseGroup(group, collapsed: false);
-                }
-                finally
-                {
-                    _suppressSelectionEvent = false;
-                }
-                SelectActive();
-                return;
-            }
-            foreach (var (model, vi) in _itemByModel)
-            {
-                if (vi == item) { ActivateFromSelection(model); return; }
-            }
-        }
-    }
+        => _engine.OnSelectionChanged();
 
     /// <summary>
     /// A tab item's selection, which TabView raises for a click, an arrow
@@ -3058,17 +2625,8 @@ internal sealed partial class TabHost : UserControl, ITabHost
         e.Handled = true;
     }
 
-    /// <summary>
-    /// True while the drag engine has the strip. The seam cover derives
-    /// from the active item's arranged slot, and during a drag that slot
-    /// is the engine's crossing preview rather than the manager's order.
-    /// </summary>
-    private bool _stripDragActive;
-
-    // The selection raises a live drag's stand-down has swallowed, since
-    // the last drag began. Every one is a commit's mid-drag churn, and
-    // the count says how much churn a single drop actually produces.
-    private int _stoodDownSelectionRaises;
+    // The strip's drag/selection state (active drag, selection fence,
+    // stand-down count) lives on the engine coordinator.
 
     // The release point the drop-at-a-run fork reads, with the flag that
     // says the point is this drag's own. The engine records a fresh
@@ -3534,8 +3092,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
         TabDragTrace.Line($"DRAG begin index={drag.Machine.Index} " +
             $"rows={drag.Machine.RowCount} run={(drag.Group is null ? "no" : "yes")} motion=" +
             (TabStripMotion.Enabled(SystemAnimationsEnabled(), _highContrast) ? "on" : "off"));
-        _stripDragActive = true;
-        _stoodDownSelectionRaises = 0;
+        _engine.BeginDrag();
         // The label hides HERE, in the begin pass, as a cut: an 83ms fade
         // would overlap the dragged tab's lift, which is the one overlap
         // the label rule exists to forbid.
@@ -3776,23 +3333,30 @@ internal sealed partial class TabHost : UserControl, ITabHost
             TabDragTrace.Line($"COMMIT drop at chip slot={chipSlot}");
             ResolveDropAtChip(drag.Item, chipSlot);
         }
-        _stripDragActive = false;
-        // The drag is over: the cut demand lifts, and hover may show the
-        // label again; every tab's shape is re-derived from its own pin
-        // flag, because a gesture can have pinned or unpinned mid-flight
-        // and a crossing the manager refused raised nothing at all.
-        ApplyLabelPhase(_labelRules.DragEnded());
-        ApplyPinZoneChrome();
-        // The sweep is unconditional: a crossing the manager refused or
-        // clamped raised no TabMoved, so nothing else would run it.
-        ReconcileStripOrder();
+        SettleDragExit();
+        // The bridge re-places itself from the settled strip's slots.
         QueueBridgeUpdate();
-        // The selection landing the stand-down owes: after the commit and
-        // the reconcile, once, the strip resting on the manager's active
-        // tab, a reorder never having switched one.
-        SelectActive();
-        // The settle is decoration and stands last.
-        SettleLift();
+    }
+
+    /// <summary>
+    /// The one landing every live drag's end shares, drop and cancel
+    /// alike: both exits call it, and it ends the drag and then runs the
+    /// steps the engine answers, in the engine's order. The drag is over
+    /// before any step runs; the pinned-shape sweep runs only when a drag
+    /// actually ended; the order sweep is unconditional (a refused crossing
+    /// raised nothing); the selection the stand-down owed lands once the
+    /// strip has settled; the settle is decoration and stands last.
+    /// </summary>
+    private void SettleDragExit()
+    {
+        var steps = _engine.EndDrag();
+        _engine.RunDragExit(
+            steps,
+            restartLabel: () => ApplyLabelPhase(_labelRules.DragEnded()),
+            sweepPinZone: ApplyPinZoneChrome,
+            reconcileOrder: _engine.ReconcileOrder,
+            landSelection: SelectActive,
+            settleLift: SettleLift);
     }
 
     private void CancelHorizontalDrag(string reason)
@@ -3807,12 +3371,7 @@ internal sealed partial class TabHost : UserControl, ITabHost
         ClearJoinDwell();
         if (!wasDragging) return;
         TabDragTrace.Line($"DRAG cancel reason={reason}");
-        _stripDragActive = false;
-        ApplyLabelPhase(_labelRules.DragEnded());
-        ApplyPinZoneChrome();
-        ReconcileStripOrder();
-        SelectActive();
-        SettleLift();
+        SettleDragExit();
     }
 
     /// <summary>
@@ -3962,12 +3521,6 @@ internal sealed partial class TabHost : UserControl, ITabHost
         SpriteVisual Shadow,
         Microsoft.UI.Dispatching.DispatcherQueueTimer Guard);
 
-    // The chip <-> members swap's appear-hand, armed when a chip retires
-    // and consumed by the rebuild that re-enters its members. Cleared at
-    // the end of every reconcile pass: a retirement with nothing to
-    // re-enter (a run's last member closed) must not fade some later
-    // pass's re-adds.
-    private bool _swapFadePending;
 
     private void StartLift(TabViewItem item)
     {
@@ -4684,13 +4237,155 @@ internal sealed partial class TabHost : UserControl, ITabHost
         // up the new brush. Suppress the event to avoid side effects.
         if (TabViewControl.SelectedItem is not null)
         {
-            _suppressSelectionEvent = true;
+            _engine.SetSelectionSuppressed(true);
             var selected = TabViewControl.SelectedItem;
             TabViewControl.SelectedItem = null;
             TabViewControl.SelectedItem = selected;
-            _suppressSelectionEvent = false;
+            _engine.SetSelectionSuppressed(false);
         }
     }
+
+    // ---- ITabStripSyncHost / IStripOrderHost adapter -------------------
+
+    private object? ElementFor(StripRowRef row) => row.Kind switch
+    {
+        StripRowKind.Item => row.Tab is { } tab && _itemByModel.TryGetValue(tab, out var item)
+            ? item : null,
+        StripRowKind.Chip => row.Group is { } group && _chipByGroup.TryGetValue(group, out var chip)
+            ? chip.Item : null,
+        _ => null,
+    };
+
+    int IStripOrderHost.RowCount => TabViewControl.TabItems.Count;
+
+    bool IStripOrderHost.HasRow(StripRowRef row)
+        => ElementFor(row) is not null;
+
+    bool IStripOrderHost.SlotHolds(int index, StripRowRef row)
+        => ReferenceEquals(TabViewControl.TabItems[index], ElementFor(row));
+
+    bool IStripOrderHost.HasAdditionalSkew(IReadOnlyList<StripRowRef> desired) => false;
+
+    bool IStripOrderHost.RemoveRow(StripRowRef row)
+        => ElementFor(row) is { } element && TabViewControl.TabItems.Remove(element);
+
+    void IStripOrderHost.InsertRow(StripRowRef row, int index)
+        => TabViewControl.TabItems.Insert(index, ElementFor(row)!);
+
+    string IStripOrderHost.DescribeRow(StripRowRef row) => RowName(ElementFor(row));
+
+    string IStripOrderHost.DescribeSlot(int index) => RowName(TabViewControl.TabItems[index]);
+
+    bool ITabStripSyncHost.TraceEnabled => TabDragTrace.Enabled;
+
+    void ITabStripSyncHost.Trace(string message) => TabDragTrace.Line(message);
+
+    bool ITabStripSyncHost.HasItem(TabModel tab) => _itemByModel.ContainsKey(tab);
+
+    int ITabStripSyncHost.CurrentSlotOfItem(TabModel tab)
+        => _itemByModel.TryGetValue(tab, out var item)
+            ? TabViewControl.TabItems.IndexOf(item) : -1;
+
+    HashSet<StripRowRef> ITabStripSyncHost.SnapshotHeldRows()
+    {
+        var held = new HashSet<StripRowRef>();
+        foreach (var entry in TabViewControl.TabItems)
+        {
+            if (entry is not TabViewItem item) continue;
+            if (item.Tag is TabGroup chip) held.Add(StripRowRef.ForChip(chip));
+            else if (item.Tag is TabModel tab) held.Add(StripRowRef.ForItem(tab));
+        }
+        return held;
+    }
+
+    void ITabStripSyncHost.AddTabElement(TabModel tab) => AddItem(tab);
+
+    void ITabStripSyncHost.RemoveTabElement(TabModel tab)
+    {
+        if (_itemByModel.TryGetValue(tab, out var item))
+            TabViewControl.TabItems.Remove(item);
+    }
+
+    void ITabStripSyncHost.ForgetTabElement(TabModel tab)
+    {
+        _itemByModel.Remove(tab);
+        _headerTextByModel.Remove(tab);
+        _iconRowByModel.Remove(tab);
+        _railByModel.Remove(tab);
+    }
+
+    void ITabStripSyncHost.ClearRowElements() => TabViewControl.TabItems.Clear();
+
+    void ITabStripSyncHost.ReAddTabElement(TabModel tab, bool fade)
+    {
+        if (!_itemByModel.TryGetValue(tab, out var item)) return;
+        TabViewControl.TabItems.Add(item);
+        if (fade) FadeInAppearing(item);
+    }
+
+    void ITabStripSyncHost.ReAddChipElement(TabGroup group)
+    {
+        if (_chipByGroup.TryGetValue(group, out var chip))
+            TabViewControl.TabItems.Add(chip.Item);
+    }
+
+    void ITabStripSyncHost.MintChip(TabGroup group) => AddGroupChip(group);
+
+    void ITabStripSyncHost.RetireChip(TabGroup group) => RemoveGroupChip(group);
+
+    void ITabStripSyncHost.HideChipRunMembers(TabGroup group) => HideRunMembers(group);
+
+    void ITabStripSyncHost.RestoreChipRunMembers(TabGroup group, bool fade)
+        => RestoreRunMembers(group, fade);
+
+    void ITabStripSyncHost.RefreshChipVisual(TabGroup group) => RefreshChip(group);
+
+    void ITabStripSyncHost.LandSelectionOnActive() => SelectActive();
+
+    void ITabStripSyncHost.LogReconcileFailed(Exception ex) => _log.LogReconcileFailed(ex);
+
+    bool ITabStripSyncHost.TryGetSelected(out bool isChip, out TabGroup? group)
+    {
+        isChip = false;
+        group = null;
+        if (TabViewControl.SelectedItem is not TabViewItem item) return false;
+        if (item.Tag is TabGroup selectedGroup)
+        {
+            isChip = true;
+            group = selectedGroup;
+        }
+        return true;
+    }
+
+    string ITabStripSyncHost.DescribeSelectedItem() => RowName(TabViewControl.SelectedItem);
+
+    void ITabStripSyncHost.RequestExpandGroup(TabGroup group)
+        => _router.RequestCollapseGroup(group, collapsed: false);
+
+    void ITabStripSyncHost.ActivateSelectedTab()
+    {
+        if (TabViewControl.SelectedItem is not TabViewItem item) return;
+        foreach (var (model, vi) in _itemByModel)
+        {
+            if (ReferenceEquals(vi, item))
+            {
+                ActivateFromSelection(model);
+                return;
+            }
+        }
+    }
+
+    void ITabStripSyncHost.AfterChange(StripChange change)
+    {
+        if (change is StripChange.TabRemoved or StripChange.TabMoved)
+            ApplyPinZoneChrome();
+        QueueBridgeUpdate();
+    }
+
+    void ITabStripSyncHost.EnqueueRetry(Action next) =>
+        global::Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().TryEnqueue(
+            global::Microsoft.UI.Dispatching.DispatcherQueuePriority.Normal,
+            () => next());
 
 }
 

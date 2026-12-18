@@ -113,15 +113,10 @@ public sealed class TabPinZoneChromeWiringTests
         Assert.Single(tabHost.Method("FinishHorizontalDrag").Calls("ApplyPinZoneChrome"));
         Assert.Single(tabHost.Method("CancelHorizontalDrag").Calls("ApplyPinZoneChrome"));
 
-        // After the flag drops, not before -- the ordering the stroke's
-        // brighten/dim needed is still the ordering the sweep wants: a
-        // pass ordered ahead of the drop reads a drag that is over.
-        var dragEnd = tabHost.Method("FinishHorizontalDrag");
-        var flagDrop = dragEnd.AssignsTo("_stripDragActive")
-            .First(a => a.Right.ToString() == "false");
-        Assert.True(
-            flagDrop.SpanStart < dragEnd.Call("ApplyPinZoneChrome").SpanStart,
-            "the anatomy sweep must follow the drag flag dropping.");
+        // THAT the sweep follows the drag ending is the engine's answer to
+        // EndDrag and is tested there (TabStripEngineTests:
+        // Ending_a_live_drag_owes_the_pinned_shape_sweep,
+        // Ending_when_no_drag_is_live_owes_no_sweep).
 
         // The build takes the shape too, and only after the registries:
         // the pass reads the icon row back out of _iconRowByModel, so a

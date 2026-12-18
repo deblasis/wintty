@@ -504,22 +504,16 @@ public sealed class TabGroupFieldWiringTests
     public void Horizontal_TheTerminalsAreSuppressedWhileADragIsLive()
     {
         var pass = ShellSource.Load(HorizontalStrip).Method("UpdateGroupFieldTerminals");
-        var guard = Assert.Single(
-            pass.DescendantNodes().OfType<IfStatementSyntax>(),
-            i => i.Condition.ToString().Contains("_stripDragActive", StringComparison.Ordinal));
 
-        // Un-negated and an early return, which is the vertical rule exactly.
-        // A "!" here would mean placing ONLY during a drag; falling through
-        // instead of returning is the vanishing bar.
-        Assert.Equal("_stripDragActive", guard.Condition.ToString());
-        Assert.IsType<ReturnStatementSyntax>(guard.Statement);
-
-        // And it stands before anything is measured, so a drag costs no
-        // projection walk and no TransformToVisual sweep either.
-        var firstWalk = pass.Calls("TabStripProjection.HorizontalRows").FirstOrDefault();
-        Assert.True(
-            firstWalk is not null && guard.SpanStart < firstWalk.SpanStart,
-            "the drag guard runs after the strip has already been measured");
+        // The pass opens by leaving, not hiding: its first statement is an
+        // early return, so nothing below it -- no projection walk, no
+        // TransformToVisual sweep -- runs on the strength of that return.
+        // WHETHER it returns is the engine's decision, tested in
+        // TabStripEngineTests.The_group_field_is_measured_only_while_no_drag_is_live.
+        Assert.IsType<ReturnStatementSyntax>(pass.Body!.Statements[0]);
+        Assert.DoesNotContain(
+            pass.Body.Statements[0].DescendantNodes().OfType<AssignmentExpressionSyntax>(),
+            a => a.Left.ToString().EndsWith("Visibility", StringComparison.Ordinal));
     }
 
     /// <summary>

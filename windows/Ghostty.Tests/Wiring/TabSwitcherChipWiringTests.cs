@@ -192,10 +192,8 @@ public sealed class TabSwitcherChipWiringTests
             c => c.CalleeText() == "ReferenceEquals");
         Assert.Contains("HorizontalRow.Item", indexOf.Body!.Statements.ToString());
 
-        // The door is shared: the strip's own chip selection expands
-        // through the same command with the same polarity.
-        var stripSelection = ShellSource.Load(TabHostSource).Method("OnSelectionChanged");
-        var stripExpand = stripSelection.Call("_router.RequestCollapseGroup");
-        Assert.Contains("collapsed: false", stripExpand.ArgumentList.ToString());
+        // The strip's own chip selection expands through the same command and
+        // polarity; that decision is the strip engine's now and is tested in
+        // TabStripEngineTests.Selection_of_a_chip_expands_under_fence_and_lands_selection_after.
     }
 }
