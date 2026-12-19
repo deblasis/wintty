@@ -32,6 +32,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -51,16 +52,6 @@ $script:Findings = [System.Collections.Generic.List[string]]::new()
 $script:Steps = [System.Collections.Generic.List[string]]::new()
 $harnessError = ''
 $session = $null
-
-function Shot($Session, [string]$Name) {
-    $rc = [SeamWin]::RectOf($Session.Hwnd64)
-    if ($null -eq $rc) { return }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path $OutDir "shots\$Name.png"))
-    $g.Dispose(); $bmp.Dispose()
-}
 
 function Step($Session, [string]$Name, [hashtable]$Command) {
     $r = Invoke-SeamCommand $Session $Command

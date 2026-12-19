@@ -118,6 +118,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-results.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -596,34 +597,10 @@ function Read-Leaf($s, [int]$Index, [int]$Leaf) {
 
 $script:Results = [System.Collections.Generic.List[object]]::new()
 
-function Add-Result([string]$Name, [bool]$Ok, [string]$Class, [string]$Detail) {
-    $script:Results.Add([pscustomobject]@{ name = $Name; ok = $Ok; class = $Class; detail = $Detail })
-    if ($Ok) { Write-Host "PASS $Name $Detail" -ForegroundColor Green }
-    else { Write-Host "FAIL $Name [$Class] $Detail" -ForegroundColor Red }
-}
-
-# One scenario body to a row: a throw inside is classified, never silent,
-# and never eats the rest of the run.
+# One scenario body to a row. The profiles enumeration op is fork-side: a
+# tree whose seam lacks it is a pin gap, so its throw is a harness row.
 function Invoke-Scenario([string]$Name, [scriptblock]$Body) {
-    if ($s -and $s.Proc.HasExited) {
-        Add-Result $Name $false 'product' "APP_EXIT: the app exited (code $($s.Proc.ExitCode)) before $Name"
-        return
-    }
-    try {
-        $detail = & $Body
-        Add-Result $Name $true 'product' "$detail"
-    }
-    catch {
-        $msg = "$($_.Exception.Message)"
-        if ($_.InvocationInfo) { $msg += " [at $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.PositionMessage -replace '\s+', ' ')]" }
-        $class = if ($msg -like 'PRODUCT_*' -or $msg -like 'APP_EXIT*') { 'product' } else { 'harness' }
-        if ($msg -like "*unknown op 'profiles'*") {
-            # The enumeration op is fork-side; a tree whose seam lacks it
-            # is a pin gap, not a product defect of that build.
-            $class = 'harness'
-        }
-        Add-Result $Name $false $class $msg
-    }
+    Invoke-ResultScenario -Name $Name -Session { $s } -Body $Body -HarnessPatterns @("*unknown op 'profiles'*")
 }
 
 # ------------------------------------------------------- geometry model --

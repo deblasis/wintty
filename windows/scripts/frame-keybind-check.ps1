@@ -46,6 +46,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-results.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -112,34 +113,7 @@ function Invoke-Seed($s) {
 }
 
 function Invoke-Scenario([string]$Name, [scriptblock]$Body) {
-    $crashMark = Get-SeamSessionMark
-    $s = $null
-    $entry = [ordered]@{ name = $Name; ok = $false; class = ''; error = '' }
-    Write-Host "=== scenario $Name ==="
-    try {
-        Assert-NoWinttyFrom -ExePath $ExePath -Context "The frame keybind scenario '$Name'"
-        $s = Start-SeamSession -ExePath $ExePath -ConfigText $Config
-        & $Body $s
-        if ($s.Proc.HasExited) {
-            throw ("APP_EXIT: the app exited during '{0}' (code {1})" -f $Name, $s.Proc.ExitCode)
-        }
-        $entry.ok = $true
-        Write-Host "PASS $Name" -ForegroundColor Green
-    } catch {
-        $msg = "$($_.Exception.Message)"
-        $entry.error = $msg
-        $entry.class = if ($msg -like 'PRODUCT_*' -or $msg -like 'APP_EXIT*') { 'product' } else { 'harness' }
-        Write-Host "FAIL $Name [$($entry.class)]: $msg" -ForegroundColor Red
-    } finally {
-        if ($null -ne $s) { Stop-SeamSession $s }
-    }
-    if ((Test-SeamCrashLogWritten -Since $crashMark)) {
-        $entry.ok = $false
-        $entry.class = 'product'
-        $entry.error = ($entry.error + ' crash.log grew during the scenario').Trim()
-        Write-Host "FAIL $Name [product]: crash.log grew" -ForegroundColor Red
-    }
-    $script:Scenarios.Add($entry)
+    Invoke-SeamScenario -Name $Name -Body $Body -Context "The frame keybind scenario '$Name'"
 }
 
 # ---- scenarios -------------------------------------------------------------

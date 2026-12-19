@@ -53,6 +53,7 @@ param(
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
 . (Join-Path $PSScriptRoot 'lib/contrast.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -127,8 +128,6 @@ function ConvertFrom-Hex([string]$Hex) {
              [Convert]::ToInt32($h.Substring(2, 2), 16),
              [Convert]::ToInt32($h.Substring(4, 2), 16))
 }
-
-function Format-Rgb($C) { return ('#{0:X2}{1:X2}{2:X2}' -f $C[0], $C[1], $C[2]) }
 
 # One capture, sampled twice. A fresh screenshot per glyph would let the
 # window repaint between the two samples, which is how a harness invents an

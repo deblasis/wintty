@@ -62,6 +62,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-results.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -220,12 +221,6 @@ function Wait-PaneOutput($s, [int]$Index, [int]$Leaf, [string]$Marker, [int]$Sec
 
 $script:Results = [System.Collections.Generic.List[object]]::new()
 
-function Add-Result([string]$Name, [bool]$Ok, [string]$Class, [string]$Detail) {
-    $script:Results.Add([pscustomobject]@{ name = $Name; ok = $Ok; class = $Class; detail = $Detail })
-    if ($Ok) { Write-Host "PASS $Name $Detail" -ForegroundColor Green }
-    else { Write-Host "FAIL $Name [$Class] $Detail" -ForegroundColor Red }
-}
-
 # The session under test right now: Invoke-Scenario's app-exited guard reads
 # it, so every phase sets it before running scenarios against that session.
 $script:Current = $null
@@ -233,20 +228,7 @@ $script:Current = $null
 # One scenario body to a row: a throw inside is classified, never silent,
 # and never eats the rest of the run.
 function Invoke-Scenario([string]$Name, [scriptblock]$Body) {
-    if ($script:Current -and $script:Current.Proc.HasExited) {
-        Add-Result $Name $false 'product' "APP_EXIT: the app exited (code $($script:Current.Proc.ExitCode)) before $Name"
-        return
-    }
-    try {
-        $detail = & $Body
-        Add-Result $Name $true 'product' "$detail"
-    }
-    catch {
-        $msg = "$($_.Exception.Message)"
-        if ($_.InvocationInfo) { $msg += " [at $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.PositionMessage -replace '\s+', ' ')]" }
-        $class = if ($msg -like 'PRODUCT_*' -or $msg -like 'APP_EXIT*') { 'product' } else { 'harness' }
-        Add-Result $Name $false $class $msg
-    }
+    Invoke-ResultScenario -Name $Name -Session { $script:Current } -Body $Body
 }
 
 # The session file the debounced persist writes under an owned tree. Poll,

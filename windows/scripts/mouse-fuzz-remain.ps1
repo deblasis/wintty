@@ -27,6 +27,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -63,87 +64,6 @@ $paste = $false
 $quakeTried = $false
 $quakeExtras = 0
 
-function Shot([int64]$Hwnd64, [string]$Name) {
-    $rc = [SeamWin]::RectOf($Hwnd64)
-    if ($null -eq $rc) { return }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path $OutDir "shots\$Name.png"))
-    $g.Dispose(); $bmp.Dispose()
-}
-
-function Shot-Pid([uint32]$ProcId, [string]$Prefix) {
-    $i = 0
-    foreach ($w in @(Get-SeamWinUiWindows $ProcId)) {
-        $safe = ($w.Title -replace '[^A-Za-z0-9]+', '-').Trim('-')
-        if (-not $safe) { $safe = 'untitled' }
-        Shot $w.Hwnd64 ("{0}-{1}-{2}" -f $Prefix, $i, $safe)
-        $i++
-    }
-}
-
-function Get-Root([int64]$Hwnd64) {
-    return [System.Windows.Automation.AutomationElement]::FromHandle([SeamWin]::P($Hwnd64))
-}
-
-function Find-Name($Root, [string]$Name) {
-    if ($null -eq $Root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
-    return $Root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-}
-
-function Wait-Name([int64]$Hwnd64, [string]$Name, [int]$Ms = 3000) {
-    $deadline = (Get-Date).AddMilliseconds($Ms)
-    do {
-        $el = Find-Name (Get-Root $Hwnd64) $Name
-        if ($null -ne $el) { return $el }
-        Start-Sleep -Milliseconds 120
-    } while ((Get-Date) -lt $deadline)
-    return $null
-}
-
-function Get-ListItemAncestor($El) {
-    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-    $cur = $El
-    while ($null -ne $cur) {
-        try {
-            if ($cur.Current.ControlType.ProgrammaticName -eq 'ControlType.ListItem') { return $cur }
-        } catch { return $El }
-        $cur = $walker.GetParent($cur)
-    }
-    return $El
-}
-
-function Invoke-El($El, [string]$What) {
-    if ($null -eq $El) { throw "HARVEST_MISS: no UIA element for $What" }
-    # InvokePattern or a loud miss - never a bounds click.
-    $El.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    Write-Host "invoke $What"
-    Start-Sleep -Milliseconds 400
-}
-
-function Invoke-PaletteCommand($Session, [int64]$Hwnd64, [string]$Filter, [string]$Title) {
-    [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
-    $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = 0x50; ctrl = $true; shift = $true }
-    if (-not $r.dispatched) {
-        throw "HARVEST_MISS: the palette chord was not dispatched (focus was '$($r.focus)')"
-    }
-    Start-Sleep -Milliseconds 400
-    # By AutomationId: the terminal's 1x1 IME sink is also an Edit.
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'SearchBox')
-    $edit = (Get-Root $Hwnd64).FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-    if ($null -eq $edit) { throw 'HARVEST_MISS: no SearchBox in the palette' }
-    $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Filter)
-    Start-Sleep -Milliseconds 350
-    $el = Wait-Name $Hwnd64 $Title 1500
-    if ($null -eq $el) { throw "HARVEST_MISS: palette row '$Title' not found after filter '$Filter'" }
-    Invoke-El (Get-ListItemAncestor $el) $Title
-    Start-Sleep -Milliseconds 1200
-}
-
 function Get-MenuItems($Response) {
     return @($Response.menus | ForEach-Object { $_.items } | ForEach-Object { $_.text })
 }
@@ -176,7 +96,7 @@ try {
     Write-Host "overview=$overview focused=$overviewFocused closed=$overviewClosed"
 
     # A second tab, so the snap-zone item has something to move.
-    $plus = Find-Name (Get-Root $hwnd64) 'New tab'
+    $plus = Find-Name (Get-UiaRoot $hwnd64) 'New tab'
     if ($null -ne $plus) {
         Invoke-El $plus 'New tab'
         $newTab = @((Invoke-SeamCommand $session @{ op = 'get-state' }).state.tabs).Count -ge 2
@@ -195,7 +115,7 @@ try {
     if ($rename) {
         Invoke-El (Wait-Name $hwnd64 'Rename Tab') 'Rename Tab'
         $cancel = Wait-Name $hwnd64 'Cancel'
-        $renameDialog = ($null -ne (Find-Name (Get-Root $hwnd64) 'Rename tab')) -or ($null -ne $cancel)
+        $renameDialog = ($null -ne (Find-Name (Get-UiaRoot $hwnd64) 'Rename tab')) -or ($null -ne $cancel)
         Write-Host "renameDialog=$renameDialog"
         Shot $hwnd64 '03-rename'
         if ($null -ne $cancel) { Invoke-El $cancel 'Cancel rename' }

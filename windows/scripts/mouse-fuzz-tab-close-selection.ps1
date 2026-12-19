@@ -83,6 +83,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -191,17 +192,6 @@ $GroundFlat = 3
 $CaptureAlive = 24
 
 # ---- UIA: reading the strip -------------------------------------------------
-
-function Get-UiaRoot([int64]$Hwnd64) {
-    return $UIA::FromHandle([SeamWin]::P($Hwnd64))
-}
-
-function Find-ById($root, [string]$Id) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        $UIA::AutomationIdProperty, $Id)
-    return $root.FindFirst($TREE, $cond)
-}
 
 function Get-RuntimeKey($el) {
     return (($el.GetRuntimeId()) -join '.')
@@ -346,17 +336,6 @@ function Wait-StripSettled([int64]$Hwnd64, [bool]$Vertical, [string]$ExpectedNam
 
 # ---- pixels -----------------------------------------------------------------
 
-function Get-WindowShot([int64]$Hwnd64) {
-    $rc = [SeamWin]::RectOf($Hwnd64)
-    if ($null -eq $rc) { throw 'HARVEST_MISS: degenerate window rect' }
-    Assert-WinttyCaptureClear -Hwnd64 $Hwnd64 -X $rc.L -Y $rc.T -Width $rc.W -Height $rc.Hh -What 'the window shot' -Raise
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $g.Dispose()
-    return [pscustomobject]@{ Bmp = $bmp; L = $rc.L; T = $rc.T }
-}
-
 function Get-PixelAt($shot, [int]$X, [int]$Y) {
     $px = $X - $shot.L; $py = $Y - $shot.T
     if ($px -lt 0 -or $py -lt 0 -or $px -ge $shot.Bmp.Width -or $py -ge $shot.Bmp.Height) { return $null }
@@ -369,8 +348,6 @@ function Get-ColorDelta($a, $b) {
     $dr = [Math]::Abs($a.R - $b.R); $dg = [Math]::Abs($a.G - $b.G); $db = [Math]::Abs($a.B - $b.B)
     return [Math]::Max($dr, [Math]::Max($dg, $db))
 }
-
-function Format-Rgb($c) { return ('#{0:X2}{1:X2}{2:X2}' -f $c.R, $c.G, $c.B) }
 
 # A capture with nothing in it would pass the fill oracle's "matches" arm on
 # every row at once and be reported as the worst form of the vacated-slot bug.

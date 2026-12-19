@@ -35,6 +35,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
@@ -53,24 +54,6 @@ theme = Catppuccin Mocha
 $script:Findings = [System.Collections.Generic.List[string]]::new()
 $harnessError = ''
 $session = $null
-
-function Save-Shot($Session, [string]$Name) {
-    $r = [SeamWin]::RectOf($Session.Hwnd64)
-    if ($null -eq $r) { return }
-    $bmp = New-Object System.Drawing.Bitmap $r.W, $r.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path $OutDir "$Name.png")); $g.Dispose(); $bmp.Dispose()
-    Write-Host "saved $Name ($($r.W)x$($r.Hh))"
-}
-
-function Invoke-Chord($Session, [int]$Key, [switch]$Plain) {
-    [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
-    $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = $Key; ctrl = $true; shift = -not $Plain.IsPresent }
-    if (-not $r.dispatched) {
-        throw ("HARVEST_MISS: chord 0x{0:X2} was not dispatched (focus was '{1}')" -f $Key, $r.focus)
-    }
-}
 
 try {
     Assert-NoWinttyFrom -ExePath $ExePath -Context 'The switcher capture'
@@ -113,7 +96,7 @@ try {
         $script:Findings.Add("tab-colour ops answered ok but the state shows $coloured of $applied coloured tabs")
     }
 
-    Save-Shot $session 'strip-with-colours'
+    Save-Shot $session 'strip-with-colours' -Flat -LogSaved
 
     # The switcher and the wrap oracle. switcher-cells is the purpose-built
     # instrument (#923): every slot's CARD rect in one synchronous UI-thread
@@ -140,14 +123,14 @@ try {
     }
     foreach ($n in 0..2) {
         Start-Sleep -Milliseconds 120
-        Save-Shot $session ("switcher-$n")
+        Save-Shot $session ("switcher-$n") -Flat -LogSaved
     }
 
     # The overview, same chord family.
     Start-Sleep -Milliseconds 1500
     Invoke-Chord $session 0x45
     Start-Sleep -Milliseconds 700
-    Save-Shot $session 'overview'
+    Save-Shot $session 'overview' -Flat -LogSaved
 
     if ($session.Proc.HasExited) {
         throw "APP_EXIT: the app exited during the run (code $($session.Proc.ExitCode))"

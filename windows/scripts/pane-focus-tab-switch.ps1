@@ -34,6 +34,8 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-results.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -111,18 +113,6 @@ $script:MainHwnd64 = 0
 $script:Scenarios = [System.Collections.Generic.List[object]]::new()
 
 # ---- pixel plumbing --------------------------------------------------------
-
-function Get-WindowShot([int64]$Hwnd64, [string]$SavePath) {
-    $rc = [SeamWin]::RectOf($Hwnd64)
-    if ($null -eq $rc) { throw 'HARVEST_MISS: the window has no usable rect' }
-    Assert-WinttyCaptureClear -Hwnd64 $Hwnd64 -X $rc.L -Y $rc.T -Width $rc.W -Height $rc.Hh -What 'the window shot' -Raise
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $g.Dispose()
-    if ($SavePath) { $bmp.Save($SavePath) }
-    return [pscustomobject]@{ Bmp = $bmp; L = $rc.L; T = $rc.T }
-}
 
 # Every pixel about to be measured must belong to the app. A screen
 # capture reads whatever is on top, and this desktop has other windows on
@@ -219,39 +209,13 @@ function Assert-Leaves($State, [int]$want) {
     }
 }
 
+function Save-PaneFocusFailureShot($s, [string]$Name) {
+    [void](Get-WindowShot $script:MainHwnd64 (Join-Path $OutDir "shots\fail-$Name.png") -MissMessage 'HARVEST_MISS: the window has no usable rect')
+}
+
 function Invoke-Scenario([string]$Name, [scriptblock]$Body) {
-    $crashMark = Get-SeamSessionMark
-    $s = $null
-    $entry = [ordered]@{ name = $Name; ok = $false; class = ''; error = '' }
-    Write-Host "=== scenario $Name ==="
-    try {
-        Assert-NoWinttyFrom -ExePath $ExePath -Context "The pane focus scenario '$Name'"
-        $s = Start-SeamSession -ExePath $ExePath -ConfigText $Config
-        $script:MainHwnd64 = $s.Hwnd64
-        & $Body $s
-        if ($s.Proc.HasExited) {
-            throw ("APP_EXIT: the app exited during '{0}' (code {1})" -f $Name, $s.Proc.ExitCode)
-        }
-        $entry.ok = $true
-        Write-Host "PASS $Name" -ForegroundColor Green
-    } catch {
-        $msg = "$($_.Exception.Message)"
-        $entry.error = $msg
-        $entry.class = if ($msg -like 'PRODUCT_*' -or $msg -like 'APP_EXIT*') { 'product' } else { 'harness' }
-        Write-Host "FAIL $Name [$($entry.class)]: $msg" -ForegroundColor Red
-        if ($null -ne $s -and -not $s.Proc.HasExited) {
-            try { [void](Get-WindowShot $script:MainHwnd64 (Join-Path $OutDir "shots\fail-$Name.png")) } catch { }
-        }
-    } finally {
-        if ($null -ne $s) { Stop-SeamSession $s }
-    }
-    if ((Test-SeamCrashLogWritten -Since $crashMark)) {
-        $entry.ok = $false
-        $entry.class = 'product'
-        $entry.error = ($entry.error + ' crash.log grew during the scenario').Trim()
-        Write-Host "FAIL $Name [product]: crash.log grew" -ForegroundColor Red
-    }
-    $script:Scenarios.Add($entry)
+    Invoke-SeamScenario -Name $Name -Body $Body -Context "The pane focus scenario '$Name'" `
+        -OnFailure ${function:Save-PaneFocusFailureShot}
 }
 
 if (-not (Test-Path $ExePath)) {
@@ -306,7 +270,7 @@ Invoke-Scenario 'right-pane-survives-tab-switch' {
     $border = Convert-SeamRect $back.panes.border $origin $scale
     try {
         Wait-Unoccluded ([uint32]$s.Proc.Id) @($left, $right)
-        $shot = Get-WindowShot $script:MainHwnd64 (Join-Path $OutDir 'shots\after-switch-back.png')
+        $shot = Get-WindowShot $script:MainHwnd64 (Join-Path $OutDir 'shots\after-switch-back.png') -MissMessage 'HARVEST_MISS: the window has no usable rect'
         if ($border.W -le 0 -or $border.H -le 0) {
             throw 'PRODUCT_FAIL: the active-pane border is not being drawn at all'
         }

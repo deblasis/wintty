@@ -11,6 +11,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 # A PRODUCT_FAIL throw is a defect in the build under test, so it has to leave
@@ -64,73 +65,6 @@ public static class MzMD {
 }
 '@
 
-function Get-WinUiWindows([uint32]$ProcId) {
-    $hits = [System.Collections.Generic.List[object]]::new()
-    $cb = [MzMD+EnumProc]{
-        param($h,$lp)
-        [uint32]$o=0; [void][MzMD]::GetWindowThreadProcessId($h,[ref]$o)
-        if ($o -ne $ProcId -or -not [MzMD]::IsWindowVisible($h)) { return $true }
-        if ([MzMD]::ClassOf($h) -ne 'WinUIDesktopWin32WindowClass') { return $true }
-        $hwnd64 = $h.ToInt64()
-        $rc = [MzMD]::RectOf($hwnd64)
-        if ($null -eq $rc) { return $true }
-        $hits.Add([pscustomobject]@{ Hwnd64=$hwnd64; Title=[MzMD]::TitleOf($h); Area=($rc.W*$rc.Hh) })
-        return $true
-    }
-    [void][MzMD]::EnumWindows($cb,[IntPtr]::Zero)
-    return $hits | Sort-Object Area -Descending
-}
-
-function Shot([int64]$Hwnd64, [string]$name) {
-    $rc = [MzMD]::RectOf($Hwnd64)
-    if ($null -eq $rc) { throw "HARVEST_MISS: degenerate rect for $name" }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L,$rc.T,0,0,$bmp.Size)
-    $p = Join-Path $OutDir "shots\$name.png"
-    $bmp.Save($p); $g.Dispose(); $bmp.Dispose()
-    Write-Host "shot $name $($rc.W)x$($rc.Hh) title=$([MzMD]::TitleOf([MzMD]::P($Hwnd64)))"
-}
-
-function Shot-Pid([uint32]$ProcId, [string]$prefix) {
-    $i = 0
-    foreach ($w in @(Get-WinUiWindows $ProcId)) {
-        $safe = ($w.Title -replace '[^A-Za-z0-9]+','-').Trim('-')
-        if (-not $safe) { $safe = 'untitled' }
-        Shot $w.Hwnd64 ("{0}-{1}-{2}" -f $prefix, $i, $safe)
-        $i++
-    }
-    Write-Host "pid windows: $i"
-}
-
-function Find-Name($root, [string]$name) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::NameProperty, $name)
-    return $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-}
-
-function Get-ListItemAncestor($el) {
-    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-    $cur = $el
-    while ($null -ne $cur) {
-        try {
-            if ($cur.Current.ControlType.ProgrammaticName -eq 'ControlType.ListItem') { return $cur }
-        } catch { return $el }
-        $cur = $walker.GetParent($cur)
-    }
-    return $el
-}
-
-function Invoke-El($el, [string]$what) {
-    if ($null -eq $el) { throw "HARVEST_MISS: no UIA element for $what" }
-    # InvokePattern or a loud miss - never a bounds click (#930).
-    $pat = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    $pat.Invoke()
-    Write-Host "invoke $what"
-    Start-Sleep -Milliseconds 400
-}
-
 function Read-ConfigKey([string]$path, [string]$key) {
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     foreach ($line in [IO.File]::ReadAllLines($path)) {
@@ -149,24 +83,6 @@ function Show-El($el) {
         Start-Sleep -Milliseconds 300
         Write-Host 'scrolled into view'
     } catch { }
-}
-
-function Find-NameOnPid([uint32]$ProcId, [string]$name) {
-    $found = $null
-    $cb = [MzMD+EnumProc]{
-        param($h,$lp)
-        [uint32]$o=0; [void][MzMD]::GetWindowThreadProcessId($h,[ref]$o)
-        if ($o -ne $ProcId -or -not [MzMD]::IsWindowVisible($h)) { return $true }
-        try {
-            $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
-            $el = Find-Name $root $name
-            if ($null -ne $el) { $script:foundEl = $el }
-        } catch { }
-        return $true
-    }
-    $script:foundEl = $null
-    [void][MzMD]::EnumWindows($cb,[IntPtr]::Zero)
-    return $script:foundEl
 }
 
 function Find-ComboNearName($root, [string]$name) {
@@ -263,51 +179,6 @@ function Select-Nav($root, [string]$name) {
     Start-Sleep -Milliseconds 700
 }
 
-function Open-Palette($Session) {
-    # The palette chord through the seam - the window's real routing, one
-    # call below the framework, where the menu item landed.
-    [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
-    $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = 0x50; ctrl = $true; shift = $true }
-    if (-not $r.dispatched) {
-        throw "HARVEST_MISS: the palette chord was not dispatched (focus was '$($r.focus)')"
-    }
-    Start-Sleep -Milliseconds 400
-}
-
-function Set-PaletteFilter([int64]$MainHwnd, [string]$text) {
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle([MzMD]::P($MainHwnd))
-    # By AutomationId, not "the first Edit under the window". The terminal
-    # keeps a 1x1 IME sink TextBox focused whenever a pane has focus, and it
-    # sorts ahead of the palette in the tree - so FindFirst(Edit) returned the
-    # sink, SetValue typed into it, and the palette never filtered. The list
-    # then still held every command, so the lookup below failed on a command
-    # that was present the whole time.
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'SearchBox')
-    $edit = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-    if ($null -eq $edit) { throw "HARVEST_MISS: no SearchBox in palette" }
-    $vp = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-    $vp.SetValue($text)
-    Write-Host "filter '$text'"
-    Start-Sleep -Milliseconds 350
-}
-
-function Invoke-PaletteCommand($Session, [int64]$MainHwnd, [string]$filter, [string]$title) {
-    Open-Palette $Session
-    Set-PaletteFilter $MainHwnd $filter
-    $el = $null
-    $dl = (Get-Date).AddMilliseconds(1200)
-    while ((Get-Date) -lt $dl -and $null -eq $el) {
-        $root = [System.Windows.Automation.AutomationElement]::FromHandle([MzMD]::P($MainHwnd))
-        $el = Find-Name $root $title
-        Start-Sleep -Milliseconds 80
-    }
-    if ($null -eq $el) { throw "HARVEST_MISS: palette item '$title' not under hwnd after filter '$filter'" }
-    $el = Get-ListItemAncestor $el
-    Invoke-El $el $title
-    Start-Sleep -Milliseconds 1200
-}
-
 function Wait-SettingsWindow([uint32]$ProcId, [int64]$MainHwnd) {
     $dl = (Get-Date).AddSeconds(8)
     while ((Get-Date) -lt $dl) {
@@ -363,18 +234,20 @@ try {
                    else { Join-Path $PSScriptRoot '..\Ghostty\app.manifest' }
     $perMonitorV2 = (Get-Content $manifestSrc -Raw) -match 'PerMonitorV2'
     Write-Host "hwnd=$hwnd64 pid=$pid32 dpi=$dpi perMonitorV2=$perMonitorV2"
-    Shot $hwnd64 '00-launch-mica-solid'
+    Shot $hwnd64 '00-launch-mica-solid' -ThrowOnMiss -LogTitle
 
-    Invoke-PaletteCommand $session $hwnd64 'open config' 'Open Config'
+    Invoke-PaletteCommand $session $hwnd64 'open config' 'Open Config' -LogFilter -RowTimeoutMs 1200 -RowPollMs 80 `
+        -SearchBoxMiss 'HARVEST_MISS: no SearchBox in palette' `
+        -RowMiss "HARVEST_MISS: palette item 'Open Config' not under hwnd after filter 'open config'"
     $settings = Wait-SettingsWindow $pid32 $hwnd64
     $settingsHwnd = [int64]$settings.Hwnd64
     $settingsTitle = $settings.Title
     Write-Host "settings hwnd=$settingsHwnd title=$settingsTitle"
-    Shot $settingsHwnd '01-settings-open'
+    Shot $settingsHwnd '01-settings-open' -ThrowOnMiss -LogTitle
 
     $sroot = [System.Windows.Automation.AutomationElement]::FromHandle([MzMD]::P($settingsHwnd))
     Select-Nav $sroot 'Appearance'
-    Shot $settingsHwnd '02-appearance'
+    Shot $settingsHwnd '02-appearance' -ThrowOnMiss -LogTitle
     $sroot = [System.Windows.Automation.AutomationElement]::FromHandle([MzMD]::P($settingsHwnd))
     foreach ($name in @('Window mode', 'Backdrop preset', 'Background opacity')) {
         if ($null -ne (Find-Name $sroot $name)) { $appearanceCards += $name }
@@ -386,7 +259,7 @@ try {
     Start-Sleep -Milliseconds 400
     $styleAfterFrosted = Read-ConfigKey $configPath 'background-style'
     Write-Host "styleAfterFrosted=$styleAfterFrosted"
-    Shot $settingsHwnd '03-frosted'
+    Shot $settingsHwnd '03-frosted' -ThrowOnMiss -LogTitle
     if ($styleAfterFrosted -ne 'frosted') { throw "PRODUCT_FAIL: expected background-style=frosted got '$styleAfterFrosted'" }
 
     $sroot = [System.Windows.Automation.AutomationElement]::FromHandle([MzMD]::P($settingsHwnd))
@@ -394,12 +267,12 @@ try {
     Start-Sleep -Milliseconds 400
     $styleAfterCrystal = Read-ConfigKey $configPath 'background-style'
     Write-Host "styleAfterCrystal=$styleAfterCrystal"
-    Shot $settingsHwnd '04-crystal'
+    Shot $settingsHwnd '04-crystal' -ThrowOnMiss -LogTitle
     if ($styleAfterCrystal -ne 'crystal') { throw "PRODUCT_FAIL: expected background-style=crystal got '$styleAfterCrystal'" }
 
     $sroot = [System.Windows.Automation.AutomationElement]::FromHandle([MzMD]::P($settingsHwnd))
     Select-Nav $sroot 'General'
-    Shot $settingsHwnd '05-general'
+    Shot $settingsHwnd '05-general' -ThrowOnMiss -LogTitle
     $sroot = [System.Windows.Automation.AutomationElement]::FromHandle([MzMD]::P($settingsHwnd))
     if ($null -eq (Find-Name $sroot 'Command palette backdrop')) {
         throw "PRODUCT_FAIL: missing Command palette backdrop card"
@@ -408,14 +281,14 @@ try {
     Start-Sleep -Milliseconds 400
     $paletteBackdropAfter = Read-ConfigKey $configPath 'command-palette-background'
     Write-Host "paletteBackdropAfter=$paletteBackdropAfter"
-    Shot $settingsHwnd '06-palette-opaque'
+    Shot $settingsHwnd '06-palette-opaque' -ThrowOnMiss -LogTitle
     if ($paletteBackdropAfter -ne 'opaque') { throw "PRODUCT_FAIL: expected command-palette-background=opaque got '$paletteBackdropAfter'" }
 
     $sroot = [System.Windows.Automation.AutomationElement]::FromHandle([MzMD]::P($settingsHwnd))
     $close = Find-Name $sroot 'Close'
     if ($null -ne $close) { Invoke-El $close 'Close Wintty Settings' }
     Start-Sleep -Milliseconds 400
-    if ($null -ne [MzMD]::RectOf($hwnd64)) { Shot $hwnd64 '07-after-settings-close' }
+    if ($null -ne [MzMD]::RectOf($hwnd64)) { Shot $hwnd64 '07-after-settings-close' -ThrowOnMiss -LogTitle }
 }
 finally {
     if ($null -ne $session) { Stop-SeamSession $session }

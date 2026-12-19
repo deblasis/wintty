@@ -23,6 +23,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -43,31 +44,6 @@ $crashMark = Get-SeamSessionMark
 $script:Findings = [System.Collections.Generic.List[string]]::new()
 $harnessError = ''
 $session = $null
-
-function Shot($Session, [string]$Name) {
-    $rc = [SeamWin]::RectOf($Session.Hwnd64)
-    if ($null -eq $rc) { return }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path $OutDir "shots\$Name.png"))
-    $g.Dispose(); $bmp.Dispose()
-}
-
-function Find-Name($root, [string]$name) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::NameProperty, $name)
-    return $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-}
-
-function Invoke-El($el, [string]$what) {
-    if ($null -eq $el) { throw "HARVEST_MISS: no UIA element for $what" }
-    $pat = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    $pat.Invoke()
-    Write-Host "invoke $what"
-    Start-Sleep -Milliseconds 400
-}
 
 # The caption's Close is also named "Close"; invoking it kills Wintty. The
 # dialog's button sits below the caption band.

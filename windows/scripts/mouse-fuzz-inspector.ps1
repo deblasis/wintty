@@ -39,6 +39,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -59,19 +60,6 @@ $script:Findings = [System.Collections.Generic.List[string]]::new()
 $harnessError = ''
 $session = $null
 
-function Shot([int64]$Hwnd64, [string]$name) {
-    $rc = [SeamWin]::RectOf($Hwnd64)
-    if ($null -eq $rc) { throw "HARVEST_MISS: degenerate rect for $name" }
-    # The shot is the pixel oracle's input, so it is raised and hit-tested.
-    Assert-WinttyCaptureClear -Hwnd64 $Hwnd64 -X $rc.L -Y $rc.T -Width $rc.W -Height $rc.Hh -What "the shot '$name'" -Raise
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $p = Join-Path $OutDir "shots\$name.png"
-    $bmp.Save($p); $g.Dispose(); $bmp.Dispose()
-    Write-Host "shot $name $($rc.W)x$($rc.Hh)"
-    return $p
-}
 
 function Get-ShotStats([string]$path) {
     # The old harness's own grid and thresholds, kept exactly: a ~36x36
@@ -96,21 +84,6 @@ function Get-ShotStats([string]$path) {
     finally { $bmp.Dispose() }
 }
 
-function Find-Name($root, [string]$name) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::NameProperty, $name)
-    return $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-}
-
-function Invoke-El($el, [string]$what) {
-    if ($null -eq $el) { throw "HARVEST_MISS: no UIA element for $what" }
-    $pat = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    $pat.Invoke()
-    Write-Host "invoke $what"
-    Start-Sleep -Milliseconds 400
-}
-
 function Get-InspectorWindow([uint32]$ProcId, [int64]$MainHwnd) {
     $w = @(Get-SeamWinUiWindows $ProcId) | Where-Object {
         $_.Hwnd64 -ne $MainHwnd -and "$($_.Title)" -match 'Inspector'
@@ -125,16 +98,6 @@ function Wait-InspectorGone([uint32]$ProcId, [int64]$MainHwnd, [int]$seconds) {
         Start-Sleep -Milliseconds 200
     }
     return $false
-}
-
-# Every chord here is Ctrl+Shift except Ctrl+T, the config-bound new_tab,
-# which is plain Ctrl.
-function Invoke-Chord($Session, [int]$Key, [switch]$Plain) {
-    [void](Invoke-SeamCommand $Session @{ op = 'focus'; target = 'frame' })
-    $r = Invoke-SeamCommand $Session @{ op = 'chord'; key = $Key; ctrl = $true; shift = -not $Plain.IsPresent }
-    if (-not $r.dispatched) {
-        throw ("HARVEST_MISS: chord 0x{0:X2} was not dispatched (focus was '{1}')" -f $Key, $r.focus)
-    }
 }
 
 try {
@@ -157,7 +120,7 @@ try {
         Write-Host "inspector hwnd=$($insp.Hwnd64) title=$($insp.Title)"
         $root = [System.Windows.Automation.AutomationElement]::FromHandle([SeamWin]::P($hwnd64))
         $noticeOpen = $null -ne (Find-Name $root 'Inspector unavailable')
-        $p1 = Shot $insp.Hwnd64 '01-open'
+        $p1 = Shot $insp.Hwnd64 '01-open' -ThrowOnMiss -AssertClear -PassThru -Log
         $stats1 = Get-ShotStats $p1
         Write-Host "open stats unique=$($stats1.unique) nonDark=$($stats1.nonDark)"
         if ($noticeOpen) { $script:Findings.Add('the "Inspector unavailable" notice is showing') }
@@ -170,7 +133,7 @@ try {
         $nh = [Math]::Max(480, [int]($rc.Hh * 0.8))
         [void][SeamWin]::MoveWindow([SeamWin]::P($insp.Hwnd64), $rc.L, $rc.T, $nw, $nh, $true)
         Start-Sleep -Seconds 2
-        [void](Shot $insp.Hwnd64 '02-after-resize')
+        [void](Shot $insp.Hwnd64 '02-after-resize' -ThrowOnMiss -AssertClear -Log)
         $rc2 = [SeamWin]::RectOf($insp.Hwnd64)
         Write-Host "resize $($rc.W)x$($rc.Hh) -> $($rc2.W)x$($rc2.Hh)"
 
@@ -196,7 +159,7 @@ try {
         Start-Sleep -Seconds 2
         $insp2 = Get-InspectorWindow $pid32 $hwnd64
         if ($null -eq $insp2) { $script:Findings.Add('re-open failed after the close') }
-        else { [void](Shot $insp2.Hwnd64 '03-reopen') }
+        else { [void](Shot $insp2.Hwnd64 '03-reopen' -ThrowOnMiss -AssertClear -Log) }
 
         # A new tab (config-bound Ctrl+T through the chord) must dismiss it.
         Invoke-Chord $session 0x54 -Plain

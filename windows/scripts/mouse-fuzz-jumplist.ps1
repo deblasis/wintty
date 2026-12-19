@@ -32,6 +32,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -71,26 +72,6 @@ $tabsBefore = 0
 $tabsAfter = 0
 $tabsAfterClose = 0
 $tabsAfterProfile = 0
-
-function Shot([int64]$Hwnd64, [string]$Name) {
-    $rc = [SeamWin]::RectOf($Hwnd64)
-    if ($null -eq $rc) { return }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path $OutDir "shots\$Name.png"))
-    $g.Dispose(); $bmp.Dispose()
-}
-
-function Shot-Pid([uint32]$ProcId, [string]$Prefix) {
-    $i = 0
-    foreach ($w in @(Get-SeamWinUiWindows $ProcId)) {
-        $safe = ($w.Title -replace '[^A-Za-z0-9]+', '-').Trim('-')
-        if (-not $safe) { $safe = 'untitled' }
-        Shot $w.Hwnd64 ("{0}-{1}-{2}" -f $Prefix, $i, $safe)
-        $i++
-    }
-}
 
 # Tabs across every window, for the profile step's report only: the seam
 # serves the first window, and the entry under test opens another.

@@ -33,6 +33,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -51,19 +52,6 @@ default-profile = pwsh
 $script:Findings = [System.Collections.Generic.List[string]]::new()
 $harnessError = ''
 $session = $null
-
-function Shot([string]$Name) {
-    $rc = [SeamWin]::RectOf($session.Hwnd64)
-    if ($null -eq $rc) { throw "HARVEST_MISS: degenerate rect for $Name" }
-    # The shot is the pixel oracle's input, so it is raised and hit-tested.
-    Assert-WinttyCaptureClear -Hwnd64 $session.Hwnd64 -X $rc.L -Y $rc.T -Width $rc.W -Height $rc.Hh -What "the shot '$Name'" -Raise
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $p = Join-Path $OutDir "shots\$Name.png"
-    $bmp.Save($p); $g.Dispose(); $bmp.Dispose()
-    return $p
-}
 
 # Std-dev of luminance over a screen rect cropped out of a full-window
 # shot. The rect arrives in screen px from the seam; the shot starts at
@@ -161,7 +149,7 @@ try {
     if ($null -ne (Get-IdleRect 1)) {
         $script:Findings.Add('horizontal: the moon reports a rect while the tab is awake')
     }
-    $awake = Shot('h-awake')
+    $awake = Shot $session 'h-awake' -ThrowOnMiss -AssertClear -PassThru
     $titleRect = Invoke-SeamCommand $session @{ op = 'header-rect'; index = 1; part = 'title' }
     $awakeSpread = StdDev-Luminance $awake $titleRect.x $titleRect.y $titleRect.w $titleRect.h
 
@@ -174,7 +162,7 @@ try {
     if ($null -eq $moon) {
         $script:Findings.Add('horizontal: no idle rect while the tab is idle (glyph not laid out)')
     } else {
-        $idleShot = Shot('h-idle')
+        $idleShot = Shot $session 'h-idle' -ThrowOnMiss -AssertClear -PassThru
         if (-not (Rect-Has-Ink $idleShot $moon.x $moon.y $moon.w $moon.h)) {
             $script:Findings.Add('horizontal: the moon rect holds no ink (glyph not painted)')
         }
@@ -206,13 +194,13 @@ try {
     # ---- vertical strip ---------------------------------------------
     [void](Invoke-SeamCommand $session @{ op = 'toggle-layout'; await = $true })
     Start-Sleep -Milliseconds 600
-    [void](Shot('v-awake'))
+    [void](Shot $session 'v-awake' -ThrowOnMiss -AssertClear -PassThru)
     $st = Invoke-SeamCommand $session @{ op = 'tab-idle'; index = 1; idle = $true }
     if (-not $st.state.tabs[1].idle) {
         $script:Findings.Add('vertical: tab-idle op did not report the property back')
     }
     Start-Sleep -Milliseconds 300
-    [void](Shot('v-idle-body'))
+    [void](Shot $session 'v-idle-body' -ThrowOnMiss -AssertClear -PassThru)
 
     # A pinned idle square. Pinning RELOCATES the tab to the front of
     # the strip, so the index the pin was issued against is stale the
@@ -234,7 +222,7 @@ try {
         }
     }
     Start-Sleep -Milliseconds 300
-    [void](Shot('v-idle-pinned'))
+    [void](Shot $session 'v-idle-pinned' -ThrowOnMiss -AssertClear -PassThru)
 }
 catch {
     $harnessError = $_.Exception.Message

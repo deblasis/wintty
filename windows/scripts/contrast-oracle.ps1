@@ -88,6 +88,7 @@ param(
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
 . (Join-Path $PSScriptRoot 'lib/contrast.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -166,24 +167,6 @@ $script:ProcId = 0
 
 # ---- UIA locating (read-only) ---------------------------------------------
 
-function Get-UiaRoot { return $UIA::FromHandle([SeamWin]::P($script:MainHwnd64)) }
-
-function Find-ById($root, [string]$Id) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $Id)
-    return $root.FindFirst($TREE, $cond)
-}
-
-function Find-ByIdRetry([string]$Id, [int]$ms = 3000) {
-    $dl = (Get-Date).AddMilliseconds($ms)
-    while ((Get-Date) -lt $dl) {
-        $el = Find-ById (Get-UiaRoot) $Id
-        if ($null -ne $el) { return $el }
-        Start-Sleep -Milliseconds 120
-    }
-    return $null
-}
-
 function Get-Kids($el, $ControlType) {
     if ($null -eq $el) { return @() }
     $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, $ControlType)
@@ -213,7 +196,7 @@ function Test-HasPattern($el, $pattern) {
 # the one whose ItemStatus carries Pinned (it lives in the pane's custom
 # content, not in MenuItems, but both are under NavView).
 function Get-VerticalRows {
-    $nav = Find-ByIdRetry 'NavView'
+    $nav = Wait-UiaById $script:MainHwnd64 'NavView'
     if ($null -eq $nav) { throw 'HARVEST_MISS: no NavView (is the vertical strip up?)' }
     $rows = @(Get-Kids $nav $CTRL::ListItem)
     $out = [System.Collections.Generic.List[object]]::new()
@@ -239,7 +222,7 @@ function Get-VerticalRows {
 }
 
 function Get-HorizontalItems {
-    $tv = Find-ByIdRetry 'TabViewControl'
+    $tv = Wait-UiaById $script:MainHwnd64 'TabViewControl'
     if ($null -eq $tv) { throw 'HARVEST_MISS: no TabViewControl (is the horizontal strip up?)' }
     $items = @(Get-Kids $tv $CTRL::TabItem)
     $out = [System.Collections.Generic.List[object]]::new()
@@ -488,7 +471,7 @@ function Select-OtherRun($Runs, [string]$Title) {
 }
 
 function Measure-VerticalLeg($Cap, [string]$Leg, [bool]$Compact, [string]$GroupTitle) {
-    $nav = Find-ByIdRetry 'NavView'
+    $nav = Wait-UiaById $script:MainHwnd64 'NavView'
     $rows = Get-VerticalRows
     $tabs = @($rows | Where-Object { $_.Kind -eq 'tab' })
     $pins = @($rows | Where-Object { $_.Kind -eq 'pinned' })
@@ -617,7 +600,7 @@ function Measure-VerticalLeg($Cap, [string]$Leg, [bool]$Compact, [string]$GroupT
     # get an automation peer, so the selected row's own rect stands in. Both
     # name the same band -- UpdateSelectionRow places the fill on the
     # selected row.
-    $sel = Find-ById (Get-UiaRoot) 'SelectionRow'
+    $sel = Find-ById (Get-UiaRoot $script:MainHwnd64) 'SelectionRow'
     $selRect = if ($null -ne $sel) { $sel.Current.BoundingRectangle } elseif ($null -ne $active) { $active.Rect } else { $null }
     if ($null -eq $selRect -or $null -eq $nav) {
         Add-Unmeasured $Leg 'vtab-selection-field' 'neither SelectionRow nor a selected row could be located'
@@ -664,7 +647,7 @@ function Measure-VerticalLeg($Cap, [string]$Leg, [bool]$Compact, [string]$GroupT
 }
 
 function Measure-HorizontalLeg($Cap, [string]$Leg, [string]$GroupTitle) {
-    $tv = Find-ByIdRetry 'TabViewControl'
+    $tv = Wait-UiaById $script:MainHwnd64 'TabViewControl'
     $items = Get-HorizontalItems
     # A chip and a tab are both TabItems. The chip is the one named after
     # the group the seam just created, which the driver knows for certain;
@@ -799,7 +782,7 @@ function Measure-Terminal($Cap, [string]$Leg, [double]$Left, [double]$Top) {
 # always get an automation peer, so the ScrollViewer and then the popup
 # control itself stand in behind it.
 function Find-SwitcherHost {
-    $root = Get-UiaRoot
+    $root = Get-UiaRoot $script:MainHwnd64
     foreach ($id in @('CandidateRow', 'CandidateScroll', 'TabSwitcherPopupUI')) {
         $el = Find-ById $root $id
         if ($null -ne $el) { return $el }

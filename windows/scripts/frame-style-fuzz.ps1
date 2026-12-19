@@ -124,6 +124,8 @@ param(
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/env-guard.ps1')
 . (Join-Path $PSScriptRoot 'lib/test-config.ps1')
+. (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 # Same convention as the other harnesses here: a PRODUCT_FAIL throw is a defect
@@ -342,23 +344,6 @@ $CTRL = [System.Windows.Automation.ControlType]
 
 # ---- window and UIA -------------------------------------------------------
 
-function Get-WinUiWindows([uint32]$ProcId) {
-    $hits = [System.Collections.Generic.List[object]]::new()
-    $cb = [FSz+EnumProc]{
-        param($h, $lp)
-        [uint32]$o = 0; [void][FSz]::GetWindowThreadProcessId($h, [ref]$o)
-        if ($o -ne $ProcId -or -not [FSz]::IsWindowVisible($h)) { return $true }
-        if ([FSz]::ClassOf($h) -ne 'WinUIDesktopWin32WindowClass') { return $true }
-        $hwnd64 = $h.ToInt64()
-        $rc = [FSz]::RectOf($hwnd64)
-        if ($null -eq $rc) { return $true }
-        $hits.Add([pscustomobject]@{ Hwnd64 = $hwnd64; Title = [FSz]::TitleOf($h); Area = ($rc.W * $rc.Hh) })
-        return $true
-    }
-    [void][FSz]::EnumWindows($cb, [IntPtr]::Zero)
-    return $hits | Sort-Object Area -Descending
-}
-
 function Test-SplashVisible([int]$ProcId) {
     $script:splashSeen = $false
     $cb = [FSz+EnumProc]{
@@ -392,22 +377,6 @@ function Wait-Ready($proc) {
     throw 'HARVEST_MISS: splash never dropped'
 }
 
-function Get-UiaRoot([int64]$Hwnd64) {
-    try { return $UIA::FromHandle([FSz]::P($Hwnd64)) } catch { return $null }
-}
-
-function Find-ById($root, [string]$Id) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $Id)
-    return $root.FindFirst($TREE, $cond)
-}
-
-function Find-ByName($root, [string]$Name) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $Name)
-    return $root.FindFirst($TREE, $cond)
-}
-
 # ---- capture --------------------------------------------------------------
 
 function Get-Shot([int64]$Hwnd64) {
@@ -430,11 +399,6 @@ function Get-Shot([int64]$Hwnd64) {
         Bmp = $bmp; Px = $px; StrideInts = $strideInts
         L = $rc.L; T = $rc.T; W = $bmp.Width; H = $bmp.Height
     }
-}
-
-function Save-Shot($shot, [string]$Name) {
-    if ($null -eq $shot) { return }
-    $shot.Bmp.Save((Join-Path $OutDir "shots\$Name.png"))
 }
 
 function Close-Shot($shot) {
@@ -525,7 +489,6 @@ function Get-MeanDelta($a, $b) {
     return Get-ChannelDelta $a.Mean $b.Mean
 }
 
-function Format-Rgb($c) { return ('{0},{1},{2}' -f $c.R, $c.G, $c.B) }
 
 # ---- what a translucent frame will composite to ---------------------------
 #
@@ -638,7 +601,7 @@ function Get-ChromeGroundStyle($Case) {
 function Get-Surfaces([int64]$Hwnd64) {
     $rc = [FSz]::RectOf($Hwnd64)
     if ($null -eq $rc) { throw 'HARVEST_MISS: degenerate window rect' }
-    $root = Get-UiaRoot $Hwnd64
+    $root = Get-UiaRoot $Hwnd64 -Quiet
     if ($null -eq $root) { throw 'HARVEST_MISS: no UIA root' }
 
     $titleEl = Find-ById $root 'VerticalTitleText'
@@ -1008,7 +971,7 @@ function Write-CaseConfig($Case) {
 $SettleMs = 4500
 
 function Add-Tab([int64]$Hwnd64) {
-    $btn = Find-ByName (Get-UiaRoot $Hwnd64) 'New tab'
+    $btn = Find-Name (Get-UiaRoot $Hwnd64 -Quiet) 'New tab'
     if ($null -eq $btn) { return $false }
     try {
         $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -1026,7 +989,7 @@ function Add-Tab([int64]$Hwnd64) {
 # that quietly can only pass: Ensure-VerticalLayout in the tab-colours harness
 # bailed out early on exactly that and still reported a clean parity check.
 function Expand-Sidebar([int64]$Hwnd64) {
-    $root = Get-UiaRoot $Hwnd64
+    $root = Get-UiaRoot $Hwnd64 -Quiet
     $btn = Find-ById $root 'PaneToggleButton'
     if ($null -eq $btn) { throw 'HARVEST_MISS: no PaneToggleButton, so the strip cannot be expanded' }
     if ("$($btn.Current.Name)" -eq 'Collapse sidebar') { return }
@@ -1036,7 +999,7 @@ function Expand-Sidebar([int64]$Hwnd64) {
         throw "HARVEST_MISS: the sidebar toggle refused the invoke: $_"
     }
     Start-Sleep -Milliseconds 1200
-    $again = Find-ById (Get-UiaRoot $Hwnd64) 'PaneToggleButton'
+    $again = Find-ById (Get-UiaRoot $Hwnd64 -Quiet) 'PaneToggleButton'
     $name = if ($null -ne $again) { "$($again.Current.Name)" } else { '<gone>' }
     if ($name -ne 'Collapse sidebar') {
         throw ("HARVEST_MISS: the sidebar toggle still reads '$name' after being invoked, so the strip " +
@@ -1509,7 +1472,7 @@ try {
         $unselStat = Measure-Region $control.Shot (RowProbe $unsel[0] 'ctlUnselected')
         $rowDelta = Get-MeanDelta $selStat $unselStat
         $controls.comparator = [ordered]@{
-            selected = (Format-Rgb $selStat.Mean); unselected = (Format-Rgb $unselStat.Mean)
+            selected = (Format-RgbCsv $selStat.Mean); unselected = (Format-RgbCsv $unselStat.Mean)
             delta = $rowDelta; needs = $ChannelDelta
         }
         if ($rowDelta -lt $ChannelDelta) {
@@ -1529,8 +1492,8 @@ try {
         $controls.ink = [ordered]@{
             textGap = $textStat.LumGap; bareGap = $bareStat.LumGap
             textContrast = $textStat.Contrast; bareContrast = $bareStat.Contrast
-            textFill = (Format-Rgb $textStat.Fill); textInk = (Format-Rgb $textStat.Ink)
-            bareFill = (Format-Rgb $bareStat.Fill); bareInk = (Format-Rgb $bareStat.Ink)
+            textFill = (Format-RgbCsv $textStat.Fill); textInk = (Format-RgbCsv $textStat.Ink)
+            bareFill = (Format-RgbCsv $bareStat.Fill); bareInk = (Format-RgbCsv $bareStat.Ink)
             floor = $ContrastFloor
         }
         if ($textStat.LumGap -lt ($bareStat.LumGap * 3.0) -or $textStat.LumGap -le 0.0) {
@@ -1624,14 +1587,14 @@ try {
                 tabRows = $res.Surfaces.TabRowCount
                 # What the material layer estimates this case's translucent
                 # chrome from, recorded whether or not any comparison needed it.
-                palette = $(if ($null -ne $res.Palette) { Format-Rgb $res.Palette } else { $null })
+                palette = $(if ($null -ne $res.Palette) { Format-RgbCsv $res.Palette } else { $null })
                 regions = [ordered]@{}
             }
             foreach ($k in $m.Keys) {
                 $row.regions[$k] = [ordered]@{
-                    mean = (Format-Rgb $m[$k].Mean)
-                    fill = (Format-Rgb $m[$k].Fill)
-                    ink = (Format-Rgb $m[$k].Ink)
+                    mean = (Format-RgbCsv $m[$k].Mean)
+                    fill = (Format-RgbCsv $m[$k].Fill)
+                    ink = (Format-RgbCsv $m[$k].Ink)
                     contrast = $m[$k].Contrast
                     lumGap = $m[$k].LumGap
                 }
@@ -1645,14 +1608,14 @@ try {
                 if ($st.Contrast -lt $ContrastFloor) {
                     $findings.Add(("case '$($case.id)' ($label): $($pair.what) paints its text at " +
                                    "$($st.Contrast):1 against its own fill, under the $($ContrastFloor):1 floor " +
-                                   "(ink $(Format-Rgb $st.Ink) on fill $(Format-Rgb $st.Fill))"))
+                                   "(ink $(Format-RgbCsv $st.Ink) on fill $(Format-RgbCsv $st.Fill))"))
                     Save-Shot $res.Shot ("contrast-" + $case.id)
                 }
             }
 
             Write-Host ("    titleText=$($m['titleText'].Contrast):1 tabText=$($m['tabText'].Contrast):1 " +
-                        "titleBare=$(Format-Rgb $m['titleBare'].Mean) stripBare=$(Format-Rgb $m['stripBare'].Mean) " +
-                        "palette=$(if ($null -ne $res.Palette) { Format-Rgb $res.Palette } else { '<unread>' })")
+                        "titleBare=$(Format-RgbCsv $m['titleBare'].Mean) stripBare=$(Format-RgbCsv $m['stripBare'].Mean) " +
+                        "palette=$(if ($null -ne $res.Palette) { Format-RgbCsv $res.Palette } else { '<unread>' })")
             $rows.Add($row)
         }
         finally {
@@ -1743,7 +1706,7 @@ try {
                 if ($null -eq $box) { continue }
                 $desk = Get-ScreenMeanAt $box[0] $box[1] $box[2] $box[3]
                 if ($null -eq $desk) { continue }
-                $behind[$rgn] = (Format-Rgb $desk.Mean)
+                $behind[$rgn] = (Format-RgbCsv $desk.Mean)
             }
             $materials[$materials.Count - 1].desktopBehind = $behind
 
@@ -1751,13 +1714,13 @@ try {
             # out wrong is diagnosable from this file rather than by capturing
             # the same two configs again by hand.
             $estimate = [ordered]@{
-                palette = $(if ($null -ne $palette) { Format-Rgb $palette } else { $null })
+                palette = $(if ($null -ne $palette) { Format-RgbCsv $palette } else { $null })
                 paletteFrom = $B
                 osDark = ($polarity -eq 'dark')
-                systemBase = (Format-Rgb $(if ($polarity -eq 'dark') { $SystemBaseDark } else { $SystemBaseLight }))
+                systemBase = (Format-RgbCsv $(if ($polarity -eq 'dark') { $SystemBaseDark } else { $SystemBaseLight }))
                 groundStyle = $groundStyle
                 tintOpacity = $DefaultTintOpacity
-                ground = $(if ($null -ne $ground) { Format-Rgb $ground } else { $null })
+                ground = $(if ($null -ne $ground) { Format-RgbCsv $ground } else { $null })
                 opaqueFrom = $A
                 deltaToOpaque = [ordered]@{}
             }
@@ -1788,8 +1751,8 @@ try {
                 $other = if ($polarity -eq 'dark') { 'light' } else { 'dark' }
                 $caseErrors.Add(("material '$Rule' cannot be judged with this palette on a $polarity desktop: " +
                                  "'$A' and '$B' measure alike (max channel delta $maxDelta), and a translucent " +
-                                 "frame here is meant to composite to $(Format-Rgb $ground) - the palette " +
-                                 "$(Format-Rgb $palette) tinted at $DefaultTintOpacity over the $polarity system " +
+                                 "frame here is meant to composite to $(Format-RgbCsv $ground) - the palette " +
+                                 "$(Format-RgbCsv $palette) tinted at $DefaultTintOpacity over the $polarity system " +
                                  "base $($estimate.systemBase) - which is within $ChannelDelta of the shade the " +
                                  'opaque frame paints (' +
                                  (($estimate.deltaToOpaque.Keys | ForEach-Object { "$_=$($estimate.deltaToOpaque[$_])" }) -join ', ') +
@@ -1805,7 +1768,7 @@ try {
                            "$Defect and paint the same chrome (max channel delta $maxDelta, needs " +
                            "$ChannelDelta; " + (($deltas.Keys | ForEach-Object { "$_=$($deltas[$_])" }) -join ', ') +
                            "), and a translucent frame here was meant to composite to " +
-                           "$(Format-Rgb $ground) from palette $(Format-Rgb $palette), clear of the shade " +
+                           "$(Format-RgbCsv $ground) from palette $(Format-RgbCsv $palette), clear of the shade " +
                            "'$A' paints (" +
                            (($estimate.deltaToOpaque.Keys | ForEach-Object { "$_=$($estimate.deltaToOpaque[$_])" }) -join ', ') +
                            "), so neither the palette nor the desktop is what makes them alike. The screen " +
@@ -1990,8 +1953,8 @@ finally {
         # configs by hand and nothing else.
         backdropGround = [ordered]@{
             source = 'mirrors Ghostty.Core.Shell.BackdropGround.Estimate'
-            systemBase = (Format-Rgb $(if ($polarity -eq 'dark') { $SystemBaseDark } else { $SystemBaseLight }))
-            opaqueChrome = (Format-Rgb $(if ($polarity -eq 'dark') { $OpaqueChromeDark } else { $OpaqueChromeLight }))
+            systemBase = (Format-RgbCsv $(if ($polarity -eq 'dark') { $SystemBaseDark } else { $SystemBaseLight }))
+            opaqueChrome = (Format-RgbCsv $(if ($polarity -eq 'dark') { $OpaqueChromeDark } else { $OpaqueChromeLight }))
             tintOpacity = $DefaultTintOpacity
             paletteRead = 'the terminal body of each case, as launched'
         }

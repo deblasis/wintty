@@ -74,6 +74,8 @@ param(
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/env-guard.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-results.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'shots') | Out-Null
@@ -89,14 +91,6 @@ Add-Type -AssemblyName UIAutomationTypes
 $UIA = [System.Windows.Automation.AutomationElement]
 $TREE = [System.Windows.Automation.TreeScope]::Descendants
 $CTRL = [System.Windows.Automation.ControlType]
-
-function Get-UiaRoot([int64]$Hwnd64) { return $UIA::FromHandle([SeamWin]::P($Hwnd64)) }
-
-function Find-ById($root, [string]$Id) {
-    if ($null -eq $root) { return $null }
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $Id)
-    return $root.FindFirst($TREE, $cond)
-}
 
 # One row per tab, ordered the way the strip paints them. The vertical
 # header rides this list too - it is a list item named after the group -
@@ -343,50 +337,26 @@ function Invoke-Seed($s) {
     return $seeded
 }
 
+# A failed drag scenario keeps a shot of the strip it left behind. Written
+# out rather than shared with Shot: the old harness grabbed whatever rect it
+# read without raising or hit-testing it, and that is the evidence wanted.
+function Save-TabDragFailureShot($s, [string]$Name) {
+    $rc = [SeamWin]::RectOf($script:MainHwnd64)
+    if ($null -ne $rc) {
+        $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
+        $bmp.Save((Join-Path $OutDir "shots\fail-$Name.png"))
+        $g.Dispose(); $bmp.Dispose()
+    }
+}
+
 function Invoke-Scenario([string]$Name, [scriptblock]$Body) {
     $tracePath = Join-Path $OutDir "trace-$Name.trace"
     Remove-Item $tracePath -ErrorAction SilentlyContinue
-    $crashMark = Get-SeamSessionMark
-    $s = $null
-    $entry = [ordered]@{ name = $Name; ok = $false; class = ''; error = '' }
-    Write-Host "=== scenario $Name ==="
-    try {
-        Assert-NoWinttyFrom -ExePath $ExePath -Context "The tab drag scenario '$Name'"
-        $s = Start-SeamSession -ExePath $ExePath -ConfigText $Config -TraceFile $tracePath
-        $script:MainHwnd64 = $s.Hwnd64
-        & $Body $s
-        if ($s.Proc.HasExited) {
-            throw ("APP_EXIT: the app exited during '{0}' (code {1})" -f $Name, $s.Proc.ExitCode)
-        }
-        $entry.ok = $true
-        Write-Host "PASS $Name" -ForegroundColor Green
-    } catch {
-        $msg = "$($_.Exception.Message)"
-        $entry.error = $msg
-        $entry.class = if ($msg -like 'PRODUCT_*' -or $msg -like 'APP_EXIT*' -or $msg -like 'COUNT_MISS*') { 'product' } else { 'harness' }
-        Write-Host "FAIL $Name [$($entry.class)]: $msg" -ForegroundColor Red
-        if ($null -ne $s -and -not $s.Proc.HasExited) {
-            try {
-                $rc = [SeamWin]::RectOf($script:MainHwnd64)
-                if ($null -ne $rc) {
-                    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-                    $g = [System.Drawing.Graphics]::FromImage($bmp)
-                    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-                    $bmp.Save((Join-Path $OutDir "shots\fail-$Name.png"))
-                    $g.Dispose(); $bmp.Dispose()
-                }
-            } catch { }
-        }
-    } finally {
-        if ($null -ne $s) { Stop-SeamSession $s }
-    }
-    if ((Test-SeamCrashLogWritten -Since $crashMark)) {
-        $entry.ok = $false
-        $entry.class = 'product'
-        $entry.error = ($entry.error + ' crash.log grew during the scenario').Trim()
-        Write-Host "FAIL $Name [product]: crash.log grew" -ForegroundColor Red
-    }
-    $script:Scenarios.Add($entry)
+    Invoke-SeamScenario -Name $Name -Body $Body -Context "The tab drag scenario '$Name'" `
+        -StartArguments @{ TraceFile = $tracePath } -ProductPatterns @('PRODUCT_*', 'APP_EXIT*', 'COUNT_MISS*') `
+        -OnFailure ${function:Save-TabDragFailureShot}
 }
 
 # ---- scenarios -------------------------------------------------------------

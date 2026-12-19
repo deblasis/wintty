@@ -88,6 +88,7 @@ param(
 . (Join-Path $PSScriptRoot 'lib/contrast.ps1')
 . (Join-Path $PSScriptRoot 'lib/backdrop-stage.ps1')
 . (Join-Path $PSScriptRoot 'lib/env-guard.ps1')
+. (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 $ErrorActionPreference = 'Stop'
 
 Add-Type -AssemblyName UIAutomationClient
@@ -300,17 +301,6 @@ function Add-Delta([string]$Name, $A, $B) {
     Write-Host ("    ..   {0,-22} {1,6:N2}:1  {2} vs {3}" -f $Name, $ratio, $A.BgHex, $B.BgHex)
 }
 
-function Get-UiaRoot { return $UIA::FromHandle([SeamWin]::P($script:MainHwnd64)) }
-function Find-ById([string]$Id, [int]$ms = 3000) {
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $Id)
-    $dl = (Get-Date).AddMilliseconds($ms)
-    while ((Get-Date) -lt $dl) {
-        $el = (Get-UiaRoot).FindFirst($TREE, $cond)
-        if ($null -ne $el) { return $el }
-        Start-Sleep -Milliseconds 120
-    }
-    return $null
-}
 function Get-Kids($el, $ControlType) {
     if ($null -eq $el) { return @() }
     $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, $ControlType)
@@ -334,11 +324,11 @@ function Get-TitleRun($el) {
 # item that says a title is a tab.
 function Get-StripTabs([string]$LayoutName) {
     if ($LayoutName -eq 'vertical') {
-        $nav = Find-ById 'NavView'
+        $nav = Wait-UiaById $script:MainHwnd64 'NavView'
         if ($null -eq $nav) { throw 'HARVEST_MISS: no NavView' }
         $items = @(Get-Kids $nav $CTRL::ListItem | Where-Object { $_.Current.ItemStatus -notmatch 'Pinned' })
     } else {
-        $tv = Find-ById 'TabViewControl'
+        $tv = Wait-UiaById $script:MainHwnd64 'TabViewControl'
         if ($null -eq $tv) { throw 'HARVEST_MISS: no TabViewControl' }
         $items = @(Get-Kids $tv $CTRL::TabItem)
     }
