@@ -695,6 +695,46 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
         PwdChanged?.Invoke(this, pwd);
     }
 
+    /// <summary>
+    /// The surface's current device-pixel size and composition scale, for
+    /// resize_window: the request arrives in logical pixels, so the window
+    /// delta is the requested size times this scale minus the current pixels.
+    /// </summary>
+    internal (int WidthPx, int HeightPx, double ScaleX, double ScaleY) SurfacePixelMetrics()
+    {
+        var sx = Panel.CompositionScaleX > 0 ? Panel.CompositionScaleX : 1.0;
+        var sy = Panel.CompositionScaleY > 0 ? Panel.CompositionScaleY : 1.0;
+        var (w, h) = SurfacePixelSize.FromDips(Panel.ActualWidth, Panel.ActualHeight, sx, sy);
+        return ((int)w, (int)h, sx, sy);
+    }
+
+    /// <summary>
+    /// The grid the surface last derived from the panel's laid-out size, with
+    /// the cell pixel metrics that produced it. Used by resize_window to map
+    /// a requested surface pixel size back to the grid it names.
+    /// </summary>
+    internal (ushort Columns, ushort Rows, uint CellWidthPx, uint CellHeightPx)? LayoutGridMetrics => _layoutGrid;
+
+    /// <summary>
+    /// Re-deliver a program's resize_window request to libghostty when the
+    /// window itself already has the remembered outer size and must not move:
+    /// push the requested surface pixel size and immediately the panel's real
+    /// size. Surface.resize coalesces its IO resizes, so the terminal grid is
+    /// resized from the request (e.g. back to 74 columns after DECCOLM forced
+    /// 80) while the surface ends on the panel's true size. No-op without a
+    /// surface or a complete request.
+    /// </summary>
+    internal void NudgeSurfaceResize(int requestedWidthPx, int requestedHeightPx)
+    {
+        if (_surface.Handle == IntPtr.Zero) return;
+        if (requestedWidthPx <= 0 || requestedHeightPx <= 0) return;
+        var (w, h) = SurfacePixelSize.FromDips(
+            Panel.ActualWidth, Panel.ActualHeight,
+            Panel.CompositionScaleX, Panel.CompositionScaleY);
+        NativeMethods.SurfaceSetSize(_surface, (uint)requestedWidthPx, (uint)requestedHeightPx);
+        NativeMethods.SurfaceSetSize(_surface, w, h);
+    }
+
 #if TESTSEAM
     /// <summary>
     /// Hand <paramref name="text"/> to this surface the way committed IME
@@ -871,46 +911,6 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
 
     /// <summary>The panel's composition scale, so a driver can say which display scale it measured at.</summary>
     internal double TestSeamCompositionScale => Panel.CompositionScaleX;
-
-    /// <summary>
-    /// The surface's current device-pixel size and composition scale, for
-    /// resize_window: the request arrives in logical pixels, so the window
-    /// delta is the requested size times this scale minus the current pixels.
-    /// </summary>
-    internal (int WidthPx, int HeightPx, double ScaleX, double ScaleY) SurfacePixelMetrics()
-    {
-        var sx = Panel.CompositionScaleX > 0 ? Panel.CompositionScaleX : 1.0;
-        var sy = Panel.CompositionScaleY > 0 ? Panel.CompositionScaleY : 1.0;
-        var (w, h) = SurfacePixelSize.FromDips(Panel.ActualWidth, Panel.ActualHeight, sx, sy);
-        return ((int)w, (int)h, sx, sy);
-    }
-
-    /// <summary>
-    /// The grid the surface last derived from the panel's laid-out size, with
-    /// the cell pixel metrics that produced it. Used by resize_window to map
-    /// a requested surface pixel size back to the grid it names.
-    /// </summary>
-    internal (ushort Columns, ushort Rows, uint CellWidthPx, uint CellHeightPx)? LayoutGridMetrics => _layoutGrid;
-
-    /// <summary>
-    /// Re-deliver a program's resize_window request to libghostty when the
-    /// window itself already has the remembered outer size and must not move:
-    /// push the requested surface pixel size and immediately the panel's real
-    /// size. Surface.resize coalesces its IO resizes, so the terminal grid is
-    /// resized from the request (e.g. back to 74 columns after DECCOLM forced
-    /// 80) while the surface ends on the panel's true size. No-op without a
-    /// surface or a complete request.
-    /// </summary>
-    internal void NudgeSurfaceResize(int requestedWidthPx, int requestedHeightPx)
-    {
-        if (_surface.Handle == IntPtr.Zero) return;
-        if (requestedWidthPx <= 0 || requestedHeightPx <= 0) return;
-        var (w, h) = SurfacePixelSize.FromDips(
-            Panel.ActualWidth, Panel.ActualHeight,
-            Panel.CompositionScaleX, Panel.CompositionScaleY);
-        NativeMethods.SurfaceSetSize(_surface, (uint)requestedWidthPx, (uint)requestedHeightPx);
-        NativeMethods.SurfaceSetSize(_surface, w, h);
-    }
 
     /// <summary>
     /// The hook's implementation: when the surface-fault seam op has armed a
