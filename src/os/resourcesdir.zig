@@ -17,7 +17,7 @@ const share_dir = if (builtin.target.os.tag == .freebsd) "local/share" else "sha
 /// the uncompiled source, because that is all a Windows build can produce
 /// without `tic`, so finding the tree there says the tree is ours and says
 /// nothing about what a child could read out of it.
-/// `termio.Exec.terminfoHasEntry` carries that difference when it picks a
+/// `terminfoHasEntry` (termio/terminfo_env.zig) carries that difference when it picks a
 /// TERM.
 ///
 /// The leaves come from `terminfo/paths.zig`, derived from the terminfo
