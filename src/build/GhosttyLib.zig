@@ -53,6 +53,14 @@ pub fn initStatic(
         // Zig's ubsan emits /exclude-symbols linker directives that
         // are incompatible with the MSVC linker (LNK4229).
         lib.bundle_ubsan_rt = false;
+
+        // The MSVC ARM64 linker refuses a non-COMDAT code section that
+        // carries a Cortex-A53 erratum 843419 hazard (LNK1322). Function
+        // sections give it the COMDAT units it needs to split around the
+        // hazard.
+        if (deps.config.target.result.cpu.arch == .aarch64) {
+            lib.link_function_sections = true;
+        }
     }
 
     // Add our dependencies. Get the list of all static deps so we can
