@@ -216,8 +216,17 @@ public class TestSeamRegistryTests
         var host = sources.Single(source => source.Name == "Testing.TestSeam.cs");
         var createRegistry = host.Method("CreateRegistry");
         var modules = ModuleRegisterSites();
-        Assert.Contains(modules, module => module.TypeName == "TestSeamImeOps");
-        Assert.Contains(modules, module => module.TypeName == "TestSeamSurfaceOps");
+        Assert.Equal(
+            new[]
+            {
+                "TestSeamClipboardOps", "TestSeamConfigOps", "TestSeamDragOps",
+                "TestSeamImeOps", "TestSeamNotificationOps", "TestSeamPaletteOps",
+                "TestSeamProfileOps", "TestSeamSurfaceOps", "TestSeamTerminalOps",
+                "TestSeamWindowOps",
+            },
+            modules.Select(module => module.TypeName)
+                .OrderBy(name => name, StringComparer.Ordinal)
+                .ToArray());
 
         foreach (var module in modules)
         {
@@ -337,6 +346,11 @@ public class TestSeamRegistryTests
         // Load-bearing: an empty sweep would read as full coverage.
         Assert.Contains(seamSources, kv => kv.Tail == "TestSeamProtocol.cs");
         Assert.Contains(seamSources, kv => kv.Tail == "TestSeamImeOps.cs");
+        Assert.Contains(seamSources, kv => kv.Tail == "TestSeamTerminalOps.cs");
+        Assert.Contains(seamSources, kv => kv.Tail == "TestSeamClipboardOps.cs");
+        Assert.Contains(seamSources, kv => kv.Tail == "TestSeamNotificationOps.cs");
+        Assert.Contains(seamSources, kv => kv.Tail == "TestSeamConfigOps.cs");
+        Assert.Contains(seamSources, kv => kv.Tail == "TestSeamWindowOps.cs");
 
         var offenders = new List<string>();
         foreach (var (tail, text) in seamSources)

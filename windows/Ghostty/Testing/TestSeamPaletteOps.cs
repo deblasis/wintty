@@ -12,13 +12,14 @@ namespace Ghostty.Testing;
 /// The palette family: opening the command palette, typing into its search
 /// box and pressing its keys, each answered with the theme readout. The
 /// readout, its look measurements and the settle wait live here with the ops
-/// that use them; the theme readout is shared with the get-theme op.
+/// that use them, and the get-theme op serves the same readout.
 /// </summary>
 internal static class TestSeamPaletteOps
 {
     internal static void Register(TestSeamOpRegistry registry, MainWindow window)
     {
         var handlers = new Handlers(window);
+        registry.Register("get-theme", false, handlers.GetTheme);
         registry.Register("palette-key", false, handlers.Key);
         registry.Register("palette-open", false, handlers.Open);
         registry.Register("palette-type", false, handlers.Type);
@@ -26,6 +27,12 @@ internal static class TestSeamPaletteOps
 
     private sealed class Handlers(MainWindow window)
     {
+        internal Task<string> GetTheme(TestSeamRequest request) =>
+            // What every live view is showing, read from the config the
+            // app was handed (the preview's while one is up), next to what
+            // the chrome resolved and what the file says.
+            Task.FromResult(PaletteThemeJson(window, request.Op));
+
         internal async Task<string> Open(TestSeamRequest request)
         {
             // The palette chord's own toggle, opening only: a driver that
