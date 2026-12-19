@@ -16,7 +16,7 @@ namespace Ghostty.Tests.Tabs;
 /// indices that Normalize has since repaired, a Move the invariants
 /// clamp to a silent no-op, and the batched TabMoved pairs of a run
 /// move. The shell cannot load into this host, so the mirror stands in
-/// for TabItems; TabStripSyncWiringTests pins the real handlers.
+/// for TabItems; the host wiring tests pin the real handlers.
 /// </summary>
 public class TabStripProjectionTests
 {

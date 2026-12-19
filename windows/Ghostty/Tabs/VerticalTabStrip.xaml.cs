@@ -31,7 +31,7 @@ namespace Ghostty.Tabs;
 /// Fluent <see cref="NavigationView"/> vertical tab pane. Replaces the
 /// ListView rail + chevron toggle.
 /// </summary>
-internal sealed partial class VerticalTabStrip : UserControl
+internal sealed partial class VerticalTabStrip : UserControl, IStripOrderHost
 {
     private const double RowInsetLeft = 4;
     private const double RowInsetVertical = 2;
@@ -2388,14 +2388,14 @@ internal sealed partial class VerticalTabStrip : UserControl
         // top-level items in projection order -- flat, because the
         // Edge-135 shape cannot render nested (MUXC hides every child of
         // a collapsed item, and the rule keeps the active member visible).
-        foreach (var projected in TabStripProjection.GroupedRows(_manager))
+        foreach (var row in TabStripOrder.VerticalDesired(_manager, includePinned: true))
         {
-            switch (projected)
+            switch (row.Kind)
             {
-                case TabStripProjection.ProjectedRow.Header { Group: { } group }:
+                case StripRowKind.Header when row.Group is { } group:
                     AddGroupRow(group);
                     break;
-                case TabStripProjection.ProjectedRow.Item { Tab: { } tab }:
+                case StripRowKind.Item when row.Tab is { } tab:
                     AddItem(tab);
                     break;
             }
@@ -2994,56 +2994,21 @@ internal sealed partial class VerticalTabStrip : UserControl
     private void ReconcileRowOrder()
     {
         var pinCount = _manager.PinCount;
-        // Desired MenuItems sequence and the visible set, from ONE walk of
-        // the projection: headers at their run's start, rows in tab order,
+        // Desired MenuItems sequence and the visible set, from the
+        // projection: headers at their run's start, rows in tab order,
         // pinned items skipped (the shelf renders them).
-        var desired = new List<NavigationViewItem>(NavView.MenuItems.Count);
-        var shown = new HashSet<TabModel>();
-        var missing = false;
-        foreach (var projected in TabStripProjection.GroupedRows(_manager))
-        {
-            switch (projected)
-            {
-                case TabStripProjection.ProjectedRow.Header { Group: { } group }:
-                    if (!_headers.TryGetValue(group, out var header))
-                    {
-                        missing = true;
-                        break;
-                    }
-                    desired.Add(header);
-                    break;
-                case TabStripProjection.ProjectedRow.Item { Tab: { } tab }:
-                    if (tab.IsPinned) continue; // the shelf renders the prefix
-                    shown.Add(tab);
-                    if (!_items.TryGetValue(tab, out var item))
-                    {
-                        missing = true;
-                        break;
-                    }
-                    desired.Add(item);
-                    break;
-            }
-            if (missing) break;
-        }
-
-        // A projection-named row the strip holds no element for is skew an
-        // order pass cannot repair -- counts can agree while a row is
-        // missing on both sides -- so the miss flag joins the counts.
-        //
-        // The body-row expectation is `shown.Count`, the projection's own
-        // rendered-item count, and NOT tabs-minus-pinned: a chip'd run
-        // hides members on purpose, and they render no row. Expecting
-        // tabs-minus-pinned here contradicted the rebuild's own output
-        // (it removes the hidden member, dropping the count below the
-        // formula), so every pass re-detected drift and re-ran
-        // RebuildAllItems -- a dispatcher-looped rebuild that spun the UI
-        // thread and ballooned the working set. The check must describe
-        // what the rebuild produces, or the rebuild can never converge.
-        if (missing
-            || _pinnedRows.Count != pinCount
-            || _items.Count != shown.Count
-            || _pinnedPanel.Children.Count != pinCount
-            || NavView.MenuItems.Count != desired.Count)
+        var desired = TabStripOrder.VerticalDesired(_manager, includePinned: false);
+        var decision = VerticalStripOrder.Evaluate(
+            desired,
+            hasRow: row => ((IStripOrderHost)this).HasRow(row),
+            counts: new VerticalStripOrder.Counts(
+                PinnedRows: _pinnedRows.Count,
+                PinCount: pinCount,
+                BodyItems: _items.Count,
+                PinnedChildren: _pinnedPanel.Children.Count,
+                MenuItems: NavView.MenuItems.Count),
+            rebuildAllItems: RebuildAllItems);
+        if (decision.NeedsRebuild)
         {
             // The rebuild may land inside MUXC's still-open container
             // realization -- with virtualized hosts that state spans
@@ -3051,7 +3016,7 @@ internal sealed partial class VerticalTabStrip : UserControl
             // attempt re-reads manager truth at run time.
             ReconcileRetry.Rebuild(
                 "vertical rebuild",
-                RebuildAllItems,
+                decision.RetryAction!,
                 SyncSelectionFromManager,
                 m => TabDragTrace.Line($"DIAG {m}"),
                 next => global::Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().TryEnqueue(
@@ -3059,6 +3024,15 @@ internal sealed partial class VerticalTabStrip : UserControl
                     () => next()));
             return;
         }
+
+        var shown = new HashSet<TabModel>();
+        foreach (var row in desired)
+            if (row.Kind == StripRowKind.Item && row.Tab is { } tab)
+                shown.Add(tab);
+
+        _syncing = true;
+        try { TabStripOrder.Repair(this, desired, trace: null, traceEnabled: false); }
+        finally { _syncing = false; }
 
         for (var i = 0; i < pinCount; i++)
         {
@@ -3069,20 +3043,6 @@ internal sealed partial class VerticalTabStrip : UserControl
             if (idx >= 0) _pinnedPanel.Children.RemoveAt(idx);
             _pinnedPanel.Children.Insert(i, row);
         }
-
-        var items = NavView.MenuItems;
-        _syncing = true;
-        try
-        {
-            for (var i = 0; i < desired.Count; i++)
-            {
-                if (ReferenceEquals(items[i], desired[i])) continue;
-                var idx = items.IndexOf(desired[i]);
-                if (idx >= 0) items.RemoveAt(idx);
-                items.Insert(i, desired[i]);
-            }
-        }
-        finally { _syncing = false; }
 
         // Which rows show: the projection's items, pinned ones excluded
         // (they live in the shelf; their list entries are their visibility
@@ -6661,4 +6621,47 @@ internal sealed partial class VerticalTabStrip : UserControl
             .Select(t => t.EffectiveTitle).ToList();
         return outcome;
     }
+
+    // ---- IStripOrderHost adapter --------------------------------------
+
+    private NavigationViewItem? ElementFor(StripRowRef row) => row.Kind switch
+    {
+        StripRowKind.Header => row.Group is { } group && _headers.TryGetValue(group, out var header)
+            ? header : null,
+        StripRowKind.Item => row.Tab is { } tab && _items.TryGetValue(tab, out var item)
+            ? item : null,
+        _ => null,
+    };
+
+    int IStripOrderHost.RowCount => NavView.MenuItems.Count;
+
+    bool IStripOrderHost.HasRow(StripRowRef row)
+        => row.Kind == StripRowKind.Header
+            ? row.Group is { } group && _headers.ContainsKey(group)
+            : row.Kind == StripRowKind.Item
+                && row.Tab is { } tab && _items.ContainsKey(tab);
+
+    bool IStripOrderHost.SlotHolds(int index, StripRowRef row)
+        => ReferenceEquals(NavView.MenuItems[index], ElementFor(row));
+
+    bool IStripOrderHost.RemoveRow(StripRowRef row)
+        => ElementFor(row) is { } element && NavView.MenuItems.Remove(element);
+
+    void IStripOrderHost.InsertRow(StripRowRef row, int index)
+        => NavView.MenuItems.Insert(index, ElementFor(row)!);
+
+    string IStripOrderHost.DescribeRow(StripRowRef row)
+        => ElementFor(row)?.Tag switch
+        {
+            TabGroup group => "header:" + group.Title,
+            TabModel tab => "tab:" + tab.EffectiveTitle,
+            _ => "row",
+        };
+
+    string IStripOrderHost.DescribeSlot(int index)
+        => NavView.MenuItems[index] is NavigationViewItem { Tag: TabGroup group }
+            ? "header:" + group.Title
+            : NavView.MenuItems[index] is NavigationViewItem { Tag: TabModel tab }
+                ? "tab:" + tab.EffectiveTitle
+                : "row";
 }

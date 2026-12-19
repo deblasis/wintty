@@ -371,4 +371,179 @@ public sealed class ActiveTabFieldWiringTests
         var handler = ShellSource.Load(HorizontalStrip).Method("OnTabStripScrollerViewChanged");
         Assert.Contains(handler.Calls("QueueBridgeUpdate"), _ => true);
     }
+
+    /// <summary>
+    /// The seam bridge's two bail-outs are the host half of the engine's
+    /// drag/selection decisions, and both hide the cover with (0, 0, null)
+    /// ahead of the placement math: mid-drag the slots are TabView's
+    /// preview, and a chip holding selection must never make the cover
+    /// place from a group's slot.
+    /// </summary>
+    [Fact]
+    public void UpdateSelectedTabBridge_hides_under_a_drag_and_for_a_chip_before_placing()
+    {
+        var bridge = ShellSource.Load(HorizontalStrip).Method("UpdateSelectedTabBridge");
+        var placement = bridge.CallsEndingWith("TransformToVisual").Single();
+
+        var dragGate = bridge.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "_engine.IsDragActive");
+        var dragHide = dragGate.Statement.DescendantNodes()
+            .OfType<InvocationExpressionSyntax>()
+            .Single(c => c.CalleeText() == "SelectedTabSeamChanged?.Invoke");
+        Assert.True(
+            dragHide.Arg(0) == "0" && dragHide.Arg(1) == "0" && dragHide.Arg(2) == "null"
+                && dragGate.SpanStart < placement.SpanStart,
+            "the drag gate must hide the cover with (0, 0, null), ahead of the placement math.");
+        Assert.NotEmpty(dragGate.Statement.DescendantNodesAndSelf()
+            .OfType<ReturnStatementSyntax>());
+
+        var chipGate = bridge.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "item.Tag is TabGroup");
+        var chipHide = chipGate.Statement.DescendantNodes()
+            .OfType<InvocationExpressionSyntax>()
+            .Single(c => c.CalleeText() == "SelectedTabSeamChanged?.Invoke");
+        Assert.True(
+            chipHide.Arg(0) == "0" && chipHide.Arg(1) == "0" && chipHide.Arg(2) == "null"
+                && chipGate.SpanStart < placement.SpanStart,
+            "a chip at the bridge must hide the cover ahead of the placement math.");
+    }
+
+    /// <summary>
+    /// The active indicator's re-show arm (#1283): a remove/re-insert
+    /// leaves the restored item already SelectedItem, so the genuine-switch
+    /// write does not run and the per-item claim was never re-applied. The
+    /// already-selected arm nudges the visual state and returns; the
+    /// switch arm keeps its single fenced write. Both the nudge and its
+    /// outer gate are pinned, because an inverted gate or a nudge moved
+    /// into the switch arm is a valid compile that leaves the indicator
+    /// blank or double-fires the state.
+    /// </summary>
+    [Fact]
+    public void SelectActive_nudges_the_visual_state_on_the_arm_that_already_matched()
+    {
+        var host = ShellSource.Load(HorizontalStrip);
+        var selectActive = host.Method("SelectActive");
+
+        var nudge = selectActive.Call("NudgeTabViewItemVisual");
+        var gate = Assert.Single(nudge.Ancestors().OfType<IfStatementSyntax>());
+        Assert.Equal(
+            "ReferenceEquals(TabViewControl.SelectedItem, item)",
+            gate.Condition.ToString());
+        Assert.True(
+            gate.Statement.Span.Contains(nudge.Span)
+                && gate.Statement.DescendantNodes().OfType<ReturnStatementSyntax>().Any(),
+            "the already-selected arm must nudge and then return");
+        var other = gate.Else;
+        Assert.NotNull(other);
+        Assert.Contains(other!.DescendantNodes().OfType<AssignmentExpressionSyntax>(),
+            a => a.Left.ToString() == "TabViewControl.SelectedItem");
+        Assert.DoesNotContain(other.DescendantNodes().OfType<InvocationExpressionSyntax>(),
+            c => c.CalleeText() == "NudgeTabViewItemVisual");
+
+        var suppress = selectActive.Calls("_engine.SetSelectionSuppressed").ToList();
+        Assert.Equal(2, suppress.Count);
+        Assert.Equal("true", suppress[0].Arg(0));
+        Assert.Equal("false", suppress[1].Arg(0));
+        Assert.True(
+            nudge.SpanStart < suppress[0].SpanStart || nudge.Span.End > suppress[1].Span.End,
+            "the already-selected arm must run outside the switch arm's selection fence");
+
+        var nudgeBody = host.Method("NudgeTabViewItemVisual");
+        var guard = Assert.IsType<IfStatementSyntax>(nudgeBody.Body!.Statements[0]);
+        Assert.Equal("!ReferenceEquals(TabViewControl.SelectedItem, item)",
+            guard.Condition.ToString());
+        Assert.IsType<ReturnStatementSyntax>(guard.Statement);
+        var writes = nudgeBody.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+            .Where(a => a.Left.ToString() == "TabViewControl.SelectedItem").ToList();
+        Assert.Equal(2, writes.Count);
+        Assert.Equal("null", writes[0].Right.ToString());
+        Assert.Equal("item", writes[1].Right.ToString());
+        var nudgeSuppress = nudgeBody.Calls("_engine.SetSelectionSuppressed").ToList();
+        Assert.Equal(2, nudgeSuppress.Count);
+        Assert.Equal("true", nudgeSuppress[0].Arg(0));
+        Assert.Equal("false", nudgeSuppress[1].Arg(0));
+        var tryFence = nudgeBody.DescendantNodes().OfType<TryStatementSyntax>().Single();
+        Assert.True(
+            nudgeSuppress[0].SpanStart < tryFence.SpanStart
+                && tryFence.Finally!.Block.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                    .Any(c => c.CalleeText() == "_engine.SetSelectionSuppressed" && c.Arg(0) == "false"),
+            "the nudge's toggle must restore the selection fence in its finally");
+    }
+
+    /// <summary>
+    /// The untinted branch gives every item the selected keys: the selected
+    /// tab keeps the fill colour, an unselected one receives the field's
+    /// own brush. The template resolves those keys when it is applied, so
+    /// an item built while another tab was selected must still carry them
+    /// or it freezes on the transparent fallback and draws nothing when
+    /// selected later. The stroke is computed the same way for every item.
+    /// </summary>
+    [Fact]
+    public void ApplyTabChrome_hands_unselected_untinted_items_the_field_under_the_selected_keys()
+    {
+        var chrome = ShellSource.Load(HorizontalStrip).Method("ApplyTabChrome");
+
+        var tintGate = chrome.DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "tab.Color != TabColor.None");
+        Assert.NotNull(tintGate.Else);
+        var untinted = tintGate.Else!.Statement;
+
+        var handed = untinted.AssignsTo("selectedHandle").ToList();
+        Assert.Single(handed);
+        var write = handed[0];
+        Assert.True(
+            write.Right is ConditionalExpressionSyntax
+            {
+                Condition: IdentifierNameSyntax { Identifier.Text: "selected" },
+            } pick
+                && pick.WhenTrue.ToString() == "_selectedTabFillBrush"
+                && pick.WhenFalse.ToString() == "_field.Brush",
+            "an unselected untinted item must carry (selected ? _selectedTabFillBrush : _field.Brush)");
+
+        foreach (var gate in write.Ancestors().OfType<IfStatementSyntax>()
+                     .Where(g => untinted.Span.Contains(g.Span)))
+        {
+            Assert.DoesNotContain(
+                gate.Condition.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>(),
+                n => n.Identifier.Text == "selected");
+        }
+
+        var strokeWrite = chrome.Calls("SetItemHeaderBrush")
+            .Single(c => c.Arg(1) == "\"TabViewSelectedItemBorderBrush\"");
+        var stroke = strokeWrite.ArgExpression(2).ToString();
+        Assert.DoesNotContain(
+            strokeWrite.Ancestors().OfType<IfStatementSyntax>().Where(g => chrome.Span.Contains(g.Span)),
+            g => g.Condition.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>()
+                .Any(n => n.Identifier.Text == "selected"));
+        foreach (var strokeAssign in chrome.AssignsTo(stroke).ToList())
+        {
+            Assert.DoesNotContain(
+                strokeAssign.Ancestors().OfType<IfStatementSyntax>().Where(g => chrome.Span.Contains(g.Span)),
+                g => g.Condition.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>()
+                    .Any(n => n.Identifier.Text == "selected"));
+        }
+        var strokeDecl = chrome.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Single(v => v.Identifier.Text == stroke);
+        Assert.True(
+            strokeDecl.Initializer is { Value: not LiteralExpressionSyntax }
+                || chrome.AssignsTo(stroke).Any(),
+            $"{stroke} must be computed for every item, not left null for unselected ones");
+
+        var fillDecl = chrome.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Single(v => v.Identifier.Text == "selectedHandle");
+        foreach (var decl in new[] { strokeDecl, fillDecl })
+        {
+            var initializer = decl.Initializer?.Value;
+            Assert.True(
+                initializer is null
+                || !initializer.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>()
+                    .Any(n => n.Identifier.Text == "selected"),
+                $"{decl.Identifier.Text} must not read `selected` at its declaration");
+        }
+
+        var settle = chrome.CallEndingWith("_field.Settle");
+        var settleGate = Assert.Single(settle.Ancestors().OfType<IfStatementSyntax>()
+            .Where(g => chrome.Span.Contains(g.Span)));
+        Assert.StartsWith("selected &&", settleGate.Condition.ToString(), StringComparison.Ordinal);
+    }
 }

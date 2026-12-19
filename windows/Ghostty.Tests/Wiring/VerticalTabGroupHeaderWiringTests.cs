@@ -28,22 +28,33 @@ public class VerticalTabGroupHeaderWiringTests
         source.Root.DescendantNodes().OfType<PropertyDeclarationSyntax>()
             .Single(p => p.Identifier.ValueText == name);
 
-    /// <summary>The switch arms are the routing: one row kind per projection kind.</summary>
+    /// <summary>
+    /// The rebuild walks the projection's vertical desired sequence with
+    /// pinned rows INCLUDED -- unlike the order pass, a rebuild must
+    /// recreate the shelf's rows too -- and lands headers as top-level
+    /// header rows and items as body rows. A rebuild that omitted pinned
+    /// rows drops the pinned band; swapping the arms renders headers as
+    /// empty body rows.
+    /// </summary>
     [Fact]
     public void Headers_AreFlatTopLevelItems_InProjectionOrder()
     {
         var rebuild = Strip().Method("RebuildAllItems");
-        var walk = rebuild.Calls("TabStripProjection.GroupedRows").Single();
-        var cases = walk.Ancestors().OfType<ForEachStatementSyntax>().First()
-            .Statement.DescendantNodes().OfType<SwitchSectionSyntax>().ToList();
+        var desired = rebuild.Call("TabStripOrder.VerticalDesired");
+        Assert.Equal("(_manager, includePinned: true)", desired.ArgumentList.ToString());
+        Assert.Empty(rebuild.Calls("TabStripProjection.GroupedRows"));
+        Assert.Empty(rebuild.Calls("TabStripProjection.Rows"));
+
+        var walk = desired.Ancestors().OfType<ForEachStatementSyntax>().First();
+        var cases = walk.Statement.DescendantNodes().OfType<SwitchSectionSyntax>().ToList();
         Assert.Equal(2, cases.Count);
 
-        var headerArm = cases.Single(s => s.Labels.ToString().Contains("ProjectedRow.Header"));
-        Assert.Contains("ProjectedRow.Header { Group: { } group }", headerArm.Labels.ToString());
+        var headerArm = cases.Single(s => s.Labels.ToString().Contains("StripRowKind.Header"));
+        Assert.Contains("StripRowKind.Header when row.Group is { } group", headerArm.Labels.ToString());
         Assert.Contains("AddGroupRow(group);", headerArm.ToString());
 
-        var itemArm = cases.Single(s => s.Labels.ToString().Contains("ProjectedRow.Item"));
-        Assert.Contains("ProjectedRow.Item { Tab: { } tab }", itemArm.Labels.ToString());
+        var itemArm = cases.Single(s => s.Labels.ToString().Contains("StripRowKind.Item"));
+        Assert.Contains("StripRowKind.Item when row.Tab is { } tab", itemArm.Labels.ToString());
         Assert.Contains("AddItem(tab);", itemArm.ToString());
     }
 
