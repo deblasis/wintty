@@ -47,7 +47,7 @@ pub const AppReport = struct {
         pub const C = LibEnum(.c, &.{ "cell_size", "font_size", "version" });
 
         pub fn cval(self: Kind) Kind.C {
-            return @enumFromInt(@intFromEnum(self));
+            return @fromBackingInt(@intCast(@backingInt(self)));
         }
     };
 
@@ -533,13 +533,13 @@ pub const Command = union(Key) {
     // the header parity test catches that only from the build root, in
     // the C test binary. This fails every build of every target first.
     comptime {
-        assert(@intFromEnum(Key.program_status) == 32);
-        assert(@intFromEnum(Key.iterm2_report_capabilities) == 33);
-        assert(@intFromEnum(Key.app_report) == 34);
-        assert(@intFromEnum(Key.locale) == 35);
-        assert(@intFromEnum(Key.font_window_size) == 36);
-        assert(@intFromEnum(Key.kitty_color_stack_push) == 37);
-        assert(@intFromEnum(Key.kitty_color_stack_pop) == 38);
+        assert(@backingInt(Key.program_status) == 32);
+        assert(@backingInt(Key.iterm2_report_capabilities) == 33);
+        assert(@backingInt(Key.app_report) == 34);
+        assert(@backingInt(Key.locale) == 35);
+        assert(@backingInt(Key.font_window_size) == 36);
+        assert(@backingInt(Key.kitty_color_stack_push) == 37);
+        assert(@backingInt(Key.kitty_color_stack_pop) == 38);
     }
 
     /// An OSC sequence whose number this parser does not implement. For

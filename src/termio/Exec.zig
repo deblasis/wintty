@@ -6478,12 +6478,12 @@ test "TERM_FEATURES carries this build's feature string and replaces an inherite
     // A code that is not in the table, or a value that overflows it, fails here.
     const Table = struct { code: []const u8, bits: u8 };
     const table = [_]Table{
-        .{ .code = "Cw", .bits = 0 }, .{ .code = "Lr", .bits = 0 },  .{ .code = "M", .bits = 0 },
-        .{ .code = "Sc", .bits = 3 }, .{ .code = "U", .bits = 0 },   .{ .code = "Aw", .bits = 0 },
-        .{ .code = "Uw", .bits = 6 }, .{ .code = "Ts", .bits = 2 },  .{ .code = "B", .bits = 0 },
-        .{ .code = "F", .bits = 0 },  .{ .code = "Gs", .bits = 0 },  .{ .code = "Go", .bits = 0 },
-        .{ .code = "Sy", .bits = 0 }, .{ .code = "H", .bits = 0 },   .{ .code = "No", .bits = 0 },
-        .{ .code = "Sx", .bits = 0 }, .{ .code = "P", .bits = 0 },   .{ .code = "T", .bits = 2 },
+        .{ .code = "Cw", .bits = 0 }, .{ .code = "Lr", .bits = 0 }, .{ .code = "M", .bits = 0 },
+        .{ .code = "Sc", .bits = 3 }, .{ .code = "U", .bits = 0 },  .{ .code = "Aw", .bits = 0 },
+        .{ .code = "Uw", .bits = 6 }, .{ .code = "Ts", .bits = 2 }, .{ .code = "B", .bits = 0 },
+        .{ .code = "F", .bits = 0 },  .{ .code = "Gs", .bits = 0 }, .{ .code = "Go", .bits = 0 },
+        .{ .code = "Sy", .bits = 0 }, .{ .code = "H", .bits = 0 },  .{ .code = "No", .bits = 0 },
+        .{ .code = "Sx", .bits = 0 }, .{ .code = "P", .bits = 0 },  .{ .code = "T", .bits = 2 },
     };
     var rest: []const u8 = term_features;
     var seen: usize = 0;
