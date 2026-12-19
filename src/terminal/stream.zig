@@ -372,26 +372,26 @@ pub const Action = union(Key) {
     // above it in the list shifts every number after it, and nothing
     // else would fail. This fails every build of every target.
     comptime {
-        assert(@intFromEnum(Key.delete_columns) == 109);
-        assert(@intFromEnum(Key.iterm2_report_capabilities) == 110);
-        assert(@intFromEnum(Key.kitty_desktop_notification) == 111);
-        assert(@intFromEnum(Key.app_report) == 112);
-        assert(@intFromEnum(Key.push_colors) == 113);
-        assert(@intFromEnum(Key.pop_colors) == 114);
-        assert(@intFromEnum(Key.report_colors) == 115);
-        assert(@intFromEnum(Key.locale) == 116);
-        assert(@intFromEnum(Key.font_window_size) == 117);
-        assert(@intFromEnum(Key.scroll_left) == 118);
-        assert(@intFromEnum(Key.scroll_right) == 119);
-        assert(@intFromEnum(Key.select_attribute_change_extent) == 120);
-        assert(@intFromEnum(Key.fill_rectangle) == 121);
-        assert(@intFromEnum(Key.erase_rectangle) == 122);
-        assert(@intFromEnum(Key.selective_erase_rectangle) == 123);
-        assert(@intFromEnum(Key.copy_rectangle) == 124);
-        assert(@intFromEnum(Key.change_rectangle_attributes) == 125);
-        assert(@intFromEnum(Key.reverse_rectangle_attributes) == 126);
-        assert(@intFromEnum(Key.push_sgr) == 127);
-        assert(@intFromEnum(Key.pop_sgr) == 128);
+        assert(@backingInt(Key.delete_columns) == 109);
+        assert(@backingInt(Key.iterm2_report_capabilities) == 110);
+        assert(@backingInt(Key.kitty_desktop_notification) == 111);
+        assert(@backingInt(Key.app_report) == 112);
+        assert(@backingInt(Key.push_colors) == 113);
+        assert(@backingInt(Key.pop_colors) == 114);
+        assert(@backingInt(Key.report_colors) == 115);
+        assert(@backingInt(Key.locale) == 116);
+        assert(@backingInt(Key.font_window_size) == 117);
+        assert(@backingInt(Key.scroll_left) == 118);
+        assert(@backingInt(Key.scroll_right) == 119);
+        assert(@backingInt(Key.select_attribute_change_extent) == 120);
+        assert(@backingInt(Key.fill_rectangle) == 121);
+        assert(@backingInt(Key.erase_rectangle) == 122);
+        assert(@backingInt(Key.selective_erase_rectangle) == 123);
+        assert(@backingInt(Key.copy_rectangle) == 124);
+        assert(@backingInt(Key.change_rectangle_attributes) == 125);
+        assert(@backingInt(Key.reverse_rectangle_attributes) == 126);
+        assert(@backingInt(Key.push_sgr) == 127);
+        assert(@backingInt(Key.pop_sgr) == 128);
     }
 
     /// C ABI functions.
