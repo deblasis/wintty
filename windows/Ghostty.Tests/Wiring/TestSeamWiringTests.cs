@@ -297,6 +297,30 @@ public class TestSeamWiringTests
             .OfType<IdentifierNameSyntax>()
             .Count(i => i.Identifier.ValueText == "_inputAllowed");
         Assert.Equal(7, mentions); // one write, one legacy read, five module handoffs
+
+        // The five handoffs go to exactly the modules with a gated op, and
+        // no others, as the host's flag. A module that is handed the flag
+        // without a gated op has widened the gate's width for nothing, and
+        // one that is refused it cannot gate at all. The window is passed
+        // only where a handler reads it.
+        var createRegistry = source.Method("CreateRegistry");
+        foreach (var (module, arguments) in new (string, string[])[]
+        {
+            ("TestSeamImeOps", new[] { "registry", "window", "_inputAllowed" }),
+            ("TestSeamSurfaceOps", new[] { "registry", "window", "_inputAllowed" }),
+            ("TestSeamTerminalOps", new[] { "registry", "window", "_inputAllowed" }),
+            ("TestSeamClipboardOps", new[] { "registry", "window", "_inputAllowed" }),
+            ("TestSeamNotificationOps", new[] { "registry", "_inputAllowed" }),
+            ("TestSeamProfileOps", new[] { "registry", "window" }),
+            ("TestSeamDragOps", new[] { "registry", "window" }),
+            ("TestSeamPaletteOps", new[] { "registry", "window" }),
+            ("TestSeamConfigOps", new[] { "registry", "window" }),
+            ("TestSeamWindowOps", new[] { "registry", "window" }),
+        })
+        {
+            var setup = createRegistry.Calls(module + ".Register").Single();
+            Assert.Equal(arguments, setup.ArgumentList.Arguments.Select(a => a.ToString()).ToArray());
+        }
     }
 
     /// <summary>
@@ -462,6 +486,63 @@ public class TestSeamWiringTests
             Assert.Equal("registry", setup.Arg(0));
             Assert.Equal("window", setup.Arg(1));
             Assert.Equal("_inputAllowed", setup.Arg(2));
+        }
+    }
+
+    /// <summary>
+    /// A module owns its ops and nothing else. The tab-strip types (TabHost,
+    /// VerticalTabStrip, TabStripEngine) are the host's and the drag
+    /// module's business -- the drag ops walk the strip by design -- and the
+    /// response helpers every op leans on (the state block, the leaf and tab
+    /// lookups, the hex writer, Describe) live in TestSeam and are reached
+    /// as TestSeam.X. A module that names a strip type has taken on the
+    /// host-walking the legacy switch exists for, and one that grows its own
+    /// copy of a shared helper has made two answers that can drift.
+    /// </summary>
+    [Fact]
+    public void EveryModuleButDrag_ReachesTheStripsAndSharedHelpersOnlyThroughTheHost()
+    {
+        var host = ShellSource.Load("Testing.TestSeam.cs");
+        var shared = new[]
+        {
+            "OkWithState", "OkWithFocus", "WriteState", "WriteHex", "LeafTerminal", "TabAt",
+            "Describe", "WaitForLowPriorityAsync", "TokenDigest", "InputEnvVar",
+        };
+        foreach (var module in new[]
+        {
+            "Testing.TestSeamClipboardOps.cs", "Testing.TestSeamConfigOps.cs",
+            "Testing.TestSeamImeOps.cs", "Testing.TestSeamNotificationOps.cs",
+            "Testing.TestSeamPaletteOps.cs", "Testing.TestSeamProfileOps.cs",
+            "Testing.TestSeamSurfaceOps.cs", "Testing.TestSeamTerminalOps.cs",
+            "Testing.TestSeamWindowOps.cs",
+        })
+        {
+            var source = ShellSource.Load(module);
+            var stripTypes = source.Root.DescendantNodes()
+                .OfType<IdentifierNameSyntax>()
+                .Where(i => i.Identifier.ValueText is "TabHost" or "VerticalTabStrip" or "TabStripEngine")
+                .Select(i => $"{module}:{i.GetLocation().GetLineSpan().StartLinePosition.Line + 1}")
+                .ToList();
+            Assert.True(
+                stripTypes.Count == 0,
+                "a module names a tab-strip type, which is the host's to walk: "
+                + string.Join(", ", stripTypes));
+
+            var locals = source.Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+                .Where(m => shared.Contains(m.Identifier.ValueText, StringComparer.Ordinal))
+                .Select(m => $"{module}:{m.Identifier.ValueText}")
+                .ToList();
+            Assert.True(
+                locals.Count == 0,
+                "a module declares its own copy of a shared helper: " + string.Join(", ", locals));
+        }
+
+        // The helpers the modules reach for are the host's own: each exists
+        // there exactly once, so TestSeam.X resolves to one implementation.
+        // InputEnvVar is a const, TokenDigest a property, the rest methods.
+        foreach (var name in shared)
+        {
+            Member(host, name);
         }
     }
 
@@ -1088,17 +1169,35 @@ public class TestSeamWiringTests
             .OrderBy(tail => tail, StringComparer.Ordinal)
             .ToList();
         Assert.Contains("Testing.TestSeam.cs", tails);
-        Assert.Contains("Testing.TestSeamImeOps.cs", tails);
+        // Every op module, by name. The sweeps over this corpus pin counts
+        // (the unfiltered catch handlers, the bare-message sites), and a
+        // count over a corpus that lost a module is a count over less code:
+        // a module that stopped being embedded would turn every sweep green
+        // without ever being read. Load then refuses a tail that matches
+        // nothing, so the corpus and the names cannot drift apart quietly.
+        foreach (var module in new[]
+        {
+            "Testing.TestSeamClipboardOps.cs", "Testing.TestSeamConfigOps.cs",
+            "Testing.TestSeamDragOps.cs", "Testing.TestSeamImeOps.cs",
+            "Testing.TestSeamNotificationOps.cs", "Testing.TestSeamPaletteOps.cs",
+            "Testing.TestSeamProfileOps.cs", "Testing.TestSeamSurfaceOps.cs",
+            "Testing.TestSeamTerminalOps.cs", "Testing.TestSeamWindowOps.cs",
+        })
+        {
+            Assert.Contains(module, tails);
+        }
         return tails.Select(ShellSource.Load);
     }
 
-    /// <summary>The one method or property with this name in the file.</summary>
+    /// <summary>The one method, property or field with this name in the file.</summary>
     private static MemberDeclarationSyntax Member(ShellSource file, string name)
         => Assert.Single(file.Root.DescendantNodes().OfType<MemberDeclarationSyntax>(),
             m => m switch
             {
                 MethodDeclarationSyntax method => method.Identifier.ValueText == name,
                 PropertyDeclarationSyntax property => property.Identifier.ValueText == name,
+                FieldDeclarationSyntax field => field.Declaration.Variables
+                    .Any(v => v.Identifier.ValueText == name),
                 _ => false,
             });
 }

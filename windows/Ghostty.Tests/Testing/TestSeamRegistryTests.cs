@@ -110,6 +110,60 @@ public class TestSeamRegistryTests
     };
 
     /// <summary>
+    /// Which file owns which op, pinned as one table: the host's legacy
+    /// switch and every module. PreChangeOps pins the SET; this pins the
+    /// SPLIT, so an op that drifts back onto the switch, or from one module
+    /// into another, fails by name while the set still reads complete.
+    /// The legacy rows are the tab, layout and host-walking ops, which read
+    /// the strips and the window directly and are not module material.
+    /// </summary>
+    private static readonly (string Owner, string[] Ops)[] PinnedOpHomes =
+    {
+        ("TestSeam", new[]
+        {
+            "chord", "close", "collapse", "consumed-close-arms", "consumed-close-drive",
+            "cycle", "element-rects", "focus", "focus-pane", "get-state", "group",
+            "header-rect", "layout-frame", "menu", "overview-key", "pin", "search-key",
+            "seed-tabs", "select", "selected-paint", "split", "switcher-cells", "tab-color",
+            "tab-idle", "tab-labels", "tab-status", "toggle-layout", "toggle-sidebar",
+            "ui-liveness", "unpin", "vstrip-resolve",
+        }),
+        ("TestSeamClipboardOps", new[] { "clipboard-answer", "clipboard-grants" }),
+        ("TestSeamConfigOps", new[]
+        {
+            "config-state", "high-contrast", "reload-config", "system-color-scheme",
+        }),
+        ("TestSeamDragOps", new[]
+        {
+            "drag", "drag-header", "drag-join", "drag-paced", "drag-zone",
+        }),
+        ("TestSeamImeOps", new[]
+        {
+            "ime-cancel", "ime-changed", "ime-char", "ime-commit", "ime-ended", "ime-key",
+            "ime-set-text", "ime-settle-fallback", "ime-settle-final-grace",
+            "ime-settle-interval", "ime-started", "ime-state", "ime-trace", "ime-trace-clear",
+        }),
+        ("TestSeamNotificationOps", new[]
+        {
+            "notices", "notification-control", "notification-info", "notification-log",
+        }),
+        ("TestSeamPaletteOps", new[] { "get-theme", "palette-key", "palette-open", "palette-type" }),
+        ("TestSeamProfileOps", new[] { "open-profile", "profiles" }),
+        ("TestSeamSurfaceOps", new[]
+        {
+            "surface-colors", "surface-dormant", "surface-fault", "surface-focus",
+            "surface-mem", "surface-refresh", "surface-size", "surface-state",
+        }),
+        ("TestSeamTerminalOps", new[]
+        {
+            "host-key", "mouse", "mouse-pos", "screen-history", "screen-scroll",
+            "screen-text", "scroll", "send-text", "terminal-character", "terminal-key",
+            "terminal-retire",
+        }),
+        ("TestSeamWindowOps", new[] { "probe" }),
+    };
+
+    /// <summary>
     /// The read-only ops, pinned. This is the exact classification the
     /// legacy IsObserver recognises plus surface-state, the one moved op
     /// registered as an observer. A flip in either place fails the observer
@@ -200,6 +254,56 @@ public class TestSeamRegistryTests
             + $"extra: [{string.Join(", ", extra)}]");
 
         Assert.Equal(PreChangeOps.Length, registrations.Count);
+    }
+
+    /// <summary>
+    /// Each op is registered in exactly one place: the file PinnedOpHomes
+    /// names. EveryPreChangeOp reads the set; this reads the split, and is
+    /// the one that goes red when an op is re-registered in a second home
+    /// (the registry would throw at Start) or moves without its pin moving
+    /// with it.
+    /// </summary>
+    [Fact]
+    public void EveryOp_IsRegisteredInItsPinnedHome()
+    {
+        // The registration's file is its tail under the shell prefix,
+        // "Testing.TestSeamTerminalOps.cs"; the owner is the type that file
+        // declares, which is the name without directory or extension.
+        static string OwnerOf(string file) => file["Testing.".Length..].Replace(".cs", "", StringComparison.Ordinal);
+
+        var homes = RegistryRegistrations()
+            .GroupBy(registration => OwnerOf(registration.File), StringComparer.Ordinal)
+            .ToDictionary(
+                group => group.Key,
+                group => group.Select(registration => registration.Name)
+                    .OrderBy(name => name, StringComparer.Ordinal).ToArray(),
+                StringComparer.Ordinal);
+        var expected = PinnedOpHomes.ToDictionary(
+            row => row.Owner,
+            row => row.Ops.OrderBy(op => op, StringComparer.Ordinal).ToArray(),
+            StringComparer.Ordinal);
+
+        Assert.Equal(
+            expected.Keys.OrderBy(key => key, StringComparer.Ordinal).ToArray(),
+            homes.Keys.OrderBy(key => key, StringComparer.Ordinal).ToArray());
+        foreach (var (owner, ops) in expected)
+        {
+            Assert.True(
+                homes.TryGetValue(owner, out var actual),
+                $"{owner} registers nothing; expected {ops.Length} ops");
+            Assert.True(
+                actual!.SequenceEqual(ops, StringComparer.Ordinal),
+                $"{owner} registers [{string.Join(", ", actual)}], "
+                + $"pinned [{string.Join(", ", ops)}]");
+        }
+
+        // The pinned homes are the whole seam: no op is pinned twice across
+        // homes, and together they are exactly the pre-change set.
+        var pinned = PinnedOpHomes.SelectMany(row => row.Ops).ToList();
+        Assert.Equal(pinned.Count, pinned.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(
+            PreChangeOps.OrderBy(op => op, StringComparer.Ordinal).ToArray(),
+            pinned.OrderBy(op => op, StringComparer.Ordinal).ToArray());
     }
 
     /// <summary>
@@ -313,7 +417,7 @@ public class TestSeamRegistryTests
     /// strip members down in a build with no seam.
     ///
     /// TestSeam.cs keeps exactly two residents AFTER its #endif, by design and
-    /// pinned by ThePaletteSettleWait_IsSeamOnly: WaitForLowPriorityAsync,
+    /// pinned by TheSeamHost_ShipsOnlyItsTwoDocumentedResidentsAfterTheGate: WaitForLowPriorityAsync,
     /// which the strips' own drag walkers call, and the TestSeamDragOutcome
     /// data class. It is checked by its own rule below rather than exempted,
     /// because the rule for it is narrower, not looser.
