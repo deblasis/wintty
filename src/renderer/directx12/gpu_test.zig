@@ -5107,6 +5107,38 @@ test "DirectX12: drawFrameEnd records the selected data slot" {
     try api.dev.?.waitForGpu();
 }
 
+/// Offset in `body` of the first line that begins with `call` once each
+/// line is cut at its first `//` and stripped of leading whitespace, or
+/// null when there is none. A leading `if (` or `!` is skipped past, so
+/// a call written as an `if` condition still matches.
+///
+/// The helper drops `//` line comments and requires each needle to
+/// begin a line outside one, but it does not track brace or parenthesis
+/// depth, so it is satisfied by a call inside a braced block that never
+/// executes, and by a bare string literal that quotes the call. The
+/// tests below therefore pin the textual order of two statements in the
+/// source file and say nothing about whether they execute.
+fn statementOffset(body: []const u8, call: []const u8) ?usize {
+    var line_start: usize = 0;
+    while (line_start <= body.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, body, line_start, '\n') orelse body.len;
+        const line = body[line_start..line_end];
+        const code = line[0 .. std.mem.indexOf(u8, line, "//") orelse line.len];
+        const rest = std.mem.trimStart(u8, code, " \t");
+        var head = rest;
+        // A leading `if (` is skipped past so the call in its condition
+        // matches; depth is not tracked, so a call in a dead arm after
+        // the condition's `)` matches too.
+        if (std.mem.startsWith(u8, head, "if (")) head = std.mem.trimStart(u8, head["if (".len..], " \t");
+        if (std.mem.startsWith(u8, head, "!")) head = std.mem.trimStart(u8, head[1..], " \t");
+        if (std.mem.startsWith(u8, head, call))
+            return line_start + (code.len - head.len);
+        if (line_end == body.len) return null;
+        line_start = line_end + 1;
+    }
+    return null;
+}
+
 test "Renderer: abandon releases a rebuilt device before giving up" {
     const src = @embedFile("../generic.zig");
     const start = std.mem.indexOf(u8, src, "fn recoverDevice(") orelse
@@ -5114,9 +5146,9 @@ test "Renderer: abandon releases a rebuilt device before giving up" {
     const end = start + (std.mem.indexOf(u8, src[start..], "\n        }\n") orelse
         return error.RecoverDeviceNotClosed);
     const body = src[start..end];
-    const release = std.mem.indexOf(u8, body, "releaseDeviceForRecovery") orelse
+    const release = statementOffset(body, "self.api.releaseDeviceForRecovery(") orelse
         return error.BackendReleaseMissing;
-    const abandon = std.mem.indexOf(u8, body, "abandonRecovery(.rebuild_failed)") orelse
+    const abandon = statementOffset(body, "self.abandonRecovery(.rebuild_failed)") orelse
         return error.RebuildAbandonMissing;
     try std.testing.expect(release < abandon);
 }
@@ -5129,9 +5161,9 @@ test "Renderer: release the backend device before spending the loss budget" {
         return error.PrepareDeviceRecoveryNotClosed);
     const body = src[start..end];
 
-    const release = std.mem.indexOf(u8, body, "releaseDeviceForRecovery") orelse
+    const release = statementOffset(body, "self.api.releaseDeviceForRecovery(") orelse
         return error.BackendReleaseMissing;
-    const budget = std.mem.indexOf(u8, body, "recordLoss") orelse
+    const budget = statementOffset(body, "self.recovery_budget.recordLoss(") orelse
         return error.BudgetSpendMissing;
     try std.testing.expect(release < budget);
 }
