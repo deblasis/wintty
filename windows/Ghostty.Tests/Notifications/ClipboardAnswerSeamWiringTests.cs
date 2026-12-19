@@ -24,13 +24,15 @@ public class ClipboardAnswerSeamWiringTests
     [Fact]
     public void TheOpSitsInsideTheBuildGate_AndBehindTheInputOptIn()
     {
-        var seam = ShellSource.Load("Testing.TestSeam.cs");
-        var op = seam.Case("ExecuteOnUiThreadAsync", "\"clipboard-answer\"");
-        SeamBuildGate.AssertInsideTheBuildGate(seam.Root, op.Span, "the clipboard-answer op");
+        // The op lives in its own module, which is one whole-file TESTSEAM
+        // region; the host hands the module the input opt-in at registration.
+        var module = ShellSource.Load("Testing.TestSeamClipboardOps.cs");
+        var op = module.Method("Answer");
+        SeamBuildGate.AssertInsideTheBuildGate(module.Root, op.Span, "the clipboard-answer op");
 
-        var first = Assert.IsType<IfStatementSyntax>(op.Statements
-            .OfType<BlockSyntax>().SelectMany(block => block.Statements).First());
-        Assert.Equal("!_inputAllowed", first.Condition.ToString());
+        // The gate is the first thing the handler does, and names the opt-in.
+        var first = Assert.IsType<IfStatementSyntax>(op.Body!.Statements[0]);
+        Assert.Equal("!inputAllowed", first.Condition.ToString());
         Assert.Contains("InputEnvVar", first.Statement.ToString());
 
         var text = op.ToString();
@@ -41,9 +43,9 @@ public class ClipboardAnswerSeamWiringTests
     [Fact]
     public void TheLogOpReportsGrantsAndPendingWithoutArmingAnything()
     {
-        var seam = ShellSource.Load("Testing.TestSeam.cs");
-        var op = seam.Case("ExecuteOnUiThreadAsync", "\"clipboard-grants\"");
-        SeamBuildGate.AssertInsideTheBuildGate(seam.Root, op.Span, "the clipboard-grants op");
+        var module = ShellSource.Load("Testing.TestSeamClipboardOps.cs");
+        var op = module.Method("Grants");
+        SeamBuildGate.AssertInsideTheBuildGate(module.Root, op.Span, "the clipboard-grants op");
 
         var text = op.ToString();
         Assert.Contains("\"grants\"", text);

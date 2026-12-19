@@ -47,20 +47,23 @@ public class ToastObservationWiringTests
         Assert.Single(start.CallsEndingWith("ToastObservation.Enable"));
         Assert.Contains("ToastObservation.Enable", start.Body!.ToString());
 
-        var control = seam.Case("ExecuteOnUiThreadAsync", "\"notification-control\"");
-        SeamBuildGate.AssertInsideTheBuildGate(seam.Root, control.Span, "the notification-control op");
-        var first = Assert.IsType<IfStatementSyntax>(control.Statements
-            .OfType<BlockSyntax>().SelectMany(block => block.Statements).First());
-        Assert.Equal("!_inputAllowed", first.Condition.ToString());
+        // The three ops live in their own module, one whole-file TESTSEAM
+        // region; the host hands it the input opt-in at registration.
+        var ops = ShellSource.Load("Testing.TestSeamNotificationOps.cs");
+
+        var control = ops.Method("Control");
+        SeamBuildGate.AssertInsideTheBuildGate(ops.Root, control.Span, "the notification-control op");
+        var first = Assert.IsType<IfStatementSyntax>(control.Body!.Statements[0]);
+        Assert.Equal("!inputAllowed", first.Condition.ToString());
         Assert.Contains("InputEnvVar", first.Statement.ToString());
         Assert.Contains("AppNotificationToastNotifier", control.ToString());
 
-        var log = seam.Case("ExecuteOnUiThreadAsync", "\"notification-log\"");
-        SeamBuildGate.AssertInsideTheBuildGate(seam.Root, log.Span, "the notification-log op");
+        var log = ops.Method("Log");
+        SeamBuildGate.AssertInsideTheBuildGate(ops.Root, log.Span, "the notification-log op");
         Assert.Contains("ToastObservation.Read", log.ToString());
 
-        var info = seam.Case("ExecuteOnUiThreadAsync", "\"notification-info\"");
-        SeamBuildGate.AssertInsideTheBuildGate(seam.Root, info.Span, "the notification-info op");
+        var info = ops.Method("Info");
+        SeamBuildGate.AssertInsideTheBuildGate(ops.Root, info.Span, "the notification-info op");
         Assert.Contains("ToastObservation", info.ToString());
     }
 
