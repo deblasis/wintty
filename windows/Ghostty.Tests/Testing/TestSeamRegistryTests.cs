@@ -110,6 +110,115 @@ public class TestSeamRegistryTests
     };
 
     /// <summary>
+    /// Every op's direct argument reads, pinned as written at the call site:
+    /// each name in first-read order, with its default, or bare when the
+    /// reader has none. An op's row is what its own handler reads; what a
+    /// shared reader reads for it is the reader's row.
+    /// A reader that appears twice for one op (screen-text reads leaf for the
+    /// lookup and again for the answer) is one entry. high-contrast reads its
+    /// four colour names through a literal array; the array's names are pinned
+    /// here and the test resolves them from that array. Three helpers read
+    /// arguments on behalf of the ops that call them, LeafTerminal (tab, leaf)
+    /// and DriveConsumedCloseAsync (key, index) in the host and LiveSurface
+    /// (index) in the surface module; each is pinned once under its own name,
+    /// and the test fails any op whose handler hands the raw arguments to a
+    /// method that reads them and is not one of those.
+    /// </summary>
+    private static readonly (string Op, string[] Arguments)[] PinnedOpArguments =
+    {
+        ("LeafTerminal", new string[] { "tab=manager.IndexOf(manager.ActiveTab)", "leaf=-1" }),
+        ("DriveConsumedCloseAsync", new string[] { "key", "index=-1" }),
+        ("LiveSurface", new string[] { "index=-1" }),
+
+        ("chord", new string[] { "key=-1", "ctrl=false", "shift=false", "alt=false", "win=false" }),
+        ("clipboard-answer", new string[] { "index=manager.IndexOf(manager.ActiveTab)", "leaf=-1" }),
+        ("clipboard-grants", new string[] {  }),
+        ("close", new string[] { "index=-1" }),
+        ("collapse", new string[] { "index=-1", "collapsed=true", "via" }),
+        ("config-state", new string[] {  }),
+        ("consumed-close-arms", new string[] {  }),
+        ("consumed-close-drive", new string[] { "surface", "held" }),
+        ("cycle", new string[] { "forward=true" }),
+        ("drag", new string[] { "from=-1", "to=-1" }),
+        ("drag-header", new string[] { "from=-1", "group" }),
+        ("drag-join", new string[] { "from=-1", "to=-1", "hold=true" }),
+        ("drag-paced", new string[] { "from=-1", "to=-1", "tickMs=45" }),
+        ("drag-zone", new string[] { "from=-1", "release" }),
+        ("element-rects", new string[] {  }),
+        ("focus", new string[] { "target" }),
+        ("focus-pane", new string[] { "index=-1" }),
+        ("get-state", new string[] {  }),
+        ("get-theme", new string[] {  }),
+        ("group", new string[] { "indices" }),
+        ("header-rect", new string[] { "index=-1", "part" }),
+        ("high-contrast", new string[] { "off=false", "background", "foreground", "selectionBackground", "selectionForeground" }),
+        ("host-key", new string[] { "vk=-1", "shift=false", "ctrl=false", "alt=false", "win=false", "action", "extended=false", "unshifted=0", "char" }),
+        ("ime-cancel", new string[] {  }),
+        ("ime-changed", new string[] {  }),
+        ("ime-char", new string[] { "char" }),
+        ("ime-commit", new string[] {  }),
+        ("ime-ended", new string[] {  }),
+        ("ime-key", new string[] { "key" }),
+        ("ime-set-text", new string[] { "text" }),
+        ("ime-settle-fallback", new string[] { "ms=1000" }),
+        ("ime-settle-final-grace", new string[] { "ms=50" }),
+        ("ime-settle-interval", new string[] { "ms=20" }),
+        ("ime-started", new string[] { "start=0" }),
+        ("ime-state", new string[] {  }),
+        ("ime-trace", new string[] {  }),
+        ("ime-trace-clear", new string[] {  }),
+        ("layout-frame", new string[] {  }),
+        ("menu", new string[] { "target", "index=-1" }),
+        ("mouse", new string[] { "index=manager.IndexOf(manager.ActiveTab)", "shift=false", "ctrl=false", "alt=false", "x=-1", "y=-1", "action", "button=1" }),
+        ("mouse-pos", new string[] { "index=manager.IndexOf(manager.ActiveTab)", "shift=false", "ctrl=false", "alt=false", "x=-1", "y=-1", "action", "button=1" }),
+        ("notices", new string[] {  }),
+        ("notification-control", new string[] { "title", "body", "surfaceKey" }),
+        ("notification-info", new string[] {  }),
+        ("notification-log", new string[] { "afterId=0" }),
+        ("open-profile", new string[] { "id" }),
+        ("overview-key", new string[] { "key" }),
+        ("palette-key", new string[] { "key", "repeat=1", "intervalMs=0" }),
+        ("palette-open", new string[] {  }),
+        ("palette-type", new string[] { "text", "perCharMs=0", "thenKey", "settle=true" }),
+        ("pin", new string[] { "index=-1", "via" }),
+        ("probe", new string[] {  }),
+        ("profiles", new string[] {  }),
+        ("reload-config", new string[] {  }),
+        ("screen-history", new string[] { "index=manager.IndexOf(manager.ActiveTab)", "leaf=-1" }),
+        ("screen-scroll", new string[] { "index=-1", "leaf=-1", "row=-1" }),
+        ("screen-text", new string[] { "index=-1", "leaf=-1" }),
+        ("scroll", new string[] { "notches=0", "index=manager.IndexOf(manager.ActiveTab)" }),
+        ("search-key", new string[] { "key", "shift=false" }),
+        ("seed-tabs", new string[] { "count=-1", "titles", "profile" }),
+        ("select", new string[] { "index=-1" }),
+        ("selected-paint", new string[] {  }),
+        ("send-text", new string[] { "text", "index=manager.IndexOf(manager.ActiveTab)" }),
+        ("split", new string[] { "orientation", "leaf=-1" }),
+        ("surface-colors", new string[] { "index=-1" }),
+        ("surface-dormant", new string[] { "mode" }),
+        ("surface-fault", new string[] {  }),
+        ("surface-focus", new string[] { "focused=false" }),
+        ("surface-mem", new string[] {  }),
+        ("surface-refresh", new string[] {  }),
+        ("surface-size", new string[] { "index=-1" }),
+        ("surface-state", new string[] { "index=-1", "leaf=-1" }),
+        ("switcher-cells", new string[] {  }),
+        ("system-color-scheme", new string[] { "dark=true" }),
+        ("tab-color", new string[] { "index=-1", "color" }),
+        ("tab-idle", new string[] { "index=-1", "idle=true" }),
+        ("tab-labels", new string[] {  }),
+        ("tab-status", new string[] {  }),
+        ("terminal-character", new string[] { "char" }),
+        ("terminal-key", new string[] { "vk=-1", "shift=false", "ctrl=false", "alt=false", "win=false", "action", "extended=false", "unshifted=0", "char" }),
+        ("terminal-retire", new string[] {  }),
+        ("toggle-layout", new string[] { "await=true" }),
+        ("toggle-sidebar", new string[] {  }),
+        ("ui-liveness", new string[] {  }),
+        ("unpin", new string[] { "index=-1", "via" }),
+        ("vstrip-resolve", new string[] { "appLight=false" }),
+    };
+
+    /// <summary>
     /// Which file owns which op, pinned as one table: the host's legacy
     /// switch and every module. PreChangeOps pins the SET; this pins the
     /// SPLIT, so an op that drifts back onto the switch, or from one module
@@ -272,7 +381,7 @@ public class TestSeamRegistryTests
         static string OwnerOf(string file) => file["Testing.".Length..].Replace(".cs", "", StringComparison.Ordinal);
 
         var homes = RegistryRegistrations()
-            .GroupBy(registration => OwnerOf(registration.File), StringComparer.Ordinal)
+            .GroupBy(registration => OwnerOf(registration.Source.Name), StringComparer.Ordinal)
             .ToDictionary(
                 group => group.Key,
                 group => group.Select(registration => registration.Name)
@@ -305,6 +414,238 @@ public class TestSeamRegistryTests
             PreChangeOps.OrderBy(op => op, StringComparer.Ordinal).ToArray(),
             pinned.OrderBy(op => op, StringComparer.Ordinal).ToArray());
     }
+
+    /// <summary>
+    /// Every op reads exactly the arguments PinnedOpArguments names, in that
+    /// order, with that default as written. The wire surface of an op is its
+    /// names and defaults: a driver that omits an argument gets the default,
+    /// so a changed default or a renamed argument is a silent change of what
+    /// an existing harness does. Read from each handler the way both sides of
+    /// the move spell it, ArgX(args, name, default) on the legacy switch and
+    /// request.X(name, default) in a module.
+    ///
+    /// Fail closed. A reader whose name is not a literal is resolved only
+    /// through a literal array the handler declares (high-contrast's colour
+    /// names); any other shape, a handler that hands the raw arguments to a
+    /// method other than the two pinned shared readers, a pinned op with no
+    /// registration and a registration with no row are all failures that
+    /// name the op, never an empty pass.
+    /// </summary>
+    [Fact]
+    public void EveryOp_ReadsExactlyItsPinnedArguments_InOrder()
+    {
+        var pinned = PinnedOpArguments.ToDictionary(
+            row => row.Op, row => row.Arguments, StringComparer.Ordinal);
+        Assert.Equal(
+            PreChangeOps.OrderBy(op => op, StringComparer.Ordinal).ToArray(),
+            pinned.Keys.Where(op => !SharedReaders.Contains(op, StringComparer.Ordinal))
+                .OrderBy(op => op, StringComparer.Ordinal).ToArray());
+
+        var registrations = RegistryRegistrations();
+        Assert.Equal(PreChangeOps.Length, registrations.Select(r => r.Name).Distinct(StringComparer.Ordinal).Count());
+        foreach (var registration in registrations)
+        {
+            Assert.True(
+                pinned.TryGetValue(registration.Name, out var expected),
+                $"{registration.Source.Name}:{registration.Line}: op '{registration.Name}' has no pinned row");
+            var where = $"{registration.Source.Name}:{registration.Line}: op '{registration.Name}'";
+            var actual = ArgumentReads(registration.Handler, registration.Name, where);
+            Assert.True(
+                actual.SequenceEqual(expected, StringComparer.Ordinal),
+                $"{where} reads [{string.Join(", ", actual)}], "
+                + $"pinned [{string.Join(", ", expected)}]");
+            // Every method this handler hands the raw arguments to that
+            // reads any itself is a shared reader, and must be one of the
+            // pinned readers; its own reads are checked below. A callee that
+            // merely receives the request (the IME Gate, the surface
+            // WaitAndAnswer) reads nothing and is not one.
+            foreach (var reader in SharedReadersCalled(registration))
+            {
+                Assert.True(
+                    SharedReaders.Contains(reader, StringComparer.Ordinal),
+                    $"{registration.Source.Name}:{registration.Line}: op '{registration.Name}' hands the raw "
+                    + $"arguments to '{reader}', which reads them and is not a pinned shared reader; "
+                    + "pin that reader's arguments or read them in the handler");
+            }
+        }
+
+        foreach (var reader in SharedReaders)
+        {
+            var actual = ArgumentReads(ReaderDeclaration(reader), reader, reader);
+            Assert.True(
+                actual.SequenceEqual(pinned[reader], StringComparer.Ordinal),
+                $"'{reader}' reads [{string.Join(", ", actual)}], "
+                + $"pinned [{string.Join(", ", pinned[reader])}]");
+        }
+    }
+
+    /// <summary>
+    /// The methods that read arguments on behalf of the ops calling them:
+    /// LeafTerminal (tab, leaf) and DriveConsumedCloseAsync (key, index) in
+    /// the host, LiveSurface (index) in the surface module. Each is pinned
+    /// once in PinnedOpArguments under its own name.
+    /// </summary>
+    private static readonly string[] SharedReaders =
+        { "LeafTerminal", "DriveConsumedCloseAsync", "LiveSurface" };
+
+    /// <summary>
+    /// The one method with this name declared anywhere under Testing/. A
+    /// shared reader is found by name, so which file it lives in is not
+    /// part of the claim; that it is one method is.
+    /// </summary>
+    private static MethodDeclarationSyntax ReaderDeclaration(string name)
+    {
+        var declarations = SeamSources()
+            .SelectMany(source => source.Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+                .Select(method => (source.Name, method)))
+            .Where(entry => entry.method.Identifier.ValueText == name)
+            .ToList();
+        Assert.True(
+            declarations.Count == 1,
+            $"shared reader '{name}' is declared {declarations.Count} times under Testing/, expected once: "
+            + string.Join(", ", declarations.Select(entry => entry.Name)));
+        return declarations[0].method;
+    }
+
+    private static readonly string[] ReaderNames = { "String", "Strings", "Int", "Ints", "Bool" };
+
+    /// <summary>
+    /// The argument reads in <paramref name="handler"/>: each name at its
+    /// first read, in first-read order, spelled <c>name=default</c> or bare
+    /// <c>name</c> when the reader has no default. A non-literal name is
+    /// resolved through a literal array indexed by the loop variable;
+    /// anything else fails by <paramref name="where"/>.
+    /// </summary>
+    private static List<string> ArgumentReads(SyntaxNode handler, string op, string where)
+    {
+        var reads = new List<(int At, string Spelling)>();
+        foreach (var call in handler.DescendantNodes().OfType<InvocationExpressionSyntax>())
+        {
+            if (!IsReader(call.CalleeText()))
+            {
+                continue;
+            }
+            var arguments = call.ArgumentList.Arguments;
+            var onLegacy = call.CalleeText().StartsWith("Arg", StringComparison.Ordinal);
+            if (onLegacy && (arguments.Count < 2 || arguments[0].ToString() != "args"))
+            {
+                Assert.Fail($"{where}: '{call.CalleeText()}' does not read the request's args");
+            }
+            var nameIndex = onLegacy ? 1 : 0;
+            var nameNode = arguments[nameIndex].Expression;
+            var defaultExpression = arguments.Count > nameIndex + 1
+                ? arguments[nameIndex + 1].Expression
+                : null;
+
+            // The spelling is the table's: a bare name, or name=default as
+            // written at the call site.
+            if (nameNode is not LiteralExpressionSyntax nameLiteral
+                || !nameLiteral.IsKind(SyntaxKind.StringLiteralExpression))
+            {
+                // request.String(names[i]): the names are a literal array the
+                // handler declares, read in order. Both spellings are read, a
+                // collection expression (["a", "b"]) and an implicit array
+                // (new[] { "a", "b" }); the initializer must be one of them
+                // and every element a string literal, or this fails by op.
+                var match = System.Text.RegularExpressions.Regex.Match(nameNode.ToString(), @"^(\w+)\[\w+\]$");
+                Assert.True(
+                    match.Success,
+                    $"{where}: reads an argument through '{nameNode}', which is neither a "
+                    + "literal name nor a literal array indexed by a loop variable; pin it by name");
+                var initializers = handler.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+                    .Where(v => v.Identifier.ValueText == match.Groups[1].Value)
+                    .Select(v => v.Initializer?.Value)
+                    .Where(value => value is not null)
+                    .ToList();
+                Assert.True(
+                    initializers.Count == 1,
+                    $"{where}: '{match.Groups[1].Value}' is declared {initializers.Count} times; "
+                    + "the array a reader is indexed by must be one declared literal array");
+                var elements = initializers[0] switch
+                {
+                    CollectionExpressionSyntax collection => collection.Elements
+                        .OfType<ExpressionElementSyntax>()
+                        .Select(element => element.Expression)
+                        .ToList(),
+                    ImplicitArrayCreationExpressionSyntax implicitArray => implicitArray.Initializer.Expressions.ToList(),
+                    _ => new List<ExpressionSyntax>(),
+                };
+                Assert.True(
+                    elements.Count > 0
+                    && elements.All(element => element is LiteralExpressionSyntax literal
+                        && literal.IsKind(SyntaxKind.StringLiteralExpression)),
+                    $"{where}: '{match.Groups[1].Value}' is not a non-empty array of string literals");
+                var declared = elements.Select(element => ((LiteralExpressionSyntax)element).Token.ValueText).ToList();
+                reads.AddRange(declared.Select((name, index) => (call.SpanStart + index, name)));
+                continue;
+            }
+            var name = nameLiteral.Token.ValueText;
+            reads.Add((call.SpanStart, defaultExpression is null ? name : $"{name}={defaultExpression}"));
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<string>();
+        foreach (var (_, spelling) in reads.OrderBy(read => read.At))
+        {
+            var name = spelling.Split('=')[0];
+            if (seen.Add(name))
+            {
+                result.Add(spelling);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// The names of the methods that <paramref name="registration"/>'s
+    /// handler hands the raw arguments (<c>args</c>, <c>request</c> or
+    /// <c>request.Args</c>) to and that read an argument themselves.
+    /// Resolved to the method's declaration in the same file, or to the
+    /// host's when the callee is a TestSeam member, so a callee that only
+    /// forwards the request is not mistaken for a reader. A callee that
+    /// cannot be resolved fails by op: an unknown reader is the one shape
+    /// this test exists to refuse.
+    /// </summary>
+    private static List<string> SharedReadersCalled(RegistryRegistration registration)
+    {
+        var readers = new List<string>();
+        foreach (var call in registration.Handler.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                     .Where(call => call.ArgumentList.Arguments.Any(argument =>
+                         argument.Expression.ToString() is "args" or "request" or "request.Args"))
+                     .Where(call => !IsReader(call.CalleeText())))
+        {
+            var callee = call.CalleeText();
+            var name = callee.Split('.')[^1];
+            var declarations = SeamSources()
+                .SelectMany(source => source.Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+                    .Where(method => method.Identifier.ValueText == name)
+                    .Select(method => (source.Name, method)))
+                .ToList();
+            // The reader is declared in the op's own file or, for a
+            // TestSeam member, in the host; a name shared by both is a
+            // shape to look at, never a silent pick.
+            var inOwnFile = declarations.Where(entry => entry.Name == registration.Source.Name).ToList();
+            var declared = inOwnFile.Count == 1 ? inOwnFile[0]
+                : declarations.Count == 1 ? declarations[0]
+                : default;
+            Assert.True(
+                declared != default,
+                $"{registration.Source.Name}:{registration.Line}: op '{registration.Name}' hands the raw arguments "
+                + $"to '{callee}', which resolves to {declarations.Count} methods under Testing/ "
+                + $"({inOwnFile.Count} in its own file); a shared reader must be one declared method");
+            if (ArgumentReads(declared.method, registration.Name, $"{registration.Source.Name}:{registration.Line}: {callee}").Count > 0)
+            {
+                readers.Add(name);
+            }
+        }
+        return readers;
+    }
+
+    private static bool IsReader(string callee) =>
+        (callee.Length > 3 && callee.StartsWith("Arg", StringComparison.Ordinal)
+         && ReaderNames.Contains(callee[3..], StringComparer.Ordinal))
+        || (callee.StartsWith("request.", StringComparison.Ordinal)
+            && ReaderNames.Contains(callee["request.".Length..], StringComparer.Ordinal));
 
     /// <summary>
     /// Every seam module's Register method is invoked from CreateRegistry
@@ -597,7 +938,7 @@ public class TestSeamRegistryTests
         ShellSource Source, MethodDeclarationSyntax Method, string TypeName);
 
     private sealed record RegistryRegistration(
-        string Name, bool Observer, string File, int Line);
+        string Name, bool Observer, ShellSource Source, int Line, SyntaxNode Handler);
 
     /// <summary>The seam sources under Testing/, sorted by dotted name.</summary>
     private static List<ShellSource> SeamSources() =>
@@ -792,7 +1133,7 @@ public class TestSeamRegistryTests
         {
             Assert.Fail(
                 $"{file.Name}:{LineOf(call)}: Register call needs a name and an observer argument");
-            return new RegistryRegistration("", false, file.Name, LineOf(call));
+            return new RegistryRegistration("", false, file, LineOf(call), null!);
         }
         var nameLiteral = args[0].Expression as LiteralExpressionSyntax;
         if (nameLiteral is null || !nameLiteral.IsKind(SyntaxKind.StringLiteralExpression))
@@ -800,7 +1141,7 @@ public class TestSeamRegistryTests
             Assert.Fail(
                 $"{file.Name}:{LineOf(call)}: Register op name must be a string literal, "
                 + $"found '{args[0].Expression}'");
-            return new RegistryRegistration("", false, file.Name, LineOf(call));
+            return new RegistryRegistration("", false, file, LineOf(call), null!);
         }
         var name = nameLiteral.Token.ValueText;
         var expectedObserver = pinnedObservers.Contains(name, StringComparer.Ordinal);
@@ -818,7 +1159,7 @@ public class TestSeamRegistryTests
                 Assert.Fail(
                     $"{file.Name}:{LineOf(call)}: legacy registration of '{name}' "
                     + $"must pass IsObserver(\"{name}\")");
-                return new RegistryRegistration(name, false, file.Name, LineOf(call));
+                return new RegistryRegistration(name, false, file, LineOf(call), null!);
             }
             actualObserver = expectedObserver;
         }
@@ -833,13 +1174,64 @@ public class TestSeamRegistryTests
             Assert.Fail(
                 $"{file.Name}:{LineOf(call)}: module registration of '{name}' must pass "
                 + $"a literal true/false observer flag, found '{args[1].Expression}'");
-            return new RegistryRegistration(name, false, file.Name, LineOf(call));
+            return new RegistryRegistration(name, false, file, LineOf(call), null!);
         }
         Assert.True(
             actualObserver == expectedObserver,
             $"{file.Name}:{LineOf(call)}: op '{name}' is registered observer={actualObserver}, "
             + $"pinned {expectedObserver}");
-        return new RegistryRegistration(name, actualObserver, file.Name, LineOf(call));
+        return new RegistryRegistration(
+            name, actualObserver, file, LineOf(call), HandlerOf(file, call, args[2].Expression, legacyHost, name));
+    }
+
+    /// <summary>
+    /// The syntax node whose body is the op's handler: the legacy switch's
+    /// case for that op, or the module method the registered delegate names
+    /// (a method group such as <c>handlers.Key</c>, or a lambda whose body
+    /// calls one). An unresolvable shape fails loudly rather than yielding a
+    /// node with no reads, which would read as an op that takes no arguments.
+    /// </summary>
+    private static SyntaxNode HandlerOf(
+        ShellSource file, InvocationExpressionSyntax call, ExpressionSyntax handler,
+        bool legacyHost, string op)
+    {
+        var where = $"{file.Name}:{LineOf(call)}: op '{op}'";
+        if (legacyHost)
+        {
+            if (handler is not IdentifierNameSyntax legacy || legacy.Identifier.ValueText != "legacy")
+            {
+                Assert.Fail($"{where} is registered with '{handler}', expected the legacy dispatcher");
+            }
+            var sections = file.Method("ExecuteOnUiThreadAsync").DescendantNodes().OfType<SwitchSectionSyntax>()
+                .Where(section => section.Labels.OfType<CaseSwitchLabelSyntax>()
+                    .Any(label => label.Value.ToString() == $"\"{op}\""))
+                .ToList();
+            Assert.True(sections.Count == 1, $"{where}: expected one case \"{op}\" in ExecuteOnUiThreadAsync, found {sections.Count}");
+            return sections[0];
+        }
+        if (handler is SimpleLambdaExpressionSyntax lambda)
+        {
+            // request => Task.FromResult(X(request)) / request => X(window, request):
+            // the reads live in X, so follow the one method of this file it
+            // names. Only a bare callee counts: Task.FromResult is the
+            // wrapper, not the handler.
+            var methods = file.Root.DescendantNodes().OfType<MethodDeclarationSyntax>().ToList();
+            var callee = lambda.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                .Select(invocation => invocation.CalleeText())
+                .FirstOrDefault(name => methods.Any(method => method.Identifier.ValueText == name));
+            Assert.True(callee is not null, $"{where}: lambda handler calls no method of {file.Name}");
+            return methods.Single(method => method.Identifier.ValueText == callee);
+        }
+        var methodName = handler switch
+        {
+            IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
+            MemberAccessExpressionSyntax member => member.Name.Identifier.ValueText,
+            _ => null,
+        };
+        Assert.True(
+            methodName is not null,
+            $"{where}: handler '{handler}' is neither a method group nor a lambda; pin its shape");
+        return file.Method(methodName);
     }
 }
 #endif
