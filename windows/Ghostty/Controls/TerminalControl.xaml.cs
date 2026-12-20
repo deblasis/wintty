@@ -721,23 +721,22 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     /// push the requested surface pixel size and immediately the panel's real
     /// size. Surface.resize coalesces its IO resizes, so the terminal grid is
     /// resized from the request (e.g. back to 74 columns after DECCOLM forced
-    /// 80) while the surface ends on the panel's true size. No-op without a
-    /// surface or a complete request.
+    /// 80) while the surface ends on the panel's true size. The restore goes
+    /// through PushSurfaceSize, so this method makes one size push of its own
+    /// and the layout grid it records is the panel's, not the request's.
+    /// No-op without a surface or a complete request.
     /// </summary>
     internal void NudgeSurfaceResize(int requestedWidthPx, int requestedHeightPx)
     {
         if (_surface.Handle == IntPtr.Zero) return;
         // While the pane is effectively invisible its panel carries the
-        // placeholder slot, so the second push would resize the grid to a
+        // placeholder slot, so the restore push would resize the grid to a
         // size the pane never shows; the next visible pass re-pushes the
         // real size.
         if (!IsEffectivelyVisible()) return;
         if (requestedWidthPx <= 0 || requestedHeightPx <= 0) return;
-        var (w, h) = SurfacePixelSize.FromDips(
-            Panel.ActualWidth, Panel.ActualHeight,
-            Panel.CompositionScaleX, Panel.CompositionScaleY);
         NativeMethods.SurfaceSetSize(_surface, (uint)requestedWidthPx, (uint)requestedHeightPx);
-        NativeMethods.SurfaceSetSize(_surface, w, h);
+        PushSurfaceSize();
     }
 
 #if TESTSEAM
