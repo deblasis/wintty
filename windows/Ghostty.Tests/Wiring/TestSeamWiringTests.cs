@@ -241,27 +241,19 @@ public class TestSeamWiringTests
     /// send-text is the op that is not "drive the UI": it hands bytes to a
     /// live shell, which is running commands as the user. It carries its own
     /// opt-in so that reaching the pipe is not by itself a shell, and the
-    /// refusal has to be the FIRST thing the case does -- a check after the
-    /// text has already been dispatched is not a gate.
+    /// refusal has to be the FIRST thing the handler does -- a check after
+    /// the text has already been dispatched is not a gate.
     /// </summary>
     [Fact]
     public void SendText_IsBehindItsOwnSecondOptIn()
     {
         var source = ShellSource.Load("Testing.TestSeam.cs");
-        var sendText = source.Case("ExecuteOnUiThreadAsync", "send-text");
-
-        var statements = sendText.Statements
-            .OfType<BlockSyntax>().SelectMany(b => b.Statements)
-            .Concat(sendText.Statements.Where(s => s is not BlockSyntax))
-            .ToList();
-        var first = Assert.IsType<IfStatementSyntax>(statements.First());
-        Assert.Equal(
-            "!_inputAllowed",
-            first.Condition.ToString());
-        Assert.Contains(
-            "InputEnvVar",
-            first.Statement.ToString(),
-            StringComparison.Ordinal);
+        var terminal = ShellSource.Load("Testing.TestSeamTerminalOps.cs");
+        var sendText = terminal.Method("SendText");
+        var first = Assert.IsType<IfStatementSyntax>(sendText.Body!.Statements[0]);
+        Assert.Equal("!inputAllowed", first.Condition.ToString());
+        Assert.Contains("send-text is off", first.Statement.ToString(), StringComparison.Ordinal);
+        Assert.Contains("TestSeam.InputEnvVar", first.Statement.ToString(), StringComparison.Ordinal);
 
         // The flag it reads is set once, from the second env var, and nowhere
         // else: a second writer is how a gate ends up open by default.
@@ -278,15 +270,15 @@ public class TestSeamWiringTests
         // does not drop is forwarded like typing, and terminal-key pairs
         // the KeyDown half of a press with that same character path), so
         // they sit behind the same gate, first.
-        var character = source.Case("ExecuteOnUiThreadAsync", "terminal-character");
-        var characterFirst = Assert.IsType<IfStatementSyntax>(character.Statements
-            .OfType<BlockSyntax>().SelectMany(b => b.Statements).First());
-        Assert.Equal("!_inputAllowed", characterFirst.Condition.ToString());
+        var character = terminal.Method("TerminalCharacter");
+        var characterFirst = Assert.IsType<IfStatementSyntax>(character.Body!.Statements[0]);
+        Assert.Equal("!inputAllowed", characterFirst.Condition.ToString());
+        Assert.Contains("terminal-character is off", characterFirst.Statement.ToString(), StringComparison.Ordinal);
 
-        var key = source.Case("ExecuteOnUiThreadAsync", "terminal-key");
-        var keyFirst = Assert.IsType<IfStatementSyntax>(key.Statements
-            .OfType<BlockSyntax>().SelectMany(b => b.Statements).First());
-        Assert.Equal("!_inputAllowed", keyFirst.Condition.ToString());
+        var key = terminal.Method("TerminalKey");
+        var keyFirst = Assert.IsType<IfStatementSyntax>(key.Body!.Statements[0]);
+        Assert.Equal("!inputAllowed", keyFirst.Condition.ToString());
+        Assert.Contains("terminal-key is off", keyFirst.Statement.ToString(), StringComparison.Ordinal);
 
         // ui-liveness is the fourth gated op: its echo arm types markers
         // into live shells through the same path, and the refusal is the
@@ -296,17 +288,109 @@ public class TestSeamWiringTests
             .OfType<BlockSyntax>().SelectMany(b => b.Statements).First());
         Assert.Equal("!_inputAllowed", livenessFirst.Condition.ToString());
 
-        // The IME input ops moved to Testing.TestSeamImeOps.cs and
-        // surface-focus to Testing.TestSeamSurfaceOps.cs; their gates live
-        // there, and CreateRegistry hands the same flag to each module. The
-        // reads left in this file are send-text, ui-liveness,
-        // terminal-character, host-key, mouse, notification-control and
-        // clipboard-answer: the ops that can put bytes or focus into a shell.
-        // Nothing else here consults the flag, so that is the gate's width.
+        // The IME, surface, terminal, clipboard and notification modules
+        // each receive the host's flag from CreateRegistry; the only read
+        // left in this file is ui-liveness. Nothing else here consults the
+        // flag, so one write, one legacy read and five module handoffs is
+        // the gate's width.
         var mentions = source.Root.DescendantNodes()
             .OfType<IdentifierNameSyntax>()
             .Count(i => i.Identifier.ValueText == "_inputAllowed");
-        Assert.Equal(10, mentions); // the one write, seven reads, two module handoffs
+        Assert.Equal(7, mentions); // one write, one legacy read, five module handoffs
+
+        // The five handoffs go to exactly the modules with a gated op, and
+        // no others, as the host's flag. A module that is handed the flag
+        // without a gated op has widened the gate's width for nothing, and
+        // one that is refused it cannot gate at all. The window is passed
+        // only where a handler reads it.
+        var createRegistry = source.Method("CreateRegistry");
+        foreach (var (module, arguments) in new (string, string[])[]
+        {
+            ("TestSeamImeOps", new[] { "registry", "window", "_inputAllowed" }),
+            ("TestSeamSurfaceOps", new[] { "registry", "window", "_inputAllowed" }),
+            ("TestSeamTerminalOps", new[] { "registry", "window", "_inputAllowed" }),
+            ("TestSeamClipboardOps", new[] { "registry", "window", "_inputAllowed" }),
+            ("TestSeamNotificationOps", new[] { "registry", "_inputAllowed" }),
+            ("TestSeamProfileOps", new[] { "registry", "window" }),
+            ("TestSeamDragOps", new[] { "registry", "window" }),
+            ("TestSeamPaletteOps", new[] { "registry", "window" }),
+            ("TestSeamConfigOps", new[] { "registry", "window" }),
+            ("TestSeamWindowOps", new[] { "registry", "window" }),
+        })
+        {
+            var setup = createRegistry.Calls(module + ".Register").Single();
+            Assert.Equal(arguments, setup.ArgumentList.Arguments.Select(a => a.ToString()).ToArray());
+        }
+    }
+
+    /// <summary>
+    /// The remaining input gates moved with their ops in the second slice:
+    /// the terminal text, character, key, pointer and clipboard-answer
+    /// handlers, plus notification-control. Each gated handler checks the
+    /// opt-in first, before it parses arguments or resolves a surface, and
+    /// names its own op and the env var; the read-only and pane-only ops in
+    /// the same modules never consult the flag.
+    /// </summary>
+    [Fact]
+    public void MovedInputGates_StayOnEveryGatedTerminalClipboardAndNotificationOp()
+    {
+        var terminal = ShellSource.Load("Testing.TestSeamTerminalOps.cs");
+        foreach (var (methodName, message, laterCall) in new[]
+        {
+            ("SendText", "send-text is off", "request.String"),
+            ("TerminalCharacter", "terminal-character is off", "request.String"),
+            ("TerminalKey", "terminal-key is off", "request.Int"),
+            ("Mouse", "{request.Op} is off", "TestSeam.TabAt"),
+        })
+        {
+            var method = terminal.Method(methodName);
+            var guard = Assert.IsType<IfStatementSyntax>(method.Body!.Statements[0]);
+            Assert.Equal("!inputAllowed", guard.Condition.ToString());
+            var error = guard.Statement.Calls("TestSeamResponse.Error").Single();
+            Assert.Equal("request.Op", error.Arg(0));
+            Assert.Contains(message, error.Arg(1), StringComparison.Ordinal);
+            Assert.Contains("TestSeam.InputEnvVar", error.Arg(1), StringComparison.Ordinal);
+            var later = method.Calls(laterCall).First();
+            Assert.True(
+                guard.Span.End < later.SpanStart,
+                $"{methodName}'s gate must run before {laterCall}");
+        }
+        foreach (var ungated in new[]
+        {
+            "ScreenText", "ScreenHistory", "ScreenScroll", "TerminalRetire", "Scroll",
+        })
+        {
+            Assert.DoesNotContain("inputAllowed", terminal.Method(ungated).ToString());
+        }
+
+        var clipboard = ShellSource.Load("Testing.TestSeamClipboardOps.cs");
+        var answer = clipboard.Method("Answer");
+        var answerGuard = Assert.IsType<IfStatementSyntax>(answer.Body!.Statements[0]);
+        Assert.Equal("!inputAllowed", answerGuard.Condition.ToString());
+        var answerError = answerGuard.Statement.Calls("TestSeamResponse.Error").Single();
+        Assert.Equal("request.Op", answerError.Arg(0));
+        Assert.Contains("clipboard-answer is off", answerError.Arg(1), StringComparison.Ordinal);
+        Assert.Contains("TestSeam.InputEnvVar", answerError.Arg(1), StringComparison.Ordinal);
+        Assert.True(
+            answerGuard.Span.End < answer.Calls("TestSeam.TabAt").Single().SpanStart,
+            "clipboard-answer's gate must run before the tab lookup");
+        Assert.DoesNotContain("inputAllowed", clipboard.Method("Grants").ToString());
+
+        var notifications = ShellSource.Load("Testing.TestSeamNotificationOps.cs");
+        var control = notifications.Method("Control");
+        var controlGuard = Assert.IsType<IfStatementSyntax>(control.Body!.Statements[0]);
+        Assert.Equal("!inputAllowed", controlGuard.Condition.ToString());
+        var controlError = controlGuard.Statement.Calls("TestSeamResponse.Error").Single();
+        Assert.Equal("request.Op", controlError.Arg(0));
+        Assert.Contains("notification-control is off", controlError.Arg(1), StringComparison.Ordinal);
+        Assert.Contains("TestSeam.InputEnvVar", controlError.Arg(1), StringComparison.Ordinal);
+        Assert.True(
+            controlGuard.Span.End < control.Calls("request.String").First().SpanStart,
+            "notification-control's gate must run before its argument reads");
+        foreach (var readOnly in new[] { "Info", "Log", "Notices" })
+        {
+            Assert.DoesNotContain("inputAllowed", notifications.Method(readOnly).ToString());
+        }
     }
 
     /// <summary>
@@ -402,6 +486,63 @@ public class TestSeamWiringTests
             Assert.Equal("registry", setup.Arg(0));
             Assert.Equal("window", setup.Arg(1));
             Assert.Equal("_inputAllowed", setup.Arg(2));
+        }
+    }
+
+    /// <summary>
+    /// A module owns its ops and nothing else. The tab-strip types (TabHost,
+    /// VerticalTabStrip, TabStripEngine) are the host's and the drag
+    /// module's business -- the drag ops walk the strip by design -- and the
+    /// response helpers every op leans on (the state block, the leaf and tab
+    /// lookups, the hex writer, Describe) live in TestSeam and are reached
+    /// as TestSeam.X. A module that names a strip type has taken on the
+    /// host-walking the legacy switch exists for, and one that grows its own
+    /// copy of a shared helper has made two answers that can drift.
+    /// </summary>
+    [Fact]
+    public void EveryModuleButDrag_ReachesTheStripsAndSharedHelpersOnlyThroughTheHost()
+    {
+        var host = ShellSource.Load("Testing.TestSeam.cs");
+        var shared = new[]
+        {
+            "OkWithState", "OkWithFocus", "WriteState", "WriteHex", "LeafTerminal", "TabAt",
+            "Describe", "WaitForLowPriorityAsync", "TokenDigest", "InputEnvVar",
+        };
+        foreach (var module in new[]
+        {
+            "Testing.TestSeamClipboardOps.cs", "Testing.TestSeamConfigOps.cs",
+            "Testing.TestSeamImeOps.cs", "Testing.TestSeamNotificationOps.cs",
+            "Testing.TestSeamPaletteOps.cs", "Testing.TestSeamProfileOps.cs",
+            "Testing.TestSeamSurfaceOps.cs", "Testing.TestSeamTerminalOps.cs",
+            "Testing.TestSeamWindowOps.cs",
+        })
+        {
+            var source = ShellSource.Load(module);
+            var stripTypes = source.Root.DescendantNodes()
+                .OfType<IdentifierNameSyntax>()
+                .Where(i => i.Identifier.ValueText is "TabHost" or "VerticalTabStrip" or "TabStripEngine")
+                .Select(i => $"{module}:{i.GetLocation().GetLineSpan().StartLinePosition.Line + 1}")
+                .ToList();
+            Assert.True(
+                stripTypes.Count == 0,
+                "a module names a tab-strip type, which is the host's to walk: "
+                + string.Join(", ", stripTypes));
+
+            var locals = source.Root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+                .Where(m => shared.Contains(m.Identifier.ValueText, StringComparer.Ordinal))
+                .Select(m => $"{module}:{m.Identifier.ValueText}")
+                .ToList();
+            Assert.True(
+                locals.Count == 0,
+                "a module declares its own copy of a shared helper: " + string.Join(", ", locals));
+        }
+
+        // The helpers the modules reach for are the host's own: each exists
+        // there exactly once, so TestSeam.X resolves to one implementation.
+        // InputEnvVar is a const, TokenDigest a property, the rest methods.
+        foreach (var name in shared)
+        {
+            Member(host, name);
         }
     }
 
@@ -956,8 +1097,9 @@ public class TestSeamWiringTests
         Assert.Equal("item", Assert.Single(show.ArgumentList.Arguments).ToString());
         Assert.Contains("item.ContextFlyout", openTab.ToString());
 
-        var scroll = seam.Case("ExecuteOnUiThreadAsync", "\"scroll\"");
-        AssertInsideTheBuildGate(seam.Root, scroll.Span, "the scroll op");
+        var terminalOps = ShellSource.Load("Testing.TestSeamTerminalOps.cs");
+        var scroll = terminalOps.Method("Scroll");
+        AssertInsideTheBuildGate(terminalOps.Root, scroll.Span, "the scroll op");
         Assert.Single(scroll.Calls("terminal.TestSeamScroll"));
         var wheel = terminal.Method("TestSeamScroll").Call("NativeMethods.SurfaceMouseScroll");
         Assert.Equal("0.0", wheel.Arg(1));
@@ -1027,17 +1169,35 @@ public class TestSeamWiringTests
             .OrderBy(tail => tail, StringComparer.Ordinal)
             .ToList();
         Assert.Contains("Testing.TestSeam.cs", tails);
-        Assert.Contains("Testing.TestSeamImeOps.cs", tails);
+        // Every op module, by name. The sweeps over this corpus pin counts
+        // (the unfiltered catch handlers, the bare-message sites), and a
+        // count over a corpus that lost a module is a count over less code:
+        // a module that stopped being embedded would turn every sweep green
+        // without ever being read. Load then refuses a tail that matches
+        // nothing, so the corpus and the names cannot drift apart quietly.
+        foreach (var module in new[]
+        {
+            "Testing.TestSeamClipboardOps.cs", "Testing.TestSeamConfigOps.cs",
+            "Testing.TestSeamDragOps.cs", "Testing.TestSeamImeOps.cs",
+            "Testing.TestSeamNotificationOps.cs", "Testing.TestSeamPaletteOps.cs",
+            "Testing.TestSeamProfileOps.cs", "Testing.TestSeamSurfaceOps.cs",
+            "Testing.TestSeamTerminalOps.cs", "Testing.TestSeamWindowOps.cs",
+        })
+        {
+            Assert.Contains(module, tails);
+        }
         return tails.Select(ShellSource.Load);
     }
 
-    /// <summary>The one method or property with this name in the file.</summary>
+    /// <summary>The one method, property or field with this name in the file.</summary>
     private static MemberDeclarationSyntax Member(ShellSource file, string name)
         => Assert.Single(file.Root.DescendantNodes().OfType<MemberDeclarationSyntax>(),
             m => m switch
             {
                 MethodDeclarationSyntax method => method.Identifier.ValueText == name,
                 PropertyDeclarationSyntax property => property.Identifier.ValueText == name,
+                FieldDeclarationSyntax field => field.Declaration.Variables
+                    .Any(v => v.Identifier.ValueText == name),
                 _ => false,
             });
 }

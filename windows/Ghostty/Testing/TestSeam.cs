@@ -30,10 +30,19 @@ namespace Ghostty.Testing;
 ///
 /// Three gates, none of which is the pipe's name:
 ///
-/// 1. The build. Nothing in here exists unless TESTSEAM is defined, which
-///    Debug does and a shipping Release does not (windows/Directory.Build.props,
-///    the same shape demo mode uses). A user's install carries zero seam bytes,
-///    so the rest of this only concerns machines that build the seam in.
+/// 1. The build. The seam itself -- this file's pipe server, the op
+///    registry and every op module -- exists only when TESTSEAM is defined,
+///    which Debug does and a shipping Release does not
+///    (windows/Directory.Build.props, the same shape demo mode uses), so a
+///    user's install has no pipe to reach and answers no command. What a
+///    shipping build does still carry is the seam's hooks in the product:
+///    the TestSeam* members the ops drive, which stay compiled because the
+///    tab strips' ordinary code returns or calls a few of them. They are
+///    dead without the seam (nothing in a Release build calls them from
+///    outside), and they are an inventory, not a promise of zero:
+///    ProductFiles_UngatedSeamReferences_DoNotGrow pins the per-file count
+///    so the set can shrink but never grow silently. The rest of this
+///    only concerns machines that build the seam in.
 /// 2. The environment. WINTTY_TEST_SEAM must hold a 32-character hex session
 ///    token -- not "1", not "true". The token is the credential and the pipe
 ///    is named after it, so a process that did not launch this app cannot
@@ -119,6 +128,9 @@ internal static class TestSeam
     private static string? _pipeName;
     private static string? _tokenDigest;
     private static bool _inputAllowed;
+
+    /// <summary>The token digest the notification observer compares against.</summary>
+    internal static string TokenDigest => _tokenDigest ?? "";
     private static TestSeamOpRegistry? _registry;
 
     /// <summary>
@@ -432,14 +444,16 @@ internal static class TestSeam
         TestSeamDragOps.Register(registry, window);
         TestSeamSurfaceOps.Register(registry, window, _inputAllowed);
         TestSeamPaletteOps.Register(registry, window);
+        TestSeamTerminalOps.Register(registry, window, _inputAllowed);
+        TestSeamClipboardOps.Register(registry, window, _inputAllowed);
+        TestSeamNotificationOps.Register(registry, _inputAllowed);
+        TestSeamConfigOps.Register(registry, window);
+        TestSeamWindowOps.Register(registry, window);
         TestSeamOpHandler legacy =
             request => ExecuteOnUiThreadAsync(window, request.Op, request.Args);
         registry.Register("chord", IsObserver("chord"), legacy);
-        registry.Register("clipboard-answer", IsObserver("clipboard-answer"), legacy);
-        registry.Register("clipboard-grants", IsObserver("clipboard-grants"), legacy);
         registry.Register("close", IsObserver("close"), legacy);
         registry.Register("collapse", IsObserver("collapse"), legacy);
-        registry.Register("config-state", IsObserver("config-state"), legacy);
         registry.Register("consumed-close-arms", IsObserver("consumed-close-arms"), legacy);
         registry.Register("consumed-close-drive", IsObserver("consumed-close-drive"), legacy);
         registry.Register("cycle", IsObserver("cycle"), legacy);
@@ -447,42 +461,22 @@ internal static class TestSeam
         registry.Register("focus", IsObserver("focus"), legacy);
         registry.Register("focus-pane", IsObserver("focus-pane"), legacy);
         registry.Register("get-state", IsObserver("get-state"), legacy);
-        registry.Register("get-theme", IsObserver("get-theme"), legacy);
         registry.Register("group", IsObserver("group"), legacy);
         registry.Register("header-rect", IsObserver("header-rect"), legacy);
-        registry.Register("high-contrast", IsObserver("high-contrast"), legacy);
-        registry.Register("host-key", IsObserver("host-key"), legacy);
         registry.Register("layout-frame", IsObserver("layout-frame"), legacy);
         registry.Register("menu", IsObserver("menu"), legacy);
-        registry.Register("mouse", IsObserver("mouse"), legacy);
-        registry.Register("mouse-pos", IsObserver("mouse-pos"), legacy);
-        registry.Register("notices", IsObserver("notices"), legacy);
-        registry.Register("notification-control", IsObserver("notification-control"), legacy);
-        registry.Register("notification-info", IsObserver("notification-info"), legacy);
-        registry.Register("notification-log", IsObserver("notification-log"), legacy);
         registry.Register("overview-key", IsObserver("overview-key"), legacy);
         registry.Register("pin", IsObserver("pin"), legacy);
-        registry.Register("probe", IsObserver("probe"), legacy);
-        registry.Register("reload-config", IsObserver("reload-config"), legacy);
-        registry.Register("screen-history", IsObserver("screen-history"), legacy);
-        registry.Register("screen-scroll", IsObserver("screen-scroll"), legacy);
-        registry.Register("screen-text", IsObserver("screen-text"), legacy);
-        registry.Register("scroll", IsObserver("scroll"), legacy);
         registry.Register("search-key", IsObserver("search-key"), legacy);
         registry.Register("seed-tabs", IsObserver("seed-tabs"), legacy);
         registry.Register("select", IsObserver("select"), legacy);
         registry.Register("selected-paint", IsObserver("selected-paint"), legacy);
-        registry.Register("send-text", IsObserver("send-text"), legacy);
         registry.Register("split", IsObserver("split"), legacy);
         registry.Register("switcher-cells", IsObserver("switcher-cells"), legacy);
-        registry.Register("system-color-scheme", IsObserver("system-color-scheme"), legacy);
         registry.Register("tab-color", IsObserver("tab-color"), legacy);
         registry.Register("tab-idle", IsObserver("tab-idle"), legacy);
         registry.Register("tab-labels", IsObserver("tab-labels"), legacy);
         registry.Register("tab-status", IsObserver("tab-status"), legacy);
-        registry.Register("terminal-character", IsObserver("terminal-character"), legacy);
-        registry.Register("terminal-key", IsObserver("terminal-key"), legacy);
-        registry.Register("terminal-retire", IsObserver("terminal-retire"), legacy);
         registry.Register("toggle-layout", IsObserver("toggle-layout"), legacy);
         registry.Register("toggle-sidebar", IsObserver("toggle-sidebar"), legacy);
         registry.Register("ui-liveness", IsObserver("ui-liveness"), legacy);
@@ -920,302 +914,6 @@ internal static class TestSeam
                 });
             }
 
-            case "screen-text":
-            {
-                // Read-only: a leaf's viewport as libghostty sees it,
-                // flattened from the cell grid, with the cursor's grid
-                // position. leaf=-1 reads the active leaf. A capture
-                // harness pairs this with pixels to separate "the buffer
-                // never got the text" (this is missing) from "the buffer
-                // has it and the frame does not" (this is present).
-                var index = ArgInt(args, "index", -1);
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var host = (Panes.PaneHost)tab.PaneHost;
-                var terminal = host.TestSeamLeafTerminal(
-                    ArgInt(args, "leaf", -1))
-                    ?? host.ActiveLeaf.Terminal();
-                if (terminal.SurfaceHandle == IntPtr.Zero)
-                    return Error(op, $"tab {index} has no live surface");
-                var grid = Interop.NativeMethods.SurfaceReadCells(
-                    new Interop.GhosttySurface(terminal.SurfaceHandle));
-                if (grid is null)
-                    return Error(op, $"tab {index} cell read failed");
-                var g = grid.Value;
-                var text = CellsToViewportText(g);
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("index", index);
-                    json.WriteNumber("leaf",
-                        ArgInt(args, "leaf", -1));
-                    json.WriteNumber("rows", g.Rows);
-                    json.WriteNumber("cols", g.Cols);
-                    json.WriteNumber("cursorRow", g.CursorRow);
-                    json.WriteNumber("cursorCol", g.CursorCol);
-                    json.WriteBoolean("cursorInViewport", g.CursorInViewport);
-                    json.WriteString("text", text);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "screen-history":
-            {
-                // Read-only: the PRIMARY screen's row counts from the app's own
-                // page list. Read by key, never the active screen, so an
-                // alternate-screen excursion is measured against primary history
-                // (which never retains scrollback). Omitted index = active tab,
-                // matching send-text; callers may pass an explicit tab index.
-                var index = ArgInt(args, "index", manager.IndexOf(manager.ActiveTab));
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var host = (Panes.PaneHost)tab.PaneHost;
-                var terminal = host.TestSeamLeafTerminal(
-                    ArgInt(args, "leaf", -1))
-                    ?? host.ActiveLeaf.Terminal();
-                if (terminal.SurfaceHandle == IntPtr.Zero)
-                    return Error(op, $"tab {index} has no live surface");
-                var history = Interop.NativeMethods.SurfaceReadHistory(
-                    new Interop.GhosttySurface(terminal.SurfaceHandle));
-                if (history is null)
-                    return Error(op, $"tab {index} history read failed");
-                var h = history.Value;
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("index", index);
-                    json.WriteNumber("leaf", ArgInt(args, "leaf", -1));
-                    json.WriteNumber("totalLines", h.TotalLines);
-                    json.WriteNumber("screenLines", h.ScreenLines);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "clipboard-answer":
-            {
-                // Arms ONE grant that answers the next OSC 52 clipboard-read prompt from the
-                // named tab/leaf with Allow (never remember), so an unattended run can observe
-                // the reply a person would have allowed. A grant decides a security prompt, so
-                // it sits behind the input opt-in like the other ops that act on a live shell.
-                // It is scoped to that surface and lapses after a minute: a read from another
-                // pane, or one arriving once the harness has moved on, is prompted as usual. The
-                // grant never touches the configured default.
-                if (!_inputAllowed)
-                    return Error(op, $"clipboard-answer is off; set {InputEnvVar}=1 to arm it");
-                var index = ArgInt(args, "index", manager.IndexOf(manager.ActiveTab));
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var host = (Panes.PaneHost)tab.PaneHost;
-                var terminal = host.TestSeamLeafTerminal(ArgInt(args, "leaf", -1))
-                    ?? host.ActiveLeaf.Terminal();
-                if (terminal.SurfaceHandle == IntPtr.Zero)
-                    return Error(op, $"tab {index} has no live surface");
-                Ghostty.Core.Clipboard.SeamClipboardGrant.Current.Arm(
-                    terminal.SurfaceHandle, TimeSpan.FromSeconds(60));
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("pending", Ghostty.Core.Clipboard.SeamClipboardGrant.Current.IsArmed ? 1 : 0);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "clipboard-grants":
-            {
-                // Read-only: how many prompts the seam grant has answered and whether one is
-                // still waiting. The collector cites the grant a reading ran under.
-                var grant = Ghostty.Core.Clipboard.SeamClipboardGrant.Current;
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("grants", grant.Grants);
-                    json.WriteNumber("pending", grant.IsArmed ? 1 : 0);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "notification-info":
-            {
-                // Read-only channel identity: the collector compares this digest with the token its
-                // inherited terminal environment carries, so two different seam channels cannot be
-                // mistaken for the same notification observer.
-                if (!Ghostty.Notifications.ToastObservation.Enabled)
-                    return Error(op, "the notification observer is not enabled");
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteString("tokenDigest", _tokenDigest ?? "");
-                    json.WriteEndObject();
-                });
-            }
-
-            case "notification-log":
-            {
-                // Read-only: every toast attempt after `afterId`, split into accepted deliveries and
-                // failed attempts, so the collector's fixture can decide the row from app evidence.
-                if (!Ghostty.Notifications.ToastObservation.Enabled)
-                    return Error(op, "the notification observer is not enabled");
-                var afterId = ArgInt(args, "afterId", 0);
-                if (afterId < 0) return Error(op, "afterId must be non-negative");
-                var snapshot = Ghostty.Notifications.ToastObservation.Read(afterId);
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("lastId", snapshot.LastId);
-                    json.WriteStartArray("entries");
-                    foreach (var entry in snapshot.Entries)
-                    {
-                        json.WriteStartObject();
-                        json.WriteNumber("id", entry.Id);
-                        json.WriteString("title", entry.Title);
-                        json.WriteString("body", entry.Body);
-                        json.WriteString("surfaceKey", entry.SurfaceKey);
-                        json.WriteEndObject();
-                    }
-                    json.WriteEndArray();
-                    json.WriteStartArray("problems");
-                    foreach (var problem in snapshot.Problems)
-                    {
-                        json.WriteStartObject();
-                        json.WriteNumber("id", problem.Id);
-                        json.WriteString("reason", problem.Reason);
-                        json.WriteEndObject();
-                    }
-                    json.WriteEndArray();
-                    json.WriteEndObject();
-                });
-            }
-
-            case "notification-control":
-            {
-                // Sends a control notification through the app's real WinAppSDK toast sink, so the
-                // observer is proven able to see the same path the target OSC takes. Outward effect,
-                // so behind the input opt-in like the other mutating seam ops.
-                if (!_inputAllowed)
-                    return Error(op, $"notification-control is off; set {InputEnvVar}=1 to arm it");
-                var title = ArgString(args, "title") ?? "";
-                var body = ArgString(args, "body");
-                if (string.IsNullOrEmpty(body))
-                    return Error(op, "notification-control needs a non-empty body");
-                var surfaceKey = ArgString(args, "surfaceKey") ?? "";
-                var before = Ghostty.Notifications.ToastObservation.Read(0).LastId;
-                var notifier = new Ghostty.Notifications.AppNotificationToastNotifier(
-                    Microsoft.Extensions.Logging.Abstractions.NullLogger<Ghostty.Notifications.AppNotificationToastNotifier>.Instance);
-                notifier.Show(new Ghostty.Core.Notifications.ToastRequest(title, body, surfaceKey));
-                var after = Ghostty.Notifications.ToastObservation.Read(before);
-                if (after.Entries.Count == 0 || after.Problems.Count > 0)
-                {
-                    var reason = after.Problems.Count > 0
-                        ? after.Problems[after.Problems.Count - 1].Reason
-                        : "the toast sink recorded no accepted notification";
-                    return Error(op, reason);
-                }
-                var id = after.Entries[after.Entries.Count - 1].Id;
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("id", id);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "screen-scroll":
-            {
-                // Scrolls one leaf's viewport through the real
-                // binding-action path (no key input) and returns the viewport
-                // text. `row` is optional; -1 reads the current viewport
-                // without scrolling, and a row past the end clamps to the
-                // active viewport (the bottom). `scroll_to_row:N` is
-                // synchronous (`scroll_to_bottom` queues to the IO thread and
-                // would race the read).
-                var index = ArgInt(args, "index", -1);
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var host = (Panes.PaneHost)tab.PaneHost;
-                var terminal = host.TestSeamLeafTerminal(
-                    ArgInt(args, "leaf", -1))
-                    ?? host.ActiveLeaf.Terminal();
-                if (terminal.SurfaceHandle == IntPtr.Zero)
-                    return Error(op, $"tab {index} has no live surface");
-                var handle = new Interop.GhosttySurface(terminal.SurfaceHandle);
-                var row = ArgInt(args, "row", -1);
-                if (row >= 0)
-                {
-                    var action = $"scroll_to_row:{row}";
-                    var actionBytes = Encoding.UTF8.GetBytes(action);
-                    bool applied;
-                    unsafe
-                    {
-                        fixed (byte* p = actionBytes)
-                        {
-                            applied = Interop.NativeMethods.SurfaceBindingAction(
-                                handle, p, (UIntPtr)actionBytes.Length);
-                        }
-                    }
-                    if (!applied)
-                        return Error(op, $"binding action '{action}' refused");
-                }
-                var grid = Interop.NativeMethods.SurfaceReadCells(handle);
-                if (grid is null)
-                    return Error(op, $"tab {index} cell read failed");
-                var g = grid.Value;
-                var text = CellsToViewportText(g);
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("index", index);
-                    json.WriteNumber("leaf", ArgInt(args, "leaf", -1));
-                    json.WriteNumber("row", row);
-                    json.WriteNumber("rows", g.Rows);
-                    json.WriteNumber("cols", g.Cols);
-                    json.WriteNumber("cursorRow", g.CursorRow);
-                    json.WriteNumber("cursorCol", g.CursorCol);
-                    json.WriteBoolean("cursorInViewport", g.CursorInViewport);
-                    json.WriteString("text", text);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "send-text":
-            {
-                // The one op that is not "drive the UI". Bytes handed to a
-                // live shell are commands run as the user, so this is a
-                // different power from every other op here and carries its
-                // own opt-in. A harness that drags tabs does not set it, and
-                // therefore cannot be turned into a shell by whatever reaches
-                // the pipe.
-                if (!_inputAllowed)
-                    return Error(op, $"send-text is off; set {InputEnvVar}=1 to arm it");
-                var text = ArgString(args, "text");
-                if (string.IsNullOrEmpty(text)) return Error(op, "send-text needs text");
-                var index = ArgInt(args, "index", manager.IndexOf(manager.ActiveTab));
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                // The shell's own input path: one ghostty_surface_text on the
-                // pane the tab is focused on. "\n" is spelled out by the
-                // driver as "\r" -- a submitted line is the caller's decision,
-                // not this op's.
-                if (!tab.PaneHost.ActiveLeaf.Terminal().TestSeamSendText(text))
-                    return Error(op, $"tab {index} has no live surface");
-                return OkWithState(window, manager, op);
-            }
-
             case "ui-liveness":
             {
                 // The all-panes liveness walk: every LIVE pane in the active
@@ -1413,13 +1111,6 @@ internal static class TestSeam
                 });
             }
 
-            case "probe":
-                // Reads only: where focus sits and how many KeyDown events
-                // the window content has seen. The one op that answers
-                // "did the framework deliver that key?" for a press this
-                // seam did not itself make.
-                return OkWithFocus(window, manager, op, window.TestSeamFocusLocation, null);
-
             case "focus":
             {
                 // Real focus, set the way a click sets it. "frame" lands on
@@ -1600,148 +1291,6 @@ internal static class TestSeam
                 return ConsumedCloseArmsJson(window, manager, op, paletteRecovered);
             }
 
-            case "terminal-character":
-            {
-                // One character through a pane's real post-guard character
-                // decision, in process: the handler half of a WM_CHAR. A
-                // character the arm does not drop reaches the shell, which
-                // is send-text's power, so it shares send-text's opt-in.
-                if (!_inputAllowed)
-                    return Error(op, $"terminal-character is off; set {InputEnvVar}=1 to arm it");
-                var text = ArgString(args, "char");
-                if (string.IsNullOrEmpty(text)) return Error(op, "terminal-character needs char");
-                if (LeafTerminal(manager, args) is not { } terminal)
-                    return Error(op, "no such tab or leaf");
-                var before = terminal.TestSeamConsumedCloseArm;
-                var suppressed = terminal.TestSeamCharacter(text[0]);
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteString("armedBefore", before.ToString());
-                    json.WriteBoolean("suppressed", suppressed);
-                    json.WriteString("armed", terminal.TestSeamConsumedCloseArm.ToString());
-                    json.WriteEndObject();
-                });
-            }
-
-            case "terminal-key":
-            case "host-key":
-            {
-                // The KeyDown/KeyUp halves of a key event, in process: the
-                // retire OnKeyDown runs first (the release leg carries it
-                // too, which a real OnKeyUp does not; HandleKeyUp reads
-                // nothing it touches) and the same
-                // ghostty_surface_key forward SendKeyCore makes, with the
-                // scancode derived the same way from the virtual key (a
-                // KeyRoutedEventArgs cannot be constructed in process).
-                // `terminal-key` forwards straight to SendKeyCore;
-                // `host-key` takes OnKeyDown's or OnKeyUp's real decision
-                // below its routing gates, so the armed restart offer is
-                // consulted before the WindowsOnly residual table -- the
-                // path a user's key actually takes. `host-key` drives
-                // press and release only; a repeat has no decision of its
-                // own and is refused rather than forwarded blind.
-                // char= delivers the WM_CHAR half right after, the order a
-                // real press delivers them in, through the same
-                // HandleCharacter the terminal-character op drives. A key
-                // that reaches a live shell is send-text's power, so this
-                // shares its opt-in. Non-extended keys only unless
-                // extended=1.
-                if (!_inputAllowed)
-                    return Error(op, $"terminal-key is off; set {InputEnvVar}=1 to arm it");
-                var vk = ArgInt(args, "vk", -1);
-                if (vk is < 0 or > 0xFF)
-                    return Error(op, "vk must be a virtual-key code 0..255");
-                var mods = Ghostty.Core.Interop.GhosttyMods.None;
-                if (ArgBool(args, "shift", false))
-                    mods |= Ghostty.Core.Interop.GhosttyMods.Shift;
-                if (ArgBool(args, "ctrl", false))
-                    mods |= Ghostty.Core.Interop.GhosttyMods.Ctrl;
-                if (ArgBool(args, "alt", false))
-                    mods |= Ghostty.Core.Interop.GhosttyMods.Alt;
-                if (ArgBool(args, "win", false))
-                    mods |= Ghostty.Core.Interop.GhosttyMods.Super;
-                var action = ArgString(args, "action") == "release"
-                    ? Ghostty.Core.Interop.GhosttyInputAction.Release
-                    : Ghostty.Core.Interop.GhosttyInputAction.Press;
-                if (LeafTerminal(manager, args) is not { } terminal)
-                    return Error(op, "no such tab or leaf");
-                var extended = ArgBool(args, "extended", false);
-                // The key's own character, named so the encoder can decide a key report from
-                // text per mode. Zero (absent) is the real path's shape: key event, then text.
-                var unshifted = ArgInt(args, "unshifted", 0);
-                if (unshifted < 0 || unshifted > 0x10FFFF)
-                    return Error(op, "unshifted must be a Unicode codepoint");
-                var handled = op == "host-key"
-                    ? terminal.TestSeamKeyDownViaHost(
-                        (Windows.System.VirtualKey)vk, mods, action, extended)
-                    : terminal.TestSeamKeyDown(
-                        (Windows.System.VirtualKey)vk, mods, action, extended, (uint)unshifted);
-                bool? suppressed = null;
-                if (ArgString(args, "char") is { Length: > 0 } ch)
-                    suppressed = terminal.TestSeamCharacter(ch[0]);
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteNumber("vk", vk);
-                    json.WriteBoolean("handled", handled);
-                    if (suppressed is { } s) json.WriteBoolean("suppressed", s);
-                    json.WriteEndObject();
-                });
-            }
-
-            case "terminal-retire":
-            {
-                // The retire a real key press performs as OnKeyDown's first
-                // statement, on one pane.
-                if (LeafTerminal(manager, args) is not { } terminal)
-                    return Error(op, "no such tab or leaf");
-                var wasArmed = terminal.RetireStaleCharacterSuppress();
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteBoolean("wasArmed", wasArmed);
-                    json.WriteString("armed", terminal.TestSeamConsumedCloseArm.ToString());
-                    json.WriteEndObject();
-                });
-            }
-
-            case "get-theme":
-                // What every live view is showing, read from the config the
-                // app was handed (the preview's while one is up), next to what
-                // the chrome resolved and what the file says.
-                return TestSeamPaletteOps.PaletteThemeJson(window, op);
-
-            case "system-color-scheme":
-            {
-                // Drive the same scheme transaction the OS event uses; no
-                // desktop state is touched. The caller polls config-state
-                // for the applied generation.
-                ArmConfigChangeLog(window);
-                var dark = ArgBool(args, "dark", true);
-                var applied = window.TestSeamApplySystemColorScheme(dark);
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteBoolean("applied", applied);
-                    json.WriteBoolean("pendingDark", window.TestSeamConfig.PendingDark);
-                    json.WriteBoolean("appliedDark", window.TestSeamConfig.AppliedDark);
-                    json.WriteNumber(
-                        "appliedGeneration", window.TestSeamConfig.AppliedGeneration);
-                    json.WriteNumber(
-                        "schemeAttempts", window.TestSeamConfig.SchemeAttempts);
-                    json.WriteEndObject();
-                });
-            }
-
             case "vstrip-resolve":
             {
                 if (window.TestSeamVerticalStrip is not { } strip)
@@ -1852,103 +1401,6 @@ internal static class TestSeam
                 });
             }
 
-            case "mouse-pos":
-            case "mouse":
-            {
-                // The pointer and the buttons, two calls below the framework: the same
-                // ghostty_surface_mouse_pos/mouse_button calls a real pointer event reaches, with
-                // modifiers passed because no key is held. Nothing is focused and no OS input is
-                // synthesized, so a harness can drive these while the user works.
-                if (!_inputAllowed)
-                    return Error(op, $"{op} is off; set {InputEnvVar}=1 to arm it");
-                var index = ArgInt(args, "index", manager.IndexOf(manager.ActiveTab));
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var terminal = tab.PaneHost.ActiveLeaf.Terminal();
-                var mods = Ghostty.Core.Interop.GhosttyMods.None;
-                if (ArgBool(args, "shift", false)) mods |= Ghostty.Core.Interop.GhosttyMods.Shift;
-                if (ArgBool(args, "ctrl", false)) mods |= Ghostty.Core.Interop.GhosttyMods.Ctrl;
-                if (ArgBool(args, "alt", false)) mods |= Ghostty.Core.Interop.GhosttyMods.Alt;
-                if (op == "mouse-pos")
-                {
-                    // The pointer's own coordinates: a drag needs motion between its press and
-                    // release, and two centre moves are one point. -1 means the pane's centre.
-                    var size = terminal.TestSeamPanelSize;
-                    var x = ArgInt(args, "x", -1);
-                    var y = ArgInt(args, "y", -1);
-                    if (!terminal.TestSeamMousePos(
-                            x >= 0 ? x : size.Width / 2,
-                            y >= 0 ? y : size.Height / 2,
-                            mods))
-                        return Error(op, $"tab {index} has no live surface");
-                    return OkWithState(window, manager, op);
-                }
-                var action = ArgString(args, "action");
-                var state = action switch
-                {
-                    "press" => Ghostty.Core.Interop.GhosttyMouseState.Press,
-                    "release" => Ghostty.Core.Interop.GhosttyMouseState.Release,
-                    _ => (Ghostty.Core.Interop.GhosttyMouseState?)null,
-                };
-                if (state is null) return Error(op, "action must be press or release");
-                // The probes number buttons as X11 does (1 left, 2 middle, 3 right); Ghostty's enum
-                // orders them by its own bit history (Right = 2, Middle = 3), so map by name.
-                var button = ArgInt(args, "button", 1) switch
-                {
-                    1 => Ghostty.Core.Interop.GhosttyMouseButton.Left,
-                    2 => Ghostty.Core.Interop.GhosttyMouseButton.Middle,
-                    3 => Ghostty.Core.Interop.GhosttyMouseButton.Right,
-                    _ => (Ghostty.Core.Interop.GhosttyMouseButton?)null,
-                };
-                if (button is null) return Error(op, "button must be 1, 2 or 3");
-                if (!terminal.TestSeamMouseButton(state.Value, button.Value, mods))
-                    return Error(op, $"tab {index} has no live surface");
-                return OkWithState(window, manager, op);
-            }
-
-            case "scroll":
-            {
-                // The wheel, one call below the framework: the discrete
-                // notches OnPointerWheelChanged hands libghostty, with no
-                // pointer over anything and nothing focused.
-                var notches = ArgInt(args, "notches", 0);
-                if (notches is 0 or < -50 or > 50)
-                    return Error(op, "notches must be -50..50 and not 0");
-                var index = ArgInt(args, "index", manager.IndexOf(manager.ActiveTab));
-                var tab = TabAt(manager, index);
-                if (tab is null) return Error(op, $"no tab at index {index}");
-                var terminal = tab.PaneHost.ActiveLeaf.Terminal();
-                var before = terminal.TestSeamViewport;
-                if (!terminal.TestSeamScroll(notches))
-                    return Error(op, $"tab {index} has no live surface");
-                // libghostty reports the new viewport from its own thread, so
-                // the ack waits (briefly) for the offset to move. It may not:
-                // at the top or bottom there is nowhere to go, which the
-                // driver judges from the numbers.
-                var after = before;
-                var deadline = Environment.TickCount64 + 1_500;
-                while (Environment.TickCount64 < deadline)
-                {
-                    await Task.Delay(30);
-                    after = terminal.TestSeamViewport;
-                    if (after.Offset != before.Offset) break;
-                }
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    json.WriteStartObject("viewport");
-                    json.WriteNumber("total", after.Total);
-                    json.WriteNumber("len", after.Len);
-                    json.WriteNumber("offsetBefore", before.Offset);
-                    json.WriteNumber("offsetAfter", after.Offset);
-                    json.WriteEndObject();
-                    WriteState(json, window, manager);
-                    json.WriteEndObject();
-                });
-            }
-
             case "search-key":
             {
                 // A key pressed in the active pane's search needle box,
@@ -1982,145 +1434,11 @@ internal static class TestSeam
                 });
             }
 
-            case "high-contrast":
-            {
-                // HighContrastMonitor's own call, without an OS flip: the
-                // palette given ("#rrggbb" each), or none with off=true. The
-                // answer is the state right after the call, which is before
-                // any reload the call scheduled for later has run.
-                Ghostty.Core.Accessibility.HighContrastColors? colors = null;
-                if (!ArgBool(args, "off", false))
-                {
-                    var parts = new uint[4];
-                    string[] names = ["background", "foreground", "selectionBackground", "selectionForeground"];
-                    for (var i = 0; i < names.Length; i++)
-                    {
-                        if (ParseColorRef(ArgString(args, names[i])) is not { } value)
-                            return Error(op, $"'{names[i]}' must be #rrggbb");
-                        parts[i] = value;
-                    }
-                    colors = new Ghostty.Core.Accessibility.HighContrastColors(parts[0], parts[1], parts[2], parts[3]);
-                }
-                ArmConfigChangeLog(window);
-                window.TestSeamConfig.SetHighContrastOverride(colors);
-                return ConfigStateJson(window, op, applied: null);
-            }
-
-            case "reload-config":
-            {
-                // The service's own Reload, as a reload-config action runs
-                // it. Answers whether it applied.
-                ArmConfigChangeLog(window);
-                var applied = window.TestSeamConfig.Reload();
-                return ConfigStateJson(window, op, applied);
-            }
-
-            case "config-state":
-                // The live config now, and every applied reload since the
-                // log was armed, each as it stood the moment it applied.
-                ArmConfigChangeLog(window);
-                return ConfigStateJson(window, op, applied: null);
-
-            case "notices":
-                // The app's active in-window notices, one entry per banner,
-                // keyed the way the features key them. This is how a
-                // harness asserts the missing-config notice (a concluded
-                // config-file deletion's banner) without a screen to look
-                // at.
-                return Json(json =>
-                {
-                    json.WriteStartObject();
-                    json.WriteBoolean("ok", true);
-                    json.WriteString("op", op);
-                    var active = App.NotificationService?.Active;
-                    json.WriteNumber("count", active?.Count ?? 0);
-                    json.WriteStartArray("notices");
-                    if (active is not null)
-                    {
-                        foreach (var notice in active)
-                        {
-                            json.WriteStartObject();
-                            json.WriteString("dedupKey", notice.DedupKey ?? "");
-                            json.WriteString("title", notice.Title);
-                            json.WriteString("message", notice.Message);
-                            json.WriteNumber("actions", notice.Actions.Count);
-                            json.WriteEndObject();
-                        }
-                    }
-                    json.WriteEndArray();
-                    json.WriteEndObject();
-                });
-
             default:
                 return Error(op, $"unknown op '{op}'");
         }
     }
 
-    /// <summary>
-    /// Every applied reload since the log was armed: the live native
-    /// background and the High Contrast background the service reports,
-    /// recorded when that reload's ConfigChanged fan-out runs. Reload POSTS
-    /// the fan-out to the dispatcher, so an entry is taken a dispatcher turn
-    /// after the reload applied. It still precedes anything that reacts to
-    /// the change (HighContrastMonitor, which on a desktop with High Contrast
-    /// off asks for no palette again, is posted from inside the fan-out), but
-    /// an item already queued between the reload and its fan-out can move the
-    /// live config first. That errs toward a missed palette, a false red,
-    /// never a false green. Because the entry is late, an op's own answer is
-    /// the place to read what a reload did synchronously, not this log.
-    /// </summary>
-    private static readonly List<(uint? Native, uint? HighContrast)> ConfigChanges = new();
-    private static bool _configChangeLogArmed;
-
-    private static void ArmConfigChangeLog(MainWindow window)
-    {
-        if (_configChangeLogArmed) return;
-        _configChangeLogArmed = true;
-        window.TestSeamConfig.ConfigChanged += config =>
-        {
-            var service = (Ghostty.Services.ConfigService)config;
-            ConfigChanges.Add((service.GetLiveNativeColor("background"), service.HighContrastBackground));
-        };
-    }
-
-    private static string ConfigStateJson(MainWindow window, string op, bool? applied)
-        => Json(json =>
-        {
-            var config = window.TestSeamConfig;
-            json.WriteStartObject();
-            json.WriteBoolean("ok", true);
-            json.WriteString("op", op);
-            if (applied is { } a) json.WriteBoolean("applied", a);
-            WriteHex(json, "nativeBackground", config.GetLiveNativeColor("background"));
-            WriteHex(json, "highContrastBackground", config.HighContrastBackground);
-            json.WriteBoolean("appliedDark", config.AppliedDark);
-            json.WriteBoolean("pendingDark", config.PendingDark);
-            json.WriteNumber("appliedGeneration", config.AppliedGeneration);
-            json.WriteNumber("schemeAttempts", config.SchemeAttempts);
-            json.WriteStartArray("changes");
-            foreach (var (native, highContrast) in ConfigChanges)
-            {
-                json.WriteStartObject();
-                WriteHex(json, "nativeBackground", native);
-                WriteHex(json, "highContrastBackground", highContrast);
-                json.WriteEndObject();
-            }
-            json.WriteEndArray();
-            json.WriteEndObject();
-        });
-
-    /// <summary>"#rrggbb" to a Win32 COLORREF (0x00BBGGRR), or null.</summary>
-    private static uint? ParseColorRef(string? hex)
-    {
-        if (hex is not { Length: 7 } || hex[0] != '#') return null;
-        if (!uint.TryParse(hex.AsSpan(1), System.Globalization.NumberStyles.HexNumber,
-                System.Globalization.CultureInfo.InvariantCulture, out var rgb))
-            return null;
-        var r = (rgb >> 16) & 0xFF;
-        var g = (rgb >> 8) & 0xFF;
-        var b = rgb & 0xFF;
-        return (b << 16) | (g << 8) | r;
-    }
     internal static void WriteHex(Utf8JsonWriter json, string name, uint? rgb)
     {
         if (rgb is { } value) json.WriteString(name, $"#{value:X6}");
@@ -2140,7 +1458,7 @@ internal static class TestSeam
     /// chord was dispatched (absent when the op only moved focus), and the
     /// state it left behind.
     /// </summary>
-    private static string OkWithFocus(
+    internal static string OkWithFocus(
         MainWindow window, TabManager manager, string op, string focus, bool? dispatched)
         => Json(json =>
         {
@@ -2840,26 +2158,6 @@ internal static class TestSeam
         json.WriteNumber("y", rect.Y);
         json.WriteNumber("w", rect.Width);
         json.WriteNumber("h", rect.Height);
-    }
-
-    /// <summary>
-    /// Flatten a surface's cell grid into the viewport text the screen ops
-    /// return. The ui-liveness search walks its own row because it looks for
-    /// a needle, not the whole viewport.
-    /// </summary>
-    private static string CellsToViewportText(in CellGrid g)
-    {
-        var sb = new System.Text.StringBuilder((g.Rows + 1) * g.Cols);
-        for (var y = 0; y < g.Rows; y++)
-        {
-            for (var x = 0; x < g.Cols; x++)
-            {
-                var cp = g.Cells[y * g.Cols + x].Codepoint;
-                sb.Append(cp == 0 ? ' ' : (char)cp);
-            }
-            sb.Append('\n');
-        }
-        return sb.ToString();
     }
 
     // ---- argument readers --------------------------------------------
