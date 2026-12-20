@@ -54,18 +54,28 @@ internal static class TestSeamConfigOps
             Ghostty.Core.Accessibility.HighContrastColors? colors = null;
             if (!request.Bool("off", false))
             {
-                var parts = new uint[4];
-                string[] names = ["background", "foreground", "selectionBackground", "selectionForeground"];
-                for (var i = 0; i < names.Length; i++)
-                {
-                    if (ParseColorRef(request.String(names[i])) is not { } value)
-                    {
-                        return Task.FromResult(TestSeamResponse.Error(
-                            request.Op, $"'{names[i]}' must be #rrggbb"));
-                    }
-                    parts[i] = value;
-                }
-                colors = new Ghostty.Core.Accessibility.HighContrastColors(parts[0], parts[1], parts[2], parts[3]);
+                // Four literal reads in a fixed order, each validated before
+                // the next is taken: the argument name is spelled at its own
+                // read, so the registry's argument pin sees every one.
+                var background = ParseColorRef(request.String("background"));
+                if (background is null)
+                    return Task.FromResult(TestSeamResponse.Error(
+                        request.Op, "'background' must be #rrggbb"));
+                var foreground = ParseColorRef(request.String("foreground"));
+                if (foreground is null)
+                    return Task.FromResult(TestSeamResponse.Error(
+                        request.Op, "'foreground' must be #rrggbb"));
+                var selectionBackground = ParseColorRef(request.String("selectionBackground"));
+                if (selectionBackground is null)
+                    return Task.FromResult(TestSeamResponse.Error(
+                        request.Op, "'selectionBackground' must be #rrggbb"));
+                var selectionForeground = ParseColorRef(request.String("selectionForeground"));
+                if (selectionForeground is null)
+                    return Task.FromResult(TestSeamResponse.Error(
+                        request.Op, "'selectionForeground' must be #rrggbb"));
+                colors = new Ghostty.Core.Accessibility.HighContrastColors(
+                    background.Value, foreground.Value,
+                    selectionBackground.Value, selectionForeground.Value);
             }
             ArmConfigChangeLog(window);
             window.TestSeamConfig.SetHighContrastOverride(colors);

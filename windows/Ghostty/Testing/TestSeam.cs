@@ -30,10 +30,19 @@ namespace Ghostty.Testing;
 ///
 /// Three gates, none of which is the pipe's name:
 ///
-/// 1. The build. Nothing in here exists unless TESTSEAM is defined, which
-///    Debug does and a shipping Release does not (windows/Directory.Build.props,
-///    the same shape demo mode uses). A user's install carries zero seam bytes,
-///    so the rest of this only concerns machines that build the seam in.
+/// 1. The build. The seam itself -- this file's pipe server, the op
+///    registry and every op module -- exists only when TESTSEAM is defined,
+///    which Debug does and a shipping Release does not
+///    (windows/Directory.Build.props, the same shape demo mode uses), so a
+///    user's install has no pipe to reach and answers no command. What a
+///    shipping build does still carry is the seam's hooks in the product:
+///    the TestSeam* members the ops drive, which stay compiled because the
+///    tab strips' ordinary code returns or calls a few of them. They are
+///    dead without the seam (nothing in a Release build calls them from
+///    outside), and they are an inventory, not a promise of zero:
+///    ProductFiles_UngatedSeamReferences_DoNotGrow pins the per-file count
+///    so the set can shrink but never grow silently. The rest of this
+///    only concerns machines that build the seam in.
 /// 2. The environment. WINTTY_TEST_SEAM must hold a 32-character hex session
 ///    token -- not "1", not "true". The token is the credential and the pipe
 ///    is named after it, so a process that did not launch this app cannot
