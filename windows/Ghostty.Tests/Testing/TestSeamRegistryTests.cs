@@ -1567,7 +1567,8 @@ public class TestSeamRegistryTests
                         && call.SpanStart >= createRegistry.SpanStart
                         && call.Span.End <= createRegistry.Span.End)
                     {
-                        RequireDirectCallBeforeReturn(createRegistry, returns, call, $"registry.Register(\"{call.ArgumentList.Arguments[0]}\")");
+                        // Arguments[0] prints with its own quotes, as written.
+                        RequireDirectCallBeforeReturn(createRegistry, returns, call, $"registry.Register({call.ArgumentList.Arguments[0]})");
                         legacyCalls.Add(call);
                         continue;
                     }
