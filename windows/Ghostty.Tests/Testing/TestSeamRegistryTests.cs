@@ -1025,11 +1025,19 @@ public class TestSeamRegistryTests
     /// each mapped to the test that pins what its ungated surface may
     /// contain. An exemption is only as good as its companion: a file
     /// skipped by the whole-file rule with nothing pinning its shipped
-    /// members could carry seam code into every Release build unnoticed. So
-    /// the list is the key set here, and EveryExemptionFromTheWholeFileRule_
-    /// HasACompanionPin refuses one without a pin.
+    /// members could carry seam code into every Release build unnoticed.
     /// </summary>
     /// <remarks>
+    /// The two halves are different guards and this is where they split.
+    /// The companion named here is the guard against an ungated MEMBER:
+    /// it reads the exempt file and pins its whole shipped surface, so
+    /// TestSeamStripRow_ShipsExactlyItsPinnedSurface rejects an extra type,
+    /// an attribute on the row, an added member or a changed modifier.
+    /// EveryExemptionFromTheWholeFileRule_HasACompanionPin guards the LIST:
+    /// that each exemption names a [Fact] and that the exempt set is exactly
+    /// these two files. It never opens an exempt file, and it passes an
+    /// ungated member added to one, so it is not the guard for that.
+    ///
     /// TestSeamStripRow is a plain record plus a measuring helper that the tab
     /// strips' ordinary internal methods return, so gating it would take those
     /// strip members down in a build with no seam; it compiles into every
@@ -1048,10 +1056,18 @@ public class TestSeamRegistryTests
     };
 
     /// <summary>
-    /// Every exemption from the whole-file rule names a companion pin that
-    /// exists, and the exempt set is exactly the two files above. Adding a
-    /// file to the exemption without a pin is refused here by name.
+    /// Every exemption from the whole-file rule names a companion that is a
+    /// [Fact] of this class, and the exempt set is exactly the two files
+    /// above. A companion that is not a test, and a third file added to the
+    /// exemption, are both refused here by name.
     /// </summary>
+    /// <remarks>
+    /// What this does NOT guard is the content of an exempt file: it checks
+    /// the list, and never opens the files. An ungated member added to
+    /// TestSeamStripRow.cs passes this test, because the file is exempt from
+    /// the whole-file rule and nothing here looks inside it. The guard for
+    /// that is the companion itself, the surface pin each exemption names.
+    /// </remarks>
     [Fact]
     public void EveryExemptionFromTheWholeFileRule_HasACompanionPin()
     {
@@ -1062,7 +1078,8 @@ public class TestSeamRegistryTests
             .ToHashSet(StringComparer.Ordinal);
         foreach (var (file, pin) in NotOneGatedRegion)
         {
-            Assert.True(pins.Contains(pin), $"Testing.{file} is exempt from the whole-file rule but '{pin}' is not a [Fact]");
+            // The key already carries its Testing. prefix.
+            Assert.True(pins.Contains(pin), $"{file} is exempt from the whole-file rule but '{pin}' is not a [Fact]");
         }
         Assert.Equal(
             new[] { "Testing.TestSeam.cs", "Testing.TestSeamStripRow.cs" },
@@ -1134,11 +1151,16 @@ public class TestSeamRegistryTests
     }
 
     /// <summary>
-    /// The test seam's compile-time gate as the build targets declare it.
-    /// Both parts are pinned: the symbol is defined only when TestSeamEnabled
-    /// says so, and that property is Debug or an explicit command-line
-    /// opt-in. A Release that defines TESTSEAM would compile every TestSeam*
-    /// member below into a user's install.
+    /// The whole shipped surface of TestSeamStripRow.cs, the companion pin
+    /// for its exemption from the whole-file rule. That file has no
+    /// <c>#if TESTSEAM</c>: everything in it compiles into every build, so
+    /// the exemption is safe only while exactly this surface is all there
+    /// is. Parsed as a shipping build sees it: the one namespace, its two
+    /// types and nothing more, the row's summary (attributes, modifiers,
+    /// keyword) and its parameters with no other member, and the helper's
+    /// class and three methods by modifier. An extra type, an attribute on
+    /// the row, a member added to it, or a changed modifier fails here by
+    /// name. Method bodies are not read: they are the host test's concern.
     /// </summary>
     [Fact]
     public void TestSeamStripRow_ShipsExactlyItsPinnedSurface()
