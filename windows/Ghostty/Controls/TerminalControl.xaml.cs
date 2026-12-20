@@ -727,6 +727,11 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     internal void NudgeSurfaceResize(int requestedWidthPx, int requestedHeightPx)
     {
         if (_surface.Handle == IntPtr.Zero) return;
+        // While the pane is effectively invisible its panel carries the
+        // placeholder slot, so the second push would resize the grid to a
+        // size the pane never shows; the next visible pass re-pushes the
+        // real size.
+        if (!IsEffectivelyVisible()) return;
         if (requestedWidthPx <= 0 || requestedHeightPx <= 0) return;
         var (w, h) = SurfacePixelSize.FromDips(
             Panel.ActualWidth, Panel.ActualHeight,
