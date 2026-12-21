@@ -112,4 +112,5 @@ test {
     _ = size;
     _ = Thread;
     _ = State;
+    _ = @import("renderer/generic_helpers.zig");
 }
