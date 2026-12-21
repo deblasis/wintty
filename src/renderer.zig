@@ -21,6 +21,7 @@ pub const DirectX12 = if (build_config.renderer == .directx12) @import("renderer
 pub const Options = @import("renderer/Options.zig");
 pub const Overlay = @import("renderer/Overlay.zig");
 pub const Thread = @import("renderer/Thread.zig");
+pub const ThreadMailbox = @import("renderer/thread_mailbox.zig");
 pub const State = @import("renderer/State.zig");
 pub const CursorStyle = cursor.Style;
 pub const Message = message.Message;
@@ -113,4 +114,5 @@ test {
     _ = Thread;
     _ = State;
     _ = @import("renderer/generic_helpers.zig");
+    _ = ThreadMailbox;
 }

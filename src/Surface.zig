@@ -1082,9 +1082,9 @@ inline fn surfaceMailbox(self: *Surface) Mailbox {
 /// Every historical push here used `.forever`, which trusts that the
 /// renderer thread always drains its mailbox. On the IOCP backend that
 /// trust has a hole (#1036), so every producer of that mailbox goes
-/// through the bounded retry instead; see `renderer.Thread.pushMailbox`.
+/// through the bounded retry instead; see `renderer.ThreadMailbox.pushMailbox`.
 fn pushRendererMailbox(self: *Surface, msg: rendererpkg.Message) rendererpkg.Thread.Mailbox.Size {
-    return rendererpkg.Thread.pushMailbox(
+    return rendererpkg.ThreadMailbox.pushMailbox(
         self.renderer_thread.mailbox,
         &self.renderer_thread.wakeup,
         msg,

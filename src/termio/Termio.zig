@@ -801,7 +801,7 @@ pub fn resize(
     // The wake on the next line is what makes the renderer drain, so
     // this push must not be able to park: waiting in the queue would
     // withhold the very notify the renderer needs to free a slot.
-    if (renderer.Thread.pushMailbox(
+    if (renderer.ThreadMailbox.pushMailbox(
         self.renderer_mailbox,
         self.renderer_wakeup,
         .{ .resize = size },
