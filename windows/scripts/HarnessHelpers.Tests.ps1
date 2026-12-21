@@ -62,7 +62,7 @@ $expectedUi = @(
     'Save-Shot', 'Get-WindowShot', 'Format-Rgb', 'Format-RgbCsv',
     'Invoke-Chord', 'Open-Palette', 'Set-PaletteFilter', 'Invoke-PaletteRow', 'Invoke-PaletteCommand',
     'Get-WinUiWindows', 'Find-NameOnPid',
-    'Select-Nav', 'Wait-SettingsWindow', 'New-WindowCapture'
+    'Select-Nav', 'Wait-SettingsWindow', 'New-WindowCapture', 'Get-WindowCapturePath', 'Get-WindowCaptureRect'
 )
 $expectedResults = @('Add-Result', 'Get-ScenarioFailureClass', 'Invoke-ResultScenario', 'Invoke-SeamScenario')
 $expectedGeometry = @(
@@ -251,6 +251,31 @@ Assert-True ($script:navSelected -and $navOut -match 'select Appearance') 'Selec
 Assert-Throws { New-WindowCapture 0 ([uint32]1) 'probe' -ProbeClass 'Unused' } "*HARNESS: degenerate window rect for 'probe'*" 'New-WindowCapture reports a missing rect with the label'
 Assert-Throws { New-WindowCapture 0 ([uint32]1) 'probe' -ProbeClass 'Unused' -MissMessage 'HARVEST_MISS: degenerate window rect' } '*HARVEST_MISS: degenerate window rect*' 'New-WindowCapture -MissMessage carries the caller wording'
 
+# The probe loop, the occlusion override and the save path, with no screen: a
+# stub probe class answers the owner of each probed point and the rect comes
+# from a shadowed Get-WindowCaptureRect. A foreign owner throws inside the
+# probe grid, before anything is copied from the screen.
+Add-Type -TypeDefinition @'
+public static class CaptureProbeStub {
+    public static uint PidAt(int x, int y) { return (x == 110 && y == 90) ? 999u : 1u; }
+}
+'@
+& {
+    function Get-WindowCaptureRect([long]$Hwnd64) {
+        return [pscustomobject]@{ L = 10; T = 10; W = 600; Hh = 480 }
+    }
+    $script:captureOverrideArgs = $null
+    Assert-Throws {
+        New-WindowCapture 5 ([uint32]1) 'strip' -ProbeClass 'CaptureProbeStub' -OcclusionMessage {
+            param($Label, $Px, $Py, $Owner, $ProcId)
+            $script:captureOverrideArgs = @($Label, $Px, $Py, $Owner, $ProcId)
+            throw 'override'
+        }
+    } 'override' 'New-WindowCapture hands an occlusion to the override scriptblock'
+    Assert-True (($script:captureOverrideArgs -join ',') -eq 'strip,110,90,999,1') ("New-WindowCapture passes the override (Label, Px, Py, Owner, ProcId) in that order: " + ($script:captureOverrideArgs -join ','))
+    Assert-Throws { New-WindowCapture 5 ([uint32]1) 'strip' -ProbeClass 'CaptureProbeStub' } "*HARNESS: at 'strip' the point 110,90 inside the window belongs to pid 999, not to the app under test (pid 1)*" 'New-WindowCapture uses the switcher wording when no override is passed'
+}
+
 $script:invokePattern = [pscustomobject]@{ Invoked = $false }
 $script:invokePattern | Add-Member -MemberType ScriptMethod -Name Invoke -Value { $this.Invoked = $true }
 $el = [pscustomobject]@{ Pattern = $script:invokePattern }
@@ -278,6 +303,11 @@ Assert-Throws { Invoke-El $null 'missing control' } '*HARVEST_MISS: no UIA eleme
 # ---- screenshots (null-rect branches) ---------------------------------------
 
 $OutDir = Join-Path ([System.IO.Path]::GetTempPath()) ('harness-helpers-' + [guid]::NewGuid().ToString('N'))
+
+# The capture save path follows -Flat; the capture itself needs a screen, so
+# the path choice is a function of its own.
+Assert-True ((Get-WindowCapturePath 'shot') -eq (Join-Path $OutDir 'shots\shot.png')) 'Get-WindowCapturePath saves under shots/ by default'
+Assert-True ((Get-WindowCapturePath 'shot' -Flat) -eq (Join-Path $OutDir 'shot.png')) 'Get-WindowCapturePath -Flat saves directly under the out dir'
 Assert-True ($null -eq (Shot 0 'missing-rect')) 'Shot returns silently for a missing rect'
 Assert-True ($null -eq (Shot ([pscustomobject]@{ Hwnd64 = 0 }) 'missing-rect')) 'Shot accepts a pscustomobject seam session target'
 # Start-SeamSession returns a Hashtable, so a session target has Hwnd64 as a
@@ -789,11 +819,28 @@ $script:migratedGeometry = @(
     'seam-session-resume.ps1'
 )
 
+function Get-ScriptAst([string]$File) {
+    $tokens = $null; $errors = $null
+    return [System.Management.Automation.Language.Parser]::ParseFile($File, [ref]$tokens, [ref]$errors)
+}
+
+# The names a library exports are read from the library itself: every
+# top-level function it defines, in source order. A hand-kept list is what a
+# guard silently outlives (a helper added to the library and re-defined in a
+# consumer is invisible to a list nobody updated), so the list above is only
+# an expectation and the sweep below uses what the file really declares.
+function Get-LibraryFunctionNames([string]$LibName) {
+    $ast = Get-ScriptAst (Join-Path $PSScriptRoot "lib/$LibName")
+    return @($ast.EndBlock.Statements |
+            Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } |
+            ForEach-Object { $_.Name })
+}
+
 # A script may not redefine a name exported by a library it dot-sources. The
 # check is per library: a harness that loads only harness-results is free to
 # keep a local Invoke-Chord with its own semantics, because nothing it loads
 # exports that name.
-$script:libraryNames = @{
+$script:libraryExpectations = @{
     'harness-ui.ps1'      = $expectedUi
     'harness-results.ps1' = $expectedResults
     'seam-geometry.ps1'   = $expectedGeometry
@@ -804,6 +851,14 @@ $script:libraryMembers = @{
     'seam-geometry.ps1'   = $script:migratedGeometry
 }
 foreach ($lib in 'harness-ui.ps1', 'harness-results.ps1', 'seam-geometry.ps1') {
+    # A removed key used to hand the sweep a $null name list, which refuses
+    # nothing and fails nothing: the key's absence is a named failure.
+    Assert-True ($script:libraryMembers.ContainsKey($lib)) ("the library guard table names lib/$lib")
+    Assert-True ($script:libraryExpectations.ContainsKey($lib)) ("the export expectations name lib/$lib")
+    $exported = @(Get-LibraryFunctionNames $lib)
+    $expectationDiff = @(Compare-Object -ReferenceObject @($script:libraryExpectations[$lib] | Sort-Object) -DifferenceObject @($exported | Sort-Object))
+    $expectationText = @($expectationDiff | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ', '
+    Assert-True ($expectationDiff.Count -eq 0) ("lib/$lib defines exactly the helpers the export list names: " + $expectationText)
     $members = $script:libraryMembers[$lib]
     $expectedNames = @($members | Sort-Object)
     $discoveredPaths = @(Get-LibConsumerFiles -Root $PSScriptRoot -LibName $lib -ExcludeNames @('HarnessHelpers.Tests.ps1'))
@@ -812,7 +867,7 @@ foreach ($lib in 'harness-ui.ps1', 'harness-results.ps1', 'seam-geometry.ps1') {
     $mismatchText = @($mismatch | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ', '
     Assert-True ($mismatch.Count -eq 0) ("guarded scripts for lib/$lib match the consumers that dot-source it: " + $mismatchText)
     $paths = @((@($members | ForEach-Object { Join-Path $PSScriptRoot $_ }) + $discoveredPaths) | Select-Object -Unique)
-    $dups = @(Get-DuplicateHelperFindings -Files $paths -SharedNames $script:libraryNames[$lib])
+    $dups = @(Get-DuplicateHelperFindings -Files $paths -SharedNames $exported)
     Assert-True ($dups.Count -eq 0) ("scripts loading $lib define none of its helpers again: " + ($dups -join '; '))
     foreach ($path in $paths) {
         $missing = @(Get-MissingLibFindings -File $path -LibName $lib)
@@ -850,6 +905,226 @@ function Get-ShotPidDesktopScopeFindings([string]$File) {
 $settingsPath = Join-Path $PSScriptRoot 'mouse-fuzz-settings.ps1'
 $scopeFindings = @(Get-ShotPidDesktopScopeFindings -File $settingsPath)
 Assert-True ($scopeFindings.Count -eq 0) ("mouse-fuzz-settings.ps1 Shot-Pid keeps current-desktop scope: " + ($scopeFindings -join '; '))
+
+# ---- the parameterised call sites --------------------------------------------
+#
+# The shared helpers carry the differences between their old local copies as
+# switches, so a switch dropped or re-valued at one call site is a silent
+# behaviour change no parser sees (the birth oracle going exact-pixel, a
+# capture probing a class the script never compiles). Every call site of a
+# parameterised helper is pinned by name: which switches it passes and the
+# literal value of each. A pinned site that has vanished is a failure too, so
+# the table cannot outlive the calls it describes.
+
+# One command's named arguments: parameter name to its literal text. A bare
+# switch is $true; -Switch:$false is $false. The literal is the source text,
+# so a quoted class name or message is compared exactly.
+function Get-CommandSwitches($Call) {
+    $out = @{}
+    $els = @($Call.CommandElements)
+    for ($i = 1; $i -lt $els.Count; $i++) {
+        $el = $els[$i]
+        if ($el -isnot [System.Management.Automation.Language.CommandParameterAst]) { continue }
+        $value = $true
+        $arg = $el.Argument
+        if ($null -eq $arg -and $i + 1 -lt $els.Count -and
+            $els[$i + 1] -isnot [System.Management.Automation.Language.CommandParameterAst]) {
+            $i++
+            $arg = $els[$i]
+        }
+        if ($null -ne $arg) {
+            $value = if ($arg -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $arg.Value }
+                     elseif ($arg -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { '<scriptblock>' }
+                     else { $arg.Extent.Text }
+        }
+        $out[$el.ParameterName] = $value
+    }
+    return $out
+}
+
+function Get-CommandCalls([string]$File, [string]$Name) {
+    $ast = Get-ScriptAst $File
+    return @($ast.FindAll({
+                param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
+                    $n.GetCommandName() -eq $Name
+            }, $true))
+}
+
+# The classes a script's own Add-Type blocks declare: the probe a capture may
+# name is one this script compiles.
+function Get-AddTypeClasses([string]$File) {
+    $ast = Get-ScriptAst $File
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($add in @($ast.FindAll({
+                param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
+                    $n.GetCommandName() -eq 'Add-Type'
+            }, $true))) {
+        $els = @($add.CommandElements)
+        for ($i = 1; $i -lt $els.Count; $i++) {
+            if ($els[$i] -isnot [System.Management.Automation.Language.CommandParameterAst] -or
+                $els[$i].ParameterName -ne 'TypeDefinition') { continue }
+            # The definition is either the parameter's own argument or the
+            # element after it (Add-Type -TypeDefinition @'...'@).
+            $def = $els[$i].Argument
+            if ($null -eq $def -and $i + 1 -lt $els.Count) { $def = $els[$i + 1] }
+            if ($def -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+            foreach ($m in [regex]::Matches($def.Value, 'public static class (\w+)')) {
+                $names.Add($m.Groups[1].Value)
+            }
+        }
+    }
+    return $names.ToArray()
+}
+
+# $Sites maps a script name to the calls it must hold: the helper name, the
+# zero-based ordinal of that call among the script's calls of the same helper
+# in source order, and the switches it passes. A site that passes an unpinned
+# switch fails, and so does a pinned switch that is missing or carries another
+# value.
+function Get-CallSiteSwitchFindings([hashtable]$Sites, [string]$Root = $PSScriptRoot) {
+    $out = [System.Collections.Generic.List[string]]::new()
+    $parameterised = 'Test-Newborn', 'New-WindowCapture', 'Wait-SettingsWindow', 'Select-Nav'
+    foreach ($file in @($Sites.Keys | Sort-Object)) {
+        $path = Join-Path $Root $file
+        $classes = @(Get-AddTypeClasses $path)
+        $wanted = @($Sites[$file])
+        $seen = 0
+        foreach ($name in $parameterised) {
+            $ordinal = 0
+            foreach ($call in @(Get-CommandCalls -File $path -Name $name)) {
+                $seen++
+                $line = $call.Extent.StartLineNumber
+                $switches = Get-CommandSwitches $call
+                $site = @($wanted | Where-Object { $_.Call -eq $name -and $_.N -eq $ordinal })
+                $ordinal++
+                if ($site.Count -eq 0) {
+                    $out.Add("$($file):$line $name is not a pinned call site")
+                    continue
+                }
+                foreach ($key in @($site[0].Switches.Keys)) {
+                    $want = $site[0].Switches[$key]
+                    if (-not $switches.ContainsKey($key)) {
+                        $out.Add("$($file):$line $name does not pass -$key")
+                    }
+                    elseif ("$($switches[$key])" -cne "$want") {
+                        $out.Add("$($file):$line $name passes -$key '$($switches[$key])', not '$want'")
+                    }
+                    if ($want -is [string] -and $key -eq 'ProbeClass' -and $classes -notcontains $want) {
+                        $out.Add("$($file):$line $name probes '$want', a class this script's Add-Type never declares")
+                    }
+                }
+                foreach ($key in @($switches.Keys | Where-Object { -not $site[0].Switches.ContainsKey($_) })) {
+                    $out.Add("$($file):$line $name passes -$key '$($switches[$key])', which its base call site never passed")
+                }
+            }
+        }
+        if ($seen -ne $wanted.Count) {
+            $out.Add("$($file) has $($seen) parameterised calls but the table pins $($wanted.Count)")
+        }
+    }
+    # A harness that calls a parameterised helper and is absent from the table
+    # would be swept by nothing: every such script has to be listed.
+    foreach ($f in @(Get-ChildItem -LiteralPath $Root -Filter '*.ps1' -File | Where-Object { $_.Name -ne 'HarnessHelpers.Tests.ps1' })) {
+        if ($Sites.ContainsKey($f.Name)) { continue }
+        foreach ($name in $parameterised) {
+            if (@(Get-CommandCalls -File $f.FullName -Name $name).Count -gt 0) {
+                $out.Add("$($f.Name) calls $name but is not in the call-site table")
+            }
+        }
+    }
+    return $out.ToArray()
+}
+
+$script:callSites = @{
+    'seam-initial-size.ps1' = @(
+        @{ Call = 'Test-Newborn'; N = 0; Switches = @{ AllowCellSlack = $true } }
+        @{ Call = 'Test-Newborn'; N = 1; Switches = @{ PaneWasResizedAfterBirth = $true; AllowCellSlack = $true } }
+        @{ Call = 'Test-Newborn'; N = 2; Switches = @{ AllowCellSlack = $true } }
+        @{ Call = 'Test-Newborn'; N = 3; Switches = @{ AllowCellSlack = $true } }
+        @{ Call = 'Test-Newborn'; N = 4; Switches = @{ AllowCellSlack = $true } }
+        @{ Call = 'Test-Newborn'; N = 5; Switches = @{ AllowCellSlack = $true } }
+        @{ Call = 'Test-Newborn'; N = 6; Switches = @{ AllowCellSlack = $true } }
+    )
+    'seam-session-resume.ps1' = @(
+        # The resume oracle is exact pixels on a pane read at its own rebirth.
+        @{ Call = 'Test-Newborn'; N = 0; Switches = @{} }
+    )
+    'switcher-groups.ps1' = @(
+        @{ Call = 'New-WindowCapture'; N = 0; Switches = @{ ProbeClass = 'SwitcherWin' } }
+        @{ Call = 'New-WindowCapture'; N = 1; Switches = @{ ProbeClass = 'SwitcherWin' } }
+        @{ Call = 'New-WindowCapture'; N = 2; Switches = @{ ProbeClass = 'SwitcherWin' } }
+    )
+    'switcher-preview-theme.ps1' = @(
+        @{ Call = 'New-WindowCapture'; N = 0; Switches = @{ ProbeClass = 'PreviewWin' } }
+    )
+    'tab-tag-ink.ps1' = @(
+        # OcclusionMessage is a scriptblock; only its presence is pinned here.
+        @{ Call = 'New-WindowCapture'; N = 0; Switches = @{ ProbeClass = 'TagInkWin'; Flat = $true; MissMessage = 'HARVEST_MISS: degenerate window rect'; OcclusionMessage = '<scriptblock>' } }
+    )
+    'mouse-fuzz-settings.ps1' = @(
+        @{ Call = 'Wait-SettingsWindow'; N = 0; Switches = @{} }
+        @{ Call = 'Select-Nav'; N = 0; Switches = @{} }
+        @{ Call = 'Select-Nav'; N = 1; Switches = @{} }
+    )
+    'mouse-fuzz-mica-dpi.ps1' = @(
+        @{ Call = 'Wait-SettingsWindow'; N = 0; Switches = @{} }
+        @{ Call = 'Select-Nav'; N = 0; Switches = @{} }
+        @{ Call = 'Select-Nav'; N = 1; Switches = @{} }
+    )
+}
+$siteFindings = @(Get-CallSiteSwitchFindings -Sites $script:callSites)
+Assert-True ($siteFindings.Count -eq 0) ("every parameterised call site keeps its switches: " + ($siteFindings -join '; '))
+
+# The call-site guard's own teeth, on fixtures: a dropped switch, a re-valued
+# literal, a probe class the script never compiles and a script missing from
+# the table are each reported, and a faithful copy is not.
+$callSiteFixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('harness-callsites-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $callSiteFixtureRoot | Out-Null
+try {
+    $addType = "Add-Type -TypeDefinition @'`npublic static class OwnWin { public static uint PidAt(int x, int y) { return 1u; } }`n'@`n"
+    $faithful = Join-Path $callSiteFixtureRoot 'faithful.ps1'
+    [System.IO.File]::WriteAllText($faithful, $addType + "Test-Newborn 'a' `$b `$c -AllowCellSlack`n`$cap = New-WindowCapture 1 ([uint32]1) 'x' -ProbeClass 'OwnWin' -Flat`n")
+    $faithfulSites = @{
+        'faithful.ps1' = @(
+            @{ Call = 'Test-Newborn'; N = 0; Switches = @{ AllowCellSlack = $true } }
+            @{ Call = 'New-WindowCapture'; N = 0; Switches = @{ ProbeClass = 'OwnWin'; Flat = $true } }
+        )
+    }
+    Assert-True (@(Get-CallSiteSwitchFindings -Sites $faithfulSites -Root $callSiteFixtureRoot).Count -eq 0) 'call-site guard passes a faithful script'
+
+    $dropped = Join-Path $callSiteFixtureRoot 'dropped.ps1'
+    [System.IO.File]::WriteAllText($dropped, "Test-Newborn 'a' `$b `$c`n")
+    # Every sweep sees every fixture under the root, so each row reads the
+    # findings for its own script.
+    $droppedFindings = @(Get-CallSiteSwitchFindings -Sites @{ 'dropped.ps1' = @(@{ Call = 'Test-Newborn'; N = 0; Switches = @{ AllowCellSlack = $true } }) } -Root $callSiteFixtureRoot | Where-Object { $_ -like 'dropped.ps1:*' })
+    Assert-True ($droppedFindings.Count -eq 1 -and $droppedFindings[0] -like 'dropped.ps1:1 Test-Newborn does not pass -AllowCellSlack') 'call-site guard reports a dropped switch'
+
+    $revalued = Join-Path $callSiteFixtureRoot 'revalued.ps1'
+    [System.IO.File]::WriteAllText($revalued, $addType + "`$cap = New-WindowCapture 1 ([uint32]1) 'x' -ProbeClass 'OtherWin'`n")
+    $revaluedSites = @{ 'revalued.ps1' = @(@{ Call = 'New-WindowCapture'; N = 0; Switches = @{ ProbeClass = 'OwnWin' } }) }
+    $revaluedFindings = @(Get-CallSiteSwitchFindings -Sites $revaluedSites -Root $callSiteFixtureRoot | Where-Object { $_ -like 'revalued.ps1:*' })
+    # The here-string Add-Type occupies three lines, so the capture is line 4.
+    Assert-True ($revaluedFindings.Count -eq 1 -and $revaluedFindings[0] -like "revalued.ps1:4 New-WindowCapture passes -ProbeClass 'OtherWin', not 'OwnWin'*") 'call-site guard reports a re-valued literal'
+
+    $foreign = Join-Path $callSiteFixtureRoot 'foreign.ps1'
+    [System.IO.File]::WriteAllText($foreign, $addType + "`$cap = New-WindowCapture 1 ([uint32]1) 'x' -ProbeClass 'ElsewhereWin'`n")
+    $foreignSites = @{ 'foreign.ps1' = @(@{ Call = 'New-WindowCapture'; N = 0; Switches = @{ ProbeClass = 'ElsewhereWin' } }) }
+    $foreignFindings = @(Get-CallSiteSwitchFindings -Sites $foreignSites -Root $callSiteFixtureRoot | Where-Object { $_ -like 'foreign.ps1:*' })
+    Assert-True ($foreignFindings.Count -eq 1 -and $foreignFindings[0] -like "foreign.ps1:4 New-WindowCapture probes 'ElsewhereWin', a class this script's Add-Type never declares*") 'call-site guard reports a probe class the script never compiles'
+
+    $extraSwitch = Join-Path $callSiteFixtureRoot 'extra.ps1'
+    [System.IO.File]::WriteAllText($extraSwitch, "Test-Newborn 'a' `$b `$c -AllowCellSlack -PaneWasResizedAfterBirth`n")
+    $extraFindings = @(Get-CallSiteSwitchFindings -Sites @{ 'extra.ps1' = @(@{ Call = 'Test-Newborn'; N = 0; Switches = @{ AllowCellSlack = $true } }) } -Root $callSiteFixtureRoot | Where-Object { $_ -like 'extra.ps1:*' })
+    Assert-True ($extraFindings.Count -eq 1 -and $extraFindings[0] -like 'extra.ps1:1 Test-Newborn passes -PaneWasResizedAfterBirth*') 'call-site guard reports a switch the base call site never passed'
+
+    # A script that calls a parameterised helper and is absent from the table
+    # is reported by name: the faithful table alone must list the other four.
+    $unlisted = @(Get-CallSiteSwitchFindings -Sites $faithfulSites -Root $callSiteFixtureRoot | Where-Object { $_ -like '*is not in the call-site table' })
+    Assert-True ($unlisted.Count -eq 4 -and @($unlisted | Where-Object { $_ -like 'dropped.ps1 calls Test-Newborn*' }).Count -eq 1) 'call-site guard reports scripts that call a parameterised helper but are absent from the table'
+}
+finally {
+    Remove-Item -LiteralPath $callSiteFixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # Get-WinUiWindows itself must stay the calling-desktop walk, never delegating
 # to the all-desktops reader.

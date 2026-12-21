@@ -302,6 +302,21 @@ function Wait-SettingsWindow([uint32]$ProcId, [int64]$MainHwnd) {
     throw "HARVEST_MISS: no Settings window (Open Config probably shelled the file). titles=$($titles -join '|')"
 }
 
+# Where a capture named $Label is saved: directly under $OutDir with -Flat,
+# under shots/ otherwise.
+function Get-WindowCapturePath([string]$Label, [switch]$Flat) {
+    if ($Flat) { return (Join-Path $OutDir "$Label.png") }
+    return (Join-Path $OutDir "shots\$Label.png")
+}
+
+# The window rect a capture samples, as a fresh PSCustomObject: L, T, W, Hh.
+# [SeamWin]::RectOf answers null for a window with no usable rect.
+function Get-WindowCaptureRect([long]$Hwnd64) {
+    $rc = [SeamWin]::RectOf($Hwnd64)
+    if ($null -eq $rc) { return $null }
+    return [pscustomobject]@{ L = $rc.L; T = $rc.T; W = $rc.W; Hh = $rc.Hh }
+}
+
 # One capture of the app window, refusing outright if anything is on top of
 # it: a verdict read out of somebody else's pixels is worse than no verdict.
 # -ProbeClass names the caller's [*Win] P/Invoke class whose PidAt answers
@@ -319,7 +334,7 @@ function New-WindowCapture {
         [string]$MissMessage = '',
         [scriptblock]$OcclusionMessage = $null
     )
-    $rc = [SeamWin]::RectOf($Hwnd64)
+    $rc = Get-WindowCaptureRect $Hwnd64
     if ($null -eq $rc) {
         if ($MissMessage) { throw $MissMessage }
         throw "HARNESS: degenerate window rect for '$Label'"
@@ -343,8 +358,7 @@ function New-WindowCapture {
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
     $g.Dispose()
-    $path = if ($Flat) { Join-Path $OutDir "$Label.png" } else { Join-Path $OutDir "shots\$Label.png" }
-    $bmp.Save($path)
+    $bmp.Save((Get-WindowCapturePath $Label -Flat:$Flat))
     return [pscustomobject]@{ Bmp = $bmp; L = $rc.L; T = $rc.T; W = $rc.W; H = $rc.Hh }
 }
 
