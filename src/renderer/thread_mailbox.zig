@@ -1,19 +1,23 @@
 //! The fork's code for the renderer thread's mailbox push, the blink and
 //! drain idioms it depends on, and the tests that pin them.
 //!
-//! `Thread.zig` is upstream-owned, so the code the fork appended to it lives
-//! here instead and an upstream sync replays only the `pub` keywords below.
-//! This file reaches back into `Thread.zig` for `Mailbox`, the `Thread`
-//! type, and four declarations that stayed there because the thread body
-//! calls them on every tick: the fork's `safetyNetRearm`, `CursorBlink`
-//! and `TextBlink`, and upstream's `cursorBlinkInterval`. Those four, and
-//! the six members of `CursorBlink` and `TextBlink` the blink test hosts
-//! below drive, are `pub` for that reason and no other.
+//! `Thread.zig` is upstream-owned, so the 927 lines the fork appended to it
+//! live here instead. Nothing in `Thread.zig` calls into this file, so the
+//! move changed that file in exactly two ways: the appended block is gone,
+//! and ten `pub` keywords were added. The fork's other hunks in
+//! `Thread.zig` are untouched and an upstream sync still replays them.
 //!
-//! The other way, `Thread.zig`'s generic blink bodies call three members of
-//! the test hosts below (`wakeup.notify` on each and `blinkingRows`), so
-//! those three are `pub` too; `pushMailbox` was already `pub` in the block
-//! because three production callers outside this file use it.
+//! Those ten `pub` keywords are on declarations that stayed in `Thread.zig`
+//! because only the appended block moved, and exist only because the code
+//! here calls them across the file boundary: `safetyNetRearm`,
+//! `CursorBlink`, `TextBlink` and `cursorBlinkInterval` (the one
+//! upstream-owned line among the ten), and the six `CursorBlink` and
+//! `TextBlink` members the blink test hosts below drive. In the other
+//! direction `Thread.zig`'s generic blink bodies call three members of the
+//! test hosts below, so `wakeup.notify` on each host and `blinkingRows` are
+//! `pub` for that reason and no other. `pushMailbox` was already `pub` in
+//! the block; its three production callers reach it as
+//! `renderer.ThreadMailbox.pushMailbox`.
 //!
 //!   - the bounded mailbox push and its wake (`pushMailbox`, `pushMailboxBounded`,
 //!     `notifyWake`), which every producer of the renderer mailbox goes through
@@ -682,16 +686,20 @@ test "cursor blink: cursor timer and output reset leave text blink phase alone" 
 
 /// Offset in `body` of the first line that begins with `call` once each
 /// line is cut at its first `//` and stripped of leading whitespace, or
-/// null when there is none. A leading `if (`, `_ = ` or `!` is skipped
-/// past, so a call written as an `if` condition, a discarded result or a
-/// checked error still matches; the needle is then what follows it.
+/// null when there is none. A leading `if (` or `_ = ` is skipped past,
+/// so a call written as an `if` condition or a discarded result still
+/// matches; the needle is then what follows it. A leading `!` is NOT
+/// skipped: a negated condition (`if (!visible and ...)`) does not match
+/// a needle that starts at `visible`, on purpose.
 ///
 /// The helper drops `//` line comments and requires each needle to begin
 /// a line outside one, but it does not track brace or parenthesis depth,
 /// so it is satisfied by a call inside a braced block that never
-/// executes, and by a bare string literal that quotes the call. The
-/// tests that use it therefore pin the textual order of statements in a
-/// source file and say nothing about whether they execute.
+/// executes, and by a bare string literal that quotes the call. It does
+/// not parse string literals at all: a `//` inside one cuts the rest of
+/// that line, and `/* */` block comments are not cut. The tests that use
+/// it therefore pin the textual order of statements in a source file and
+/// say nothing about whether they execute.
 fn statementOffset(body: []const u8, call: []const u8) ?usize {
     var line_start: usize = 0;
     while (line_start <= body.len) {
@@ -700,13 +708,12 @@ fn statementOffset(body: []const u8, call: []const u8) ?usize {
         const code = line[0 .. std.mem.indexOf(u8, line, "//") orelse line.len];
         const rest = std.mem.trimStart(u8, code, " \t");
         var head = rest;
-        // Leading `if (`, `_ = ` and `!` are skipped past so the call in
-        // an `if` condition, a discarded result or a checked error
-        // matches; depth is not tracked, so a call in a dead arm after
-        // the condition's `)` matches too.
+        // Leading `if (` and `_ = ` are skipped past so the call in an
+        // `if` condition or a discarded result matches; depth is not
+        // tracked, so a call in a dead arm after the condition's `)`
+        // matches too. `!` is deliberately not skipped (see the doc).
         if (std.mem.startsWith(u8, head, "if (")) head = std.mem.trimStart(u8, head["if (".len..], " \t");
         if (std.mem.startsWith(u8, head, "_ = ")) head = std.mem.trimStart(u8, head["_ = ".len..], " \t");
-        if (std.mem.startsWith(u8, head, "!")) head = std.mem.trimStart(u8, head[1..], " \t");
         if (std.mem.startsWith(u8, head, call))
             return line_start + (code.len - head.len);
         if (line_end == body.len) return null;
@@ -717,8 +724,9 @@ fn statementOffset(body: []const u8, call: []const u8) ?usize {
 
 /// Whether any line of `src` contains `needle` before its first `//`.
 /// `//` comments are cut; `/* */` block comments and string literals are
-/// not parsed, so a quoted needle in one of those still counts. Used for
-/// the one absence needle (a cancel call that must not exist).
+/// not parsed, so a quoted needle in one of those still counts, and a
+/// `//` inside a string literal cuts the rest of that line. Used for the
+/// one absence needle (a cancel call that must not exist).
 fn codeContains(src: []const u8, needle: []const u8) bool {
     var line_start: usize = 0;
     while (line_start <= src.len) {
@@ -730,6 +738,43 @@ fn codeContains(src: []const u8, needle: []const u8) bool {
         line_start = line_end + 1;
     }
     return false;
+}
+
+/// Whether the code of `region` returns `.rearm` anywhere on a line, not
+/// only where a statement begins: `return .rearm;` after an `if (...)` on
+/// the same line, after `} else`, as a switch arm (`else => return
+/// .rearm,`), or after `_ = r catch` all count. `return` and `.rearm` need
+/// only whitespace between them, and each must stand as its own token, so
+/// `returns .rearm` or `.rearm2` do not count. Each line is cut at its
+/// first `//` first, so a `//` comment quoting the return does not count.
+/// String literals and `/* */` comments are not parsed: a `//` inside a
+/// string literal cuts the rest of that line.
+fn regionReturnsRearm(region: []const u8) bool {
+    var line_start: usize = 0;
+    while (line_start <= region.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, region, line_start, '\n') orelse region.len;
+        const line = region[line_start..line_end];
+        const code = line[0 .. std.mem.indexOf(u8, line, "//") orelse line.len];
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, code, i, "return")) |hit| {
+            i = hit + "return".len;
+            if (hit > 0 and isIdentChar(code[hit - 1])) continue;
+            var j = i;
+            while (j < code.len and (code[j] == ' ' or code[j] == '\t')) j += 1;
+            if (!std.mem.startsWith(u8, code[j..], ".rearm")) continue;
+            const after = j + ".rearm".len;
+            if (after < code.len and isIdentChar(code[after])) continue;
+            return true;
+        }
+        if (line_end == region.len) return false;
+        line_start = line_end + 1;
+    }
+    return false;
+}
+
+fn isIdentChar(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+        (c >= '0' and c <= '9') or c == '_';
 }
 
 /// Offset in `src` of the first closing line at column 0 after `hit` --
@@ -751,20 +796,22 @@ fn declEnd(src: []const u8, hit: usize) ?usize {
 // closes that gap: it scans every xev.Timer callback's own source text
 // for the statement that reintroduces the starvation bug.
 //
-// Two files, because the callbacks now live in two: the eight production
-// and helper callbacks stayed in Thread.zig, and the two test-host
-// callbacks (onTimer, onKick) moved here with their hosts. Scanning one
-// file would silently drop the other's from the count.
+// Two files, because the callbacks now live in two: seven callbacks and
+// the callback-typed parameter of `safetyNetRearm` stayed in Thread.zig,
+// and the two test-host callbacks (onTimer, onKick) moved here with their
+// hosts. Scanning one file would silently drop the other's from the
+// count.
 //
 // What this proves: no `xev.Timer` callback in either file has a line
-// of code that begins `return .rearm`. Each line is cut at its first
-// `//` before it is searched, so a `//` comment quoting the return does
-// not match, and the match must start the line's code (after
-// whitespace), so a call or string quoting it mid-line does not match.
-// What it does not prove: brace depth is not tracked, so the return
-// inside a block that never executes still matches and fails this test
-// (a false failure, never a false pass), and a `/* */` block comment
-// quoting it is not cut away. It pins source text, not execution.
+// of code that returns `.rearm`, wherever on the line it stands: on its
+// own, after an `if (...)` or `} else`, as a switch arm, or after a
+// `catch`. Each line is cut at its first `//` before it is searched, so
+// a `//` comment quoting the return does not match. What it does not
+// prove: brace depth is not tracked, so a return inside a block that
+// never executes still fails this test (a false failure, never a false
+// pass); `/* */` block comments and string literals are not parsed, and
+// a `//` inside a string literal cuts the rest of that line. It pins
+// source text, not execution.
 test "no xev.Timer callback in Thread.zig or thread_mailbox.zig returns .rearm" {
     const thread_src = @embedFile("Thread.zig");
     const mailbox_src = @embedFile("thread_mailbox.zig");
@@ -798,14 +845,14 @@ test "no xev.Timer callback in Thread.zig or thread_mailbox.zig returns .rearm" 
             // never hide a real one.
             const end = declEnd(src, hit) orelse return error.BodyNotClosed;
             found += 1;
-            if (statementOffset(src[hit..end], "return " ++ ".rearm") != null)
-                return error.TimerCallbackRearms;
+            if (regionReturnsRearm(src[hit..end])) return error.TimerCallbackRearms;
         }
     }
 
-    // A scan that matched nothing would pass while proving nothing. Eight
-    // stay in Thread.zig and two moved here; the count may grow, and must
-    // not silently shrink.
+    // A scan that matched nothing would pass while proving nothing. The
+    // count is of signature occurrences, not callbacks: eight in
+    // Thread.zig (seven callbacks and the callback-typed parameter) and
+    // two here. It may grow, and must not silently shrink.
     if (found < 10) return error.TimerCallbacksShrank;
 }
 
@@ -822,7 +869,8 @@ test "no xev.Timer callback in Thread.zig or thread_mailbox.zig returns .rearm" 
 // Each line is cut at its first `//` before it is searched, so a comment
 // quoting any of them does not satisfy it. What it does not prove: brace
 // depth is not tracked, so an `if (` inside a block that never runs
-// still matches, and a `/* */` comment quoting one is not cut away. It
+// still matches; `/* */` comments and string literals are not parsed,
+// and a `//` inside a string literal cuts the rest of that line. It
 // pins source text, not execution; the test below is the one that
 // observes the refusal fire.
 test "deinit refuses to run while the thread is running" {
@@ -1040,11 +1088,13 @@ fn probeEnvSet() bool {
 // draw; and at the start of a line elsewhere in the file, the one call
 // that arms the net and no call that cancels it. Each line is cut at
 // its first `//` before it is searched, so a comment quoting any of
-// these does not satisfy or trip it. What it does not prove: brace
-// depth is not tracked, so a statement inside a block that never runs
-// still matches, and a `/* */` comment is not cut away. It pins text
-// order in the source, not that the callback executes these when it
-// runs.
+// these does not satisfy or trip it. A leading `!` is not skipped, so a
+// negated visible gate does not satisfy the gate needle. What it does
+// not prove: brace depth is not tracked, so a statement inside a block
+// that never runs still matches; `/* */` comments and string literals
+// are not parsed, and a `//` inside a string literal cuts the rest of
+// that line. It pins text order in the source, not that the callback
+// executes these when it runs.
 test "safety net draws pending frames on visible surfaces" {
     const src = @embedFile("Thread.zig");
 
