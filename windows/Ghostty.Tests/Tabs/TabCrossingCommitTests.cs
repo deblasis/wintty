@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Ghostty.Core.Tabs;
+using Ghostty.Tests.Wiring;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Xunit;
 
 namespace Ghostty.Tests.Tabs;
@@ -259,6 +261,43 @@ public class TabCrossingCommitTests
         Assert.Equal(before, mgr.Tabs.ToArray());
     }
 
+    [Fact]
+    public void A_row_hidden_under_its_run_after_the_move_closes_the_gesture_without_rewinding()
+    {
+        var mgr = NewManager(4);
+        var a = mgr.Tabs[0];
+        var b = mgr.Tabs[1];
+        var dragged = mgr.Tabs[2];
+        var mate = mgr.Tabs[3];
+        var group = new TabGroup();
+        mgr.GroupTabs(new[] { dragged, mate }, group);
+        // [A, B, dragged, mate] with {dragged, mate} an EXPANDED run: the
+        // pairing holds all four rows, and the Move lands dragged at
+        // manager index 3 (the run stays contiguous, so Normalize leaves
+        // it). A chord collapse lands on that TabMoved -- after the Move,
+        // before the read-back -- and a collapsed run hides every member
+        // but the active one, so dragged and mate both lose their slots.
+        // The machine starts at 1, off the crossing's source 2, so a
+        // rewind would be observable.
+        mgr.Activate(a);
+        mgr.TabMoved += (_, move) =>
+        {
+            if (ReferenceEquals(move.tab, dragged)) mgr.CollapseGroup(group, true);
+        };
+        var machine = Machine(4, grab: 1);
+
+        var result = TabCrossingCommit.CommitTabCrossing(
+            mgr, dragged, machine, new TabDragCrossing(2, 3),
+            TabCrossingCommit.PinPolicy.RefuseUnpin);
+
+        // The pairing now holds only [A, B]: dragged has no slot at all.
+        Assert.Equal(2, TabStripProjection.DragSlots(mgr).ManagerIndex.Count);
+        Assert.Equal(TabCrossingCommit.Outcome.Closed, result.Outcome);
+        Assert.Equal(-1, result.Slot);
+        Assert.Equal(1, machine.Index);
+        Assert.Contains(dragged, mgr.Tabs);
+    }
+
     // --- Group crossings -----------------------------------------------
 
     [Fact]
@@ -318,7 +357,10 @@ public class TabCrossingCommitTests
         mgr.GroupTabs(new[] { moved, mate }, group);
         var before = mgr.Tabs.ToArray();
 
-        var machine = Machine(2, grab: 0);
+        // Start the machine off the crossing's source so the rewind to
+        // crossing.From is observable: the run sits at unit 0 and the
+        // machine believes unit 1, an out-of-range pivot 2 must send it home.
+        var machine = Machine(2, grab: 1);
         var result = TabCrossingCommit.CommitGroupCrossing(
             mgr, group, machine, new TabDragCrossing(0, 2));
 
@@ -326,6 +368,77 @@ public class TabCrossingCommitTests
         Assert.Equal(0, result.Slot);
         Assert.Equal(before, mgr.Tabs.ToArray());
         Assert.Equal(0, machine.Index);
+    }
+
+    /// <summary>
+    /// The vertical strip's pin ROUND TRIP, release-classified, executed
+    /// end to end: the mid-drag crossing pins through Core (the vertical's
+    /// RefuseUnpin policy lets a pin commit and refuses only the out),
+    /// then the release arm's own two manager calls decide by position.
+    /// Released out of the zone, the row comes home unpinned at the body
+    /// slot under the release point -- never stranded in the prefix;
+    /// released in the zone, the gate is closed and the pin stays.
+    /// </summary>
+    [Fact]
+    public void The_pin_round_trip_unpins_when_the_release_leaves_the_zone()
+    {
+        // The release arm's out-of-zone calls, read from the host rather
+        // than restated: the polarity it writes and the placement it aims
+        // at are what this replays on the manager the crossing left pinned.
+        var arm = ShellSource.Load("Tabs.VerticalTabStrip.xaml.cs").Method("DragRelease")
+            .DescendantNodes().OfType<IfStatementSyntax>()
+            .Single(i => i.Condition.ToString() == "!inZone").Statement;
+        var unpin = arm.Calls("_manager.SetPinned").Single();
+        var placement = arm.Calls("_manager.Move").Single();
+        Assert.Equal("bodySlot", placement.Arg(1));
+
+        var (mgr, head, second, dragged, last) = PinnedMidDrag();
+
+        // RELEASE OUT OF THE ZONE: unpin relocates the row to the first
+        // body slot, then the placement carries it to the body slot under
+        // the release point.
+        mgr.SetPinned(dragged, unpin.Arg(1) == "true");
+        const int bodySlot = 2;
+        var from = mgr.IndexOf(dragged);
+        if (bodySlot >= 0 && from >= 0 && from != bodySlot)
+            mgr.Move(from, bodySlot);
+
+        Assert.False(dragged.IsPinned);
+        Assert.Equal(2, mgr.IndexOf(dragged));
+        Assert.Equal(1, mgr.PinCount);
+        Assert.Equal(new[] { head, second, dragged, last }, mgr.Tabs.ToArray());
+
+        // RELEASE IN THE ZONE: the arm's gate is closed, so nothing is
+        // written; the row keeps the pin and the slot the crossing left it in.
+        var (kept, keptHead, keptSecond, keptDragged, keptLast) = PinnedMidDrag();
+        Assert.True(keptDragged.IsPinned);
+        Assert.Equal(0, kept.IndexOf(keptDragged));
+        Assert.Equal(2, kept.PinCount);
+        Assert.Equal(new[] { keptDragged, keptHead, keptSecond, keptLast }, kept.Tabs.ToArray());
+    }
+
+    /// <summary>
+    /// [pinned head, second, dragged, last] after a real mid-drag crossing
+    /// into the prefix: dragged is pinned at the zone head -- the state a
+    /// release inherits.
+    /// </summary>
+    private static (TabManager Manager, TabModel Head, TabModel Second, TabModel Dragged, TabModel Last) PinnedMidDrag()
+    {
+        var mgr = NewManager(4);
+        var head = mgr.Tabs[0];
+        var second = mgr.Tabs[1];
+        var dragged = mgr.Tabs[2];
+        var last = mgr.Tabs[3];
+        mgr.SetPinned(head, true);
+        var pinned = CommitTab(
+            mgr, dragged, rows: 3, grab: 1, from: 1, to: 0,
+            TabCrossingCommit.PinPolicy.RefuseUnpin, out _);
+        Assert.Equal(TabCrossingCommit.Outcome.Committed, pinned.Outcome);
+        Assert.Equal(TabPinZoneOp.Pin, pinned.ZoneOp);
+        Assert.True(dragged.IsPinned);
+        Assert.Equal(0, mgr.IndexOf(dragged));
+        Assert.Equal(new[] { dragged, head, second, last }, mgr.Tabs.ToArray());
+        return (mgr, head, second, dragged, last);
     }
 
     [Fact]

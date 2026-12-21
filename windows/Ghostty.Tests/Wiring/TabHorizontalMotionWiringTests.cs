@@ -470,7 +470,10 @@ public class TabHorizontalMotionWiringTests
         Assert.Contains(
             commit.DescendantNodes().OfType<InvocationExpressionSyntax>(),
             c => c.CalleeText() == "CancelHorizontalDrag" && c.Arg(0) == "\"closed\"");
-        Assert.Single(commit.Calls("RebindLift"));
+        var lifts = commit.Calls("RebindLift");
+        Assert.True(
+            lifts.Count == 1,
+            $"the tab crossing must rebind the lift once, found {lifts.Count} RebindLift calls");
     }
 
     [Fact]

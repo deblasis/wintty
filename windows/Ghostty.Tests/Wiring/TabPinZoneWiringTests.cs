@@ -52,17 +52,36 @@ public class TabPinZoneWiringTests
         Assert.Empty(commit.Calls("_manager.Move"));
 
         // The churn fence wraps the commit so the manager's Remove+Add
-        // churn cannot cancel the drag out of OnTabsCollectionChanged.
+        // churn cannot cancel the drag out of OnTabsCollectionChanged --
+        // and it is a try/finally, not two ordered assignments: if Core
+        // throws mid-commit, a straight-line fence leaves _commitChurn
+        // stuck true and every later real mid-drag close stops cancelling.
         var churn = commit.AssignsTo("_commitChurn").ToList();
         Assert.Equal(2, churn.Count);
         Assert.Equal("true", churn.Single(a => a.SpanStart < core.SpanStart).Right.ToString());
-        Assert.Equal("false", churn.Single(a => a.SpanStart > core.SpanStart).Right.ToString());
+        var fenced = commit.DescendantNodes().OfType<TryStatementSyntax>()
+            .Where(t => t.Block.DescendantNodes()
+                .OfType<InvocationExpressionSyntax>()
+                .Any(i => i.CalleeText() == "TabCrossingCommit.CommitTabCrossing"))
+            .ToList();
+        Assert.True(
+            fenced.Count == 1,
+            $"the Core commit must sit inside a try/finally churn fence, found {fenced.Count} try statements: "
+            + "a straight-line reset is skipped when the commit throws, leaving _commitChurn stuck true");
+        var release = fenced[0].Finally?.Block;
+        Assert.True(
+            release is not null,
+            "the churn fence must release in a finally: a straight-line reset survives an exception mid-commit");
+        Assert.Equal("false", release.AssignsTo("_commitChurn").Single().Right.ToString());
 
         // The zone commit repaints the boundary in the same tick: the
         // stroke is the gesture's aiming feedback and it just moved.
-        var repaint = commit.Calls("UpdateRowSeparators").Single();
+        var repaints = commit.Calls("UpdateRowSeparators");
         Assert.True(
-            repaint.Span.Start > core.SpanStart,
+            repaints.Count == 1,
+            $"the zone commit must repaint the boundary in the same tick, found {repaints.Count} UpdateRowSeparators calls");
+        Assert.True(
+            repaints[0].Span.Start > core.SpanStart,
             "the boundary must be repainted after the zone commit lands");
     }
 
@@ -80,11 +99,7 @@ public class TabPinZoneWiringTests
     [Fact]
     public void ARefusedCrossing_BreaksTheCommitLoop()
     {
-        var loop = Strip().Method("EvaluateDrag")
-            .DescendantNodes().OfType<WhileStatementSyntax>().Single();
-        Assert.Contains(
-            "if (result.Outcome == TabCrossingCommit.Outcome.Unmapped)",
-            loop.Statement.ToString(), StringComparison.Ordinal);
+        var loop = CommitLoop();
         foreach (var outcome in new[]
                  {
                      "result.Outcome == TabCrossingCommit.Outcome.Unmapped",
@@ -102,6 +117,48 @@ public class TabPinZoneWiringTests
                 + "is pure per tick, so nothing will have changed by the next pass");
         }
     }
+
+    /// <summary>
+    /// A tab that leaves the slot pairing mid-commit (Core answers
+    /// <c>Closed</c>: the row vanished from the manager, or a collapse
+    /// hid it under its run between the Move and the read-back) ends the
+    /// gesture here. The drag's subject is gone; letting the tick run on
+    /// would rebind a row the strip does not show and trace a commit on
+    /// a dead gesture -- the zombie both strips' comments forbid. Pinned
+    /// on the branch itself, not on a call count: a CancelDrag somewhere
+    /// in the tick says nothing about which exit it owns.
+    /// </summary>
+    [Fact]
+    public void AClosedCrossing_CancelsTheGesture_AndReturnsOutOfTheTick()
+    {
+        var loop = CommitLoop();
+
+        var closedBranches = loop.Statement.DescendantNodes().OfType<IfStatementSyntax>()
+            .Where(i => i.Condition.ToString()
+                == "result.Outcome == TabCrossingCommit.Outcome.Closed")
+            .ToList();
+        Assert.True(
+            closedBranches.Count == 1,
+            $"the commit loop needs exactly one Closed branch, found {closedBranches.Count}: "
+            + "a subject that left the pairing must cancel the gesture, not fall through to the rebind");
+        var closed = closedBranches[0];
+        var statements = closed.Statement.DescendantNodes().OfType<StatementSyntax>().ToList();
+        var cancels = closed.Statement.Calls("CancelDrag");
+        Assert.True(
+            cancels.Count == 1,
+            $"the Closed crossing must cancel the gesture, found {cancels.Count} CancelDrag calls "
+            + "in the branch: the subject left the pairing");
+        Assert.Equal("\"closed\"", cancels[0].Arg(0));
+        var index = statements.IndexOf(cancels[0].Ancestors().OfType<StatementSyntax>().First());
+        Assert.True(
+            index + 1 < statements.Count && statements[index + 1] is ReturnStatementSyntax,
+            "the Closed branch must return out of the tick right after the cancel: "
+            + "a break falls through to the gap glides and the preview on a torn-down session");
+    }
+
+    private static WhileStatementSyntax CommitLoop() =>
+        Strip().Method("EvaluateDrag")
+            .DescendantNodes().OfType<WhileStatementSyntax>().Single();
 
     /// <summary>
     /// A cancel that survived a mid-drag pin must restore the pin FLAGS

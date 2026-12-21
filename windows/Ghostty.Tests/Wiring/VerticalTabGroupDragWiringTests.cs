@@ -153,15 +153,34 @@ public class VerticalTabGroupDragWiringTests
 
         // The churn fence wraps the commit: true before, false in the
         // finally, so a mid-commit close cannot cancel the drag out of
-        // RemoveItem.
+        // RemoveItem. A finally, not a second ordered assignment: if
+        // Core throws mid-commit, a straight-line fence leaves _commitChurn
+        // stuck true and every later real mid-drag close stops cancelling.
         var churn = run.AssignsTo("_commitChurn").ToList();
         Assert.Equal(2, churn.Count);
         Assert.Equal("true", churn.Single(a => a.Span.Start < core.SpanStart).Right.ToString());
-        Assert.Equal("false", churn.Single(a => a.Span.Start > core.SpanStart).Right.ToString());
+        var fenced = run.DescendantNodes().OfType<TryStatementSyntax>()
+            .Where(t => t.Block.DescendantNodes()
+                .OfType<InvocationExpressionSyntax>()
+                .Any(i => i.CalleeText() == "TabCrossingCommit.CommitGroupCrossing"))
+            .ToList();
+        Assert.True(
+            fenced.Count == 1,
+            $"the Core commit must sit inside a try/finally churn fence, found {fenced.Count} try statements: "
+            + "a straight-line reset is skipped when the commit throws, leaving _commitChurn stuck true");
+        var release = fenced[0].Finally?.Block;
+        Assert.True(
+            release is not null,
+            "the churn fence must release in a finally: a straight-line reset survives an exception mid-commit");
+        Assert.Equal("false", release.AssignsTo("_commitChurn").Single().Right.ToString());
 
         // The landing estimate is measured pre-commit and feeds the
         // follow rebind after the commit inside the loop.
-        var rebind = run.Calls("RebindFollow").Single();
+        var rebinds = run.Calls("RebindFollow");
+        Assert.True(
+            rebinds.Count == 1,
+            $"the run tick must rebind the follow once after a commit, found {rebinds.Count} RebindFollow calls");
+        var rebind = rebinds[0];
         Assert.Equal("landing", rebind.Arg(1));
         var loop = run.DescendantNodes().OfType<WhileStatementSyntax>().Single();
         Assert.Contains(loop.Statement.DescendantNodesAndSelf()
@@ -188,6 +207,34 @@ public class VerticalTabGroupDragWiringTests
             Assert.Empty(branch.Statement.DescendantNodesAndSelf()
                 .OfType<ContinueStatementSyntax>());
         }
+
+        // A run that leaves the unit space mid-commit (Core answers
+        // Closed: dissolved or regrouped by another actor) ends the
+        // gesture: the subject is gone, and a tick that ran on would
+        // rebind a run the strip no longer shows. Pinned on the branch
+        // itself -- EveryRunTickExit counts the cancels but not which
+        // exit each one owns.
+        var closedBranches = loop.Statement.DescendantNodes().OfType<IfStatementSyntax>()
+            .Where(i => i.Condition.ToString().StartsWith(
+                "result.Outcome == TabCrossingCommit.Outcome.Closed", StringComparison.Ordinal))
+            .ToList();
+        Assert.True(
+            closedBranches.Count == 1,
+            $"the run tick needs exactly one Closed branch, found {closedBranches.Count}: "
+            + "a run that left the unit space must cancel the gesture, not fall through to the rebind");
+        var closed = closedBranches[0];
+        var statements = closed.Statement.DescendantNodes().OfType<StatementSyntax>().ToList();
+        var cancels = closed.Statement.Calls("CancelDrag");
+        Assert.True(
+            cancels.Count == 1,
+            $"the Closed crossing must cancel the gesture, found {cancels.Count} CancelDrag calls "
+            + "in the branch: the run left the unit space");
+        Assert.Equal("\"closed\"", cancels[0].Arg(0));
+        var index = statements.IndexOf(cancels[0].Ancestors().OfType<StatementSyntax>().First());
+        Assert.True(
+            index + 1 < statements.Count && statements[index + 1] is ReturnStatementSyntax,
+            "the Closed branch must return out of the tick right after the cancel: "
+            + "a break falls through to the gap glides on a torn-down session");
     }
 
     /// <summary>

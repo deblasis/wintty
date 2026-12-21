@@ -4858,6 +4858,9 @@ internal sealed partial class VerticalTabStrip : UserControl, IStripOrderHost
             }
             if (result.Outcome == TabCrossingCommit.Outcome.Refused)
             {
+                // A refused crossing never carries a zone change: the pin
+                // prefix always lands, so the repaint below is not skipped
+                // for the boundary that moved.
                 DragTrace($"DRAG refused {crossing.From}->{crossing.To}");
                 break;
             }

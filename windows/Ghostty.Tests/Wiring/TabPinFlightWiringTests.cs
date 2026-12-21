@@ -144,7 +144,11 @@ public class TabPinFlightWiringTests
         // The churn path's own motion: Core commits the crossing and the
         // tick rebinds the follow on the fresh element.
         var core = evaluate.Call("TabCrossingCommit.CommitTabCrossing");
-        var rebind = evaluate.Calls("RebindFollow").Single();
+        var rebinds = evaluate.Calls("RebindFollow");
+        Assert.True(
+            rebinds.Count == 1,
+            $"the hysteresis commit must rebind the follow once, found {rebinds.Count} RebindFollow calls");
+        var rebind = rebinds[0];
         Assert.True(
             core.SpanStart < rebind.SpanStart,
             "the follow rebind must follow the commit that churned the row");
