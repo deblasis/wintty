@@ -4096,7 +4096,7 @@ pub const CAPI = struct {
             const surface = &ptr.core_surface;
             // Bounded: the notify below is what makes the renderer
             // drain, so parking in the queue here would withhold it.
-            _ = renderer.Thread.pushMailbox(
+            _ = renderer.ThreadMailbox.pushMailbox(
                 surface.renderer_thread.mailbox,
                 &surface.renderer_thread.wakeup,
                 .{ .macos_display_id = display_id },
