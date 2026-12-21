@@ -76,7 +76,7 @@ function Invoke-SeamCommandBounded($Session, [hashtable]$Command, [int]$TimeoutM
 # it actually took: an armed=0 echoed back would silently run every later
 # leg against healthy first-try creations.
 function Invoke-ArmSurfaceFault($Session, [int]$Count) {
-    $response = Invoke-SeamCommandBounded $Session @{ op = 'surface-fault'; count = $Count } 5000
+    $response = Invoke-SeamCommandBounded $Session @{ op = 'surface-fault'; count = $Count } -TimeoutMs 5000
     if ($response.armed -ne $Count) {
         throw ("surface-fault asked for {0} but the app armed {1}" -f $Count, $response.armed)
     }
@@ -116,7 +116,7 @@ function Find-ArmedPane($Session, [int]$TabCount, [int]$DeadlineSeconds) {
     while ([DateTime]::UtcNow -lt $deadline) {
         Assert-AppAlive $Session 'while looking for the armed retry budget'
         foreach ($index in 0..($TabCount - 1)) {
-            $st = Invoke-SeamCommandBounded $Session @{ op = 'surface-state'; index = $index } 5000
+            $st = Invoke-SeamCommandBounded $Session @{ op = 'surface-state'; index = $index } -TimeoutMs 5000
             if ($st.retriesLeft -ge 0) { return $index }
         }
         Start-Sleep -Milliseconds 250
@@ -140,7 +140,7 @@ try {
     # Arm one failure and grow to two tabs: the new tab's first creation
     # reports the null surface, the retry (500ms cadence) succeeds.
     [void](Invoke-ArmSurfaceFault $session 1)
-    [void](Invoke-SeamCommandBounded $session @{ op = 'seed-tabs'; count = 2 } 15000)
+    [void](Invoke-SeamCommandBounded $session @{ op = 'seed-tabs'; count = 2 } -TimeoutMs 15000)
 
     $survivorSurfaced = $false
     $surfaced = $false
@@ -151,7 +151,7 @@ try {
         Assert-AppAlive $session 'during recovery poll'
         Start-Sleep -Milliseconds 150
         foreach ($index in 0..1) {
-            $st = Invoke-SeamCommandBounded $session @{ op = 'surface-state'; index = $index } 5000
+            $st = Invoke-SeamCommandBounded $session @{ op = 'surface-state'; index = $index } -TimeoutMs 5000
             if ($st.retriesLeft -ge 0) { $sawRetryArmed = $true }
             if ($st.hasSurface) {
                 # Index 0 is the surviving first tab: its creation predates
@@ -193,7 +193,7 @@ try {
     # succeed. The old code died here; the fixed app must stay up, keep the
     # panes surface-less, and arm budgets the give-up leg can follow.
     [void](Invoke-ArmSurfaceFault $session 100000)
-    [void](Invoke-SeamCommandBounded $session @{ op = 'seed-tabs'; count = 3 } 20000)
+    [void](Invoke-SeamCommandBounded $session @{ op = 'seed-tabs'; count = 3 } -TimeoutMs 20000)
 
     $armedIndex = Find-ArmedPane $session 3 30
     Assert-AppAlive $session 'with persistent fault (the defect killed the app here)'
@@ -206,7 +206,7 @@ try {
     # tabs are the NewTab growth (indices 1..2); the survivor's healthy
     # surface predates the arming and is not polled here.
     foreach ($index in 1..2) {
-        $st = Invoke-SeamCommandBounded $session @{ op = 'surface-state'; index = $index } 5000
+        $st = Invoke-SeamCommandBounded $session @{ op = 'surface-state'; index = $index } -TimeoutMs 5000
         if ($st.hasSurface) {
             $script:Findings.Add("persistent: tab $index reported a surface although every creation is faulted")
         }
@@ -225,13 +225,13 @@ try {
         while ([DateTime]::UtcNow -lt $deadline) {
             Assert-AppAlive $session 'while waiting out the retry budget'
             Start-Sleep -Seconds 2
-            $st = Invoke-SeamCommandBounded $session @{ op = 'surface-state'; index = $armedIndex } 5000
+            $st = Invoke-SeamCommandBounded $session @{ op = 'surface-state'; index = $armedIndex } -TimeoutMs 5000
             if ($st.retriesLeft -lt 0) { $givenUp = $true; break }
         }
         if (-not $givenUp) {
             $script:Findings.Add("give-up: retry budget on tab $armedIndex still armed after 180s - the pane neither degraded nor died")
         }
-        $st = Invoke-SeamCommandBounded $session @{ op = 'surface-state'; index = $armedIndex } 5000
+        $st = Invoke-SeamCommandBounded $session @{ op = 'surface-state'; index = $armedIndex } -TimeoutMs 5000
         if (-not $st.attempted) {
             $script:Findings.Add("give-up: tab $armedIndex reads as never-attempted, not given-up - the followed pane was the wrong one")
         }
@@ -240,7 +240,7 @@ try {
         # Disarm and prove the app still serves: check all tabs are still
         # registered and one healthy readback round completes.
         [void](Invoke-ArmSurfaceFault $session 0)
-        $st = Invoke-SeamCommandBounded $session @{ op = 'get-state' } 10000
+        $st = Invoke-SeamCommandBounded $session @{ op = 'get-state' } -TimeoutMs 10000
         if (@($st.state.tabs).Count -lt 3) {
             $script:Findings.Add("give-up: expected 3 tabs to still be registered, got $(@($st.state.tabs).Count)")
         } else {

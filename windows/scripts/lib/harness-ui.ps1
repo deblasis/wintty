@@ -277,6 +277,91 @@ function Get-WindowShot {
     return [pscustomobject]@{ Bmp = $bmp; L = $rc.L; T = $rc.T }
 }
 
+# Select a navigation item in the Settings window. Selection or a loud miss -
+# no click fallback, same rule as Invoke-El.
+function Select-Nav($root, [string]$name) {
+    $el = Find-Name $root $name
+    if ($null -eq $el) { throw "HARVEST_MISS: nav '$name'" }
+    $pat = $el.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    $pat.Select()
+    Write-Host "select $name"
+    Start-Sleep -Milliseconds 700
+}
+
+# Wait for the Settings window the process opened beside its main window.
+function Wait-SettingsWindow([uint32]$ProcId, [int64]$MainHwnd) {
+    $dl = (Get-Date).AddSeconds(8)
+    while ((Get-Date) -lt $dl) {
+        $w = @(Get-WinUiWindows $ProcId | Where-Object {
+            $_.Hwnd64 -ne $MainHwnd -and $_.Title -match 'Settings'
+        })
+        if ($w.Count -gt 0) { return $w[0] }
+        Start-Sleep -Milliseconds 200
+    }
+    $titles = @(Get-WinUiWindows $ProcId | ForEach-Object { $_.Title })
+    throw "HARVEST_MISS: no Settings window (Open Config probably shelled the file). titles=$($titles -join '|')"
+}
+
+# Where a capture named $Label is saved: directly under $OutDir with -Flat,
+# under shots/ otherwise.
+function Get-WindowCapturePath([string]$Label, [switch]$Flat) {
+    if ($Flat) { return (Join-Path $OutDir "$Label.png") }
+    return (Join-Path $OutDir "shots\$Label.png")
+}
+
+# The window rect a capture samples, as a fresh PSCustomObject: L, T, W, Hh.
+# [SeamWin]::RectOf answers null for a window with no usable rect.
+function Get-WindowCaptureRect([long]$Hwnd64) {
+    $rc = [SeamWin]::RectOf($Hwnd64)
+    if ($null -eq $rc) { return $null }
+    return [pscustomobject]@{ L = $rc.L; T = $rc.T; W = $rc.W; Hh = $rc.Hh }
+}
+
+# One capture of the app window, refusing outright if anything is on top of
+# it: a verdict read out of somebody else's pixels is worse than no verdict.
+# -ProbeClass names the caller's [*Win] P/Invoke class whose PidAt answers
+# which process owns a screen point; the 5x5 probe grid must all belong to
+# $ProcId. -Flat saves directly under $OutDir instead of shots/.
+# -MissMessage replaces the degenerate-rect wording, and -OcclusionMessage
+# replaces the occlusion wording (receives $Label, $Px, $Py, $Owner, $ProcId).
+function New-WindowCapture {
+    param(
+        [Parameter(Mandatory)][long]$Hwnd64,
+        [Parameter(Mandatory)][uint32]$ProcId,
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][string]$ProbeClass,
+        [switch]$Flat,
+        [string]$MissMessage = '',
+        [scriptblock]$OcclusionMessage = $null
+    )
+    $rc = Get-WindowCaptureRect $Hwnd64
+    if ($null -eq $rc) {
+        if ($MissMessage) { throw $MissMessage }
+        throw "HARNESS: degenerate window rect for '$Label'"
+    }
+    $probe = [type]$ProbeClass
+    for ($gx = 1; $gx -le 5; $gx++) {
+        for ($gy = 1; $gy -le 5; $gy++) {
+            $px = [int]($rc.L + $rc.W * $gx / 6.0)
+            $py = [int]($rc.T + $rc.Hh * $gy / 6.0)
+            $owner = $probe::PidAt($px, $py)
+            if ($owner -ne $ProcId) {
+                if ($null -ne $OcclusionMessage) {
+                    throw (& $OcclusionMessage $Label $px $py $owner $ProcId)
+                }
+                throw ("HARNESS: at '{0}' the point {1},{2} inside the window belongs to pid {3}, not to the app under test (pid {4})" -f
+                    $Label, $px, $py, $owner, $ProcId)
+            }
+        }
+    }
+    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
+    $g.Dispose()
+    $bmp.Save((Get-WindowCapturePath $Label -Flat:$Flat))
+    return [pscustomobject]@{ Bmp = $bmp; L = $rc.L; T = $rc.T; W = $rc.W; H = $rc.Hh }
+}
+
 function Invoke-Chord {
     param(
         $Session,

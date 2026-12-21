@@ -48,7 +48,7 @@ function Invoke-SeamCommandBounded($Session, [hashtable]$Command, [int]$TimeoutM
 function Wait-Dormant($Session, [int]$Index, [bool]$Want, [int]$TimeoutMs) {
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
     while ([DateTime]::UtcNow -lt $deadline) {
-        $r = Invoke-SeamCommandBounded $Session @{ op = 'surface-dormant'; index = $Index; mode = 'check' } 5000
+        $r = Invoke-SeamCommandBounded $Session @{ op = 'surface-dormant'; index = $Index; mode = 'check' } -TimeoutMs 5000
         if ($r.dormant -eq $Want) { return $true }
         Start-Sleep -Milliseconds 100
     }
@@ -98,7 +98,7 @@ try {
     Start-Sleep -Seconds 1
 
     # --- 1. GO ---------------------------------------------------------
-    $go = Invoke-SeamCommandBounded $session @{ op = 'surface-dormant'; index = 1; mode = 'go' } 5000
+    $go = Invoke-SeamCommandBounded $session @{ op = 'surface-dormant'; index = 1; mode = 'go' } -TimeoutMs 5000
     if (-not $go.sent) { $script:Findings.Add("go: the seam reported the request refused outright (active search?)") }
     if (-not (Wait-Dormant $session 1 $true 10000)) {
         $script:Findings.Add("go: is-dormant never flipped true within 10s -- eligibility refused or the freeze died on the IO thread")
@@ -108,7 +108,7 @@ try {
 
     # A dormant terminal must read as zero pages in the census: the
     # guard (not the walk) is what answers.
-    $mem = Invoke-SeamCommandBounded $session @{ op = 'surface-mem'; index = 1 } 5000
+    $mem = Invoke-SeamCommandBounded $session @{ op = 'surface-mem'; index = 1 } -TimeoutMs 5000
     if ($mem.totalPages -ne 0 -or $mem.activitySerial -ne 0) {
         $script:Findings.Add("census: dormant surface-mem read totalPages=$($mem.totalPages) serial=$($mem.activitySerial); the dormant guard did not answer the census")
     } else {
@@ -132,7 +132,7 @@ try {
     # thread, but the readback below should not have to depend on that.
     [void](Invoke-SeamCommand $session @{ op = 'select'; index = 0 })
     Start-Sleep -Seconds 2
-    [void](Invoke-SeamCommandBounded $session @{ op = 'surface-dormant'; index = 1; mode = 'go' } 5000
+    [void](Invoke-SeamCommandBounded $session @{ op = 'surface-dormant'; index = 1; mode = 'go' } -TimeoutMs 5000
     ) | Out-Null
     Start-Sleep -Seconds 1
     if (-not (Wait-Dormant $session 1 $true 10000)) {
@@ -173,7 +173,7 @@ try {
     # check above left the tab selected.
     [void](Invoke-SeamCommand $session @{ op = 'select'; index = 0 })
     Start-Sleep -Seconds 1
-    [void](Invoke-SeamCommandBounded $session @{ op = 'surface-dormant'; index = 1; mode = 'go' } 5000)
+    [void](Invoke-SeamCommandBounded $session @{ op = 'surface-dormant'; index = 1; mode = 'go' } -TimeoutMs 5000)
     if (-not (Wait-Dormant $session 1 $true 10000)) {
         $script:Findings.Add("quit-dormant setup: the final freeze never landed")
     } else {

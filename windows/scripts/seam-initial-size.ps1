@@ -119,6 +119,7 @@ param(
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
 . (Join-Path $PSScriptRoot 'lib/harness-results.ps1')
+. (Join-Path $PSScriptRoot 'lib/seam-geometry.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -416,165 +417,6 @@ function Read-ModeCon([string]$Path) {
     return [pscustomobject]@{ Rows = $nums[0]; Cols = $nums[1] }
 }
 
-function Read-Size($s, [int]$Index) {
-    $r = Invoke-SeamCommand $s @{ op = 'surface-size'; index = $Index }
-    foreach ($field in 'live', 'scale') {
-        if ($null -eq $r.PSObject.Properties[$field]) { throw "HARNESS: the seam no longer reports '$field'" }
-    }
-    if ($r.live) {
-        foreach ($field in 'spawnCols', 'spawnRows', 'spawnWidthPx', 'spawnHeightPx', 'cols', 'rows', 'widthPx', 'heightPx', 'cellWidthPx', 'cellHeightPx') {
-            if ($null -eq $r.PSObject.Properties[$field]) { throw "HARNESS: the seam no longer reports '$field'" }
-        }
-    }
-    return $r
-}
-
-# A leaf's own viewport, off the cell grid. leaf=-1 reads the active
-# leaf, which after a split is the newborn. "no live surface" is a
-# documented transient (the surface spawns asynchronously; surface-size
-# answers live=false gracefully but screen-text errors on it), so it
-# retries within a short budget rather than failing the scenario
-# outright.
-function Read-Screen($s, [int]$Index, [int]$Leaf) {
-    $deadline = [DateTime]::UtcNow.AddSeconds(5)
-    while ($true) {
-        try {
-            return Invoke-SeamCommand $s @{ op = 'screen-text'; index = $Index; leaf = $Leaf }
-        }
-        catch {
-            if ($_.Exception.Message -notmatch 'no live surface' -or
-                [DateTime]::UtcNow -ge $deadline) {
-                # Self-describing failure: the surface-state readback says
-                # WHICH stuck state the pane is in (never measured, gave
-                # up, or still retrying), so the row's error is the
-                # diagnosis instead of a blind PRODUCT_FAIL.
-                if ($_.Exception.Message -match 'no live surface') {
-                    $st = $null
-                    try { $st = Invoke-SeamCommand $s @{ op = 'surface-state'; index = $Index; leaf = $Leaf } } catch { }
-                    if ($st) {
-                        throw ("{0} [surface-state: live={1} attempted={2} retriesLeft={3} panel={4}x{5}]" -f `
-                            $_.Exception.Message, $st.hasSurface, $st.attempted, $st.retriesLeft, $st.panelW, $st.panelH)
-                    }
-                }
-                throw
-            }
-            Start-Sleep -Milliseconds 250
-        }
-    }
-}
-
-# The pane's settled size: read until two reads a second apart agree, so a
-# layout pass still in flight is not taken for the answer. The budget is
-# the profile kind's settle budget - never a uniform constant.
-function Get-Settled($s, [int]$Index, [int]$BudgetSec = 15) {
-    $prev = $null
-    $r = $null
-    $deadline = (Get-Date).AddSeconds($BudgetSec)
-    while ((Get-Date) -lt $deadline) {
-        $r = Read-Size $s $Index
-        if ($r.live -and $prev -and $prev.live -and $prev.widthPx -eq $r.widthPx -and $prev.heightPx -eq $r.heightPx) { break }
-        $prev = $r
-        Start-Sleep -Milliseconds 1000
-    }
-    if (-not $r.live) { throw "HARNESS: tab $Index never got a live surface inside ${BudgetSec}s" }
-    return $r
-}
-
-function Format-Pane($r) {
-    return "pty $($r.spawnCols)x$($r.spawnRows) ($($r.spawnWidthPx)x$($r.spawnHeightPx) px), pane $($r.cols)x$($r.rows) ($($r.widthPx)x$($r.heightPx) px)"
-}
-
-function Format-Screen([string]$Text) {
-    return ((($Text -split "`n") | Where-Object { $_.TrimEnd() -ne '' } | Select-Object -First 6) -join ' | ')
-}
-
-# The #1159 equality oracle: the pty started at the pane's size. The
-# GRID must match exactly (born at the settled grid is the claim); the
-# PIXEL axes may differ by under one cell each way - a pane created at
-# the window's pre-DWM-settle extent holds a delta the grid cannot see
-# (a 4px height overshoot at a ~21px cell), and the settled pane reports
-# the settled extent, so an exact-pixel equality would fail a healthy
-# launch pane whose creation fired at the first sizing pass.
-function Test-Pane([string]$What, $r) {
-    if ($r.spawnCols -ne $r.cols -or $r.spawnRows -ne $r.rows) {
-        return "${What}: $(Format-Pane $r)"
-    }
-    $cellW = if ($r.cellWidthPx -gt 0) { [double]$r.cellWidthPx } else { 10 }
-    $cellH = if ($r.cellHeightPx -gt 0) { [double]$r.cellHeightPx } else { 20 }
-    if ([math]::Abs([double]$r.spawnWidthPx - [double]$r.widthPx) -ge $cellW -or
-        [math]::Abs([double]$r.spawnHeightPx - [double]$r.heightPx) -ge $cellH) {
-        return "${What}: $(Format-Pane $r)"
-    }
-    return $null
-}
-
-# The longest run of consecutive one-character lines in a screen.
-function Count-OneCharRun([string]$Text) {
-    $run = 0
-    $worst = 0
-    foreach ($line in ($Text -split "`n")) {
-        if ($line.TrimEnd().Length -eq 1) { $run++; if ($run -gt $worst) { $worst = $run } }
-        else { $run = 0 }
-    }
-    return $worst
-}
-
-# The I-3 signature: one-character-per-line wrap while the grid is wider
-# than one column. This is a signature detector, not a wrapping
-# assertion; cols <= 1 is the floor's finding, not this one.
-function Test-OneCharWrap([string]$What, [string]$Text, [int]$Cols) {
-    if ($Cols -le 1) { return $null }
-    $worst = Count-OneCharRun $Text
-    if ($worst -ge $WrapRunLimit) {
-        return "${What}: ${worst} consecutive one-character lines at cols ${Cols}: the one-char-per-line wrap signature (I-3)"
-    }
-    return $null
-}
-
-# The absolute-floor oracle on one pane: settled AND creation size meet
-# the floor, and the screen carries no wrap signature. The creation-side
-# floor applies to every pane however late it is read - a pane BORN
-# degenerate and resized wider afterwards still shows its degenerate
-# spawn size, which is exactly the #1262 shape. The #1159 EQUALITY is
-# UNCONDITIONAL: the pane under test's pty must have started at its
-# settled size, because every pane this function judges directly was read
-# at its own birth. The only exception is spelled out loud below
-# (-PaneWasResizedAfterBirth) for split leaves that a later split in the
-# chain resized after their birth: their creation size stays the
-# historical one, which is correct product behavior. A call site cannot
-# lose the equality by forgetting an argument - omitting the switch IS
-# the check.
-function Test-Newborn([string]$What, $r, [string]$ScreenText, [switch]$PaneWasResizedAfterBirth) {
-    $fails = @()
-    if ([int]$r.cols -lt $MinCols -or [int]$r.rows -lt $MinRows) {
-        $fails += "${What}: settled at $($r.cols)x$($r.rows), floor is ${MinCols}x${MinRows} (I-1)"
-    }
-    if ([int]$r.spawnCols -lt $MinCols -or [int]$r.spawnRows -lt $MinRows) {
-        $fails += "${What}: born at $($r.spawnCols)x$($r.spawnRows), floor is ${MinCols}x${MinRows} (I-1, creation size)"
-    }
-    if (-not $PaneWasResizedAfterBirth -and ($f = Test-Pane $What $r)) { $fails += $f }
-    if ($f = Test-OneCharWrap $What $ScreenText ([int]$r.cols)) { $fails += $f }
-    return $fails
-}
-
-# Wait until the pane's own program output is on screen, in either shape
-# a grid can hold it: the marker as a line (sane grid) or its vertical
-# wrap (the #1262 shape - at least 8 one-char lines means output landed
-# and wrapped). $null when nothing arrived inside the budget.
-function Wait-PaneOutput($s, [int]$Index, [int]$Leaf, [string]$Marker, [int]$Seconds) {
-    $deadline = (Get-Date).AddSeconds($Seconds)
-    while ((Get-Date) -lt $deadline) {
-        $screen = Read-Screen $s $Index $Leaf
-        # Whitespace stripped before the match: a marker wrapped across
-        # lines at the pane's own width (or one char per line in the
-        # degenerate case) is still the marker's bytes on screen.
-        if ((("$($screen.text)" -replace '\s', '') -like "*$Marker*")) { return $screen }
-        if ((Count-OneCharRun $screen.text) -ge 8) { return $screen }
-        Start-Sleep -Milliseconds 250
-    }
-    return $null
-}
-
 # Wait until the pane shows ANY output of its own: for profiles whose
 # program is not one of this harness's staged markers, the marker cannot
 # be named, but "no output at all" is still a finding.
@@ -659,8 +501,8 @@ function Test-Leaf([string]$What, $s, [int]$Index, [int]$Leaf, $Expected, [strin
     # other way round: every pane this harness reads at its own birth
     # keeps the equality, and only a leaf a LATER split resized after its
     # birth carries the opt-out.
-    $fails = if ($Fresh) { @(Test-Newborn $What $size $screen.text) }
-    else { @(Test-Newborn $What $size $screen.text -PaneWasResizedAfterBirth) }
+    $fails = if ($Fresh) { @(Test-Newborn $What $size $screen.text -AllowCellSlack) }
+    else { @(Test-Newborn $What $size $screen.text -PaneWasResizedAfterBirth -AllowCellSlack) }
     $detail = "leaf ${Leaf}: born+settled $($size.cols)x$($size.rows) in $($size.widthPx)x$($size.heightPx) px, wraprun $(Count-OneCharRun $screen.text)"
     if ($null -ne $Expected -and $Geom.CellW -gt 0) {
         $wantCols = [int][math]::Floor(($Expected.W - $Geom.PadX) / $Geom.CellW)
@@ -807,7 +649,7 @@ profile.splitprobe.command = cmd.exe /d /c echo $MarkerSplit & ping -n 120 127.0
             if ($null -eq $screen) {
                 throw "PRODUCT_FAIL: the launch pane never showed its program output; screen: $(Format-Screen (Read-Screen $s 0 -1).text)"
             }
-            $fails = @(Test-Newborn 'launch tab' $launch $screen.text)
+            $fails = @(Test-Newborn 'launch tab' $launch $screen.text -AllowCellSlack)
             if ($daemon) {
                 # The daemon dimension is only honest if recorded: probe
                 # the tier's pane-sessions op, best-effort, so the row
@@ -841,7 +683,7 @@ profile.splitprobe.command = cmd.exe /d /c echo $MarkerSplit & ping -n 120 127.0
             $first = $null
             while ((Get-Date) -lt $deadline -and -not ($first = Read-ModeCon $probe)) { Start-Sleep -Milliseconds 200 }
             $entry.shell = if ($first) { "$($first.Cols)x$($first.Rows)" } else { 'no report' }
-            $fails = @(Test-Newborn 'new tab' $newtab $screen.text)
+            $fails = @(Test-Newborn 'new tab' $newtab $screen.text -AllowCellSlack)
             if ($first) {
                 if ($first.Cols -ne [int]$newtab.cols -or $first.Rows -ne [int]$newtab.rows) {
                     $fails += "new tab: the shell itself reports $($first.Cols)x$($first.Rows), surface-size says $($newtab.cols)x$($newtab.rows)"
@@ -1033,7 +875,7 @@ profile.splitprobe.command = cmd.exe /d /c echo $MarkerSplit & ping -n 120 127.0
                 if ($null -eq $screen) {
                     $fails += "hidden tab $i once shown: its shell's output never reached the screen inside $(Get-Budget cmd WarmReady)s (I-2)"
                 }
-                $fails += @(Test-Newborn "hidden tab $i once shown" $shown $text)
+                $fails += @(Test-Newborn "hidden tab $i once shown" $shown $text -AllowCellSlack)
             }
             if ($fails.Count -gt 0) { throw ('PRODUCT_FAIL: ' + ($fails -join '; ')) }
             "$($entry.hidden -join '; ')"
@@ -1127,7 +969,7 @@ profile.splitprobe.command = cmd.exe /d /c echo $MarkerSplit & ping -n 120 127.0
                     $text = if ($screen) { $screen.text } else { (Read-Screen $s $index -1).text }
                     $hasText = (($text -replace '\s', '').Length -gt 0)
                     $entry.sweep += "$profileId ($kind) -> $(Format-Pane $settled)"
-                    $fails = @(Test-Newborn "profile $profileId new tab" $settled $text)
+                    $fails = @(Test-Newborn "profile $profileId new tab" $settled $text -AllowCellSlack)
                     # No output is a finding for every pane kind: a
                     # profile whose program shows nothing inside its own
                     # kind's cold budget is a blank-with-live-shell pane.
@@ -1148,7 +990,7 @@ profile.splitprobe.command = cmd.exe /d /c echo $MarkerSplit & ping -n 120 127.0
                         $screen = Wait-PaneAnyText $s $index -1 (Get-Budget $kind WarmReady)
                         $text = if ($screen) { $screen.text } else { '' }
                         $entry.sweep += "$profileId ($kind, warm) -> $(Format-Pane $settled)"
-                        $fails = @(Test-Newborn "profile $profileId warm reopen" $settled $text)
+                        $fails = @(Test-Newborn "profile $profileId warm reopen" $settled $text -AllowCellSlack)
                         if (($text -replace '\s', '').Length -eq 0) {
                             $fails += "profile $profileId warm reopen: no output of its own reached the screen inside the ${kind} warm budget ($(Get-Budget $kind WarmReady)s) (I-2)"
                         }

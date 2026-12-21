@@ -209,10 +209,10 @@ try {
     # land late (observed: everything compressed at the revisit render
     # rather than during the quiet window). The memory is shed either
     # way; latency of the shed is a separate knob.
-    [void](Invoke-SeamCommandBounded $session @{ op = 'select'; index = 1 } 20000)
+    [void](Invoke-SeamCommandBounded $session @{ op = 'select'; index = 1 } -TimeoutMs 20000)
     Start-Sleep -Milliseconds 800
-    $final = Invoke-SeamCommandBounded $session @{ op = 'surface-mem'; index = 1 } 20000
-    [void](Invoke-SeamCommandBounded $session @{ op = 'get-state' } 20000)
+    $final = Invoke-SeamCommandBounded $session @{ op = 'surface-mem'; index = 1 } -TimeoutMs 20000
+    [void](Invoke-SeamCommandBounded $session @{ op = 'get-state' } -TimeoutMs 20000)
     Write-Host ("final: pages={0} compressed={1} decommitted={2:N0}MB (census after revisit)" -f `
         $final.totalPages, $final.compressedPages, ($final.decommittedRawBytes / 1MB))
 
@@ -254,10 +254,10 @@ try {
     # revisit still proves the app lived through restore-on-demand.
     $rev = $null
     try {
-        [void](Invoke-SeamCommandBounded $session @{ op = 'select'; index = 1 } 15000)
+        [void](Invoke-SeamCommandBounded $session @{ op = 'select'; index = 1 } -TimeoutMs 15000)
         Start-Sleep -Milliseconds 800
-        $rev = Invoke-SeamCommandBounded $session @{ op = 'surface-mem'; index = 1 } 15000
-        [void](Invoke-SeamCommandBounded $session @{ op = 'get-state' } 15000)
+        $rev = Invoke-SeamCommandBounded $session @{ op = 'surface-mem'; index = 1 } -TimeoutMs 15000
+        [void](Invoke-SeamCommandBounded $session @{ op = 'get-state' } -TimeoutMs 15000)
         Write-Host ("after-revisit: pages={0} compressed={1} (viewport restored on demand)" -f `
             $rev.totalPages, $rev.compressedPages)
     }

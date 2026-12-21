@@ -129,31 +129,6 @@ function ConvertFrom-Hex([string]$Hex) {
              [Convert]::ToInt32($h.Substring(4, 2), 16))
 }
 
-# One capture, sampled twice. A fresh screenshot per glyph would let the
-# window repaint between the two samples, which is how a harness invents an
-# ink difference that never happened.
-function New-WindowCapture([int64]$Hwnd64, [uint32]$ProcId, [string]$Label) {
-    $rc = [SeamWin]::RectOf($Hwnd64)
-    if ($null -eq $rc) { throw "HARVEST_MISS: degenerate window rect" }
-    for ($gx = 1; $gx -le 5; $gx++) {
-        for ($gy = 1; $gy -le 5; $gy++) {
-            $px = [int]($rc.L + $rc.W * $gx / 6.0)
-            $py = [int]($rc.T + $rc.Hh * $gy / 6.0)
-            $owner = [TagInkWin]::PidAt($px, $py)
-            if ($owner -ne $ProcId) {
-                throw ("OCCLUDED: {0},{1} inside the window belongs to pid {2} (class '{3}'), not to the app under test (pid {4}); nothing was measured" -f
-                    $px, $py, $owner, [TagInkWin]::ClassAt($px, $py), $ProcId)
-            }
-        }
-    }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $g.Dispose()
-    $bmp.Save((Join-Path $OutDir "$Label.png"))
-    return [pscustomobject]@{ Bmp = $bmp; L = $rc.L; T = $rc.T; W = $rc.W; H = $rc.Hh }
-}
-
 # A seam rect (physical screen pixels) sampled out of the capture. A rect
 # that does not sit wholly inside the capture is not clamped into one that
 # does: it is a rect nobody can vouch for, and it stops the run.
@@ -217,7 +192,13 @@ try {
     $expect = ConvertFrom-Hex $taggedRect.fg
 
     Start-Sleep -Milliseconds 400
-    $cap = New-WindowCapture $session.Hwnd64 ([uint32]$session.Proc.Id) 'strip'
+    $cap = New-WindowCapture $session.Hwnd64 ([uint32]$session.Proc.Id) 'strip' -ProbeClass 'TagInkWin' -Flat `
+        -MissMessage 'HARVEST_MISS: degenerate window rect' `
+        -OcclusionMessage {
+            param($Label, $Px, $Py, $Owner, $ProcId)
+            "OCCLUDED: {0},{1} inside the window belongs to pid {2} (class '{3}'), not to the app under test (pid {4}); nothing was measured" -f
+                $Px, $Py, $Owner, [TagInkWin]::ClassAt($Px, $Py), $ProcId
+        }
     try {
         $taggedInk = Get-InkAt $cap $taggedRect 'tagged profile icon'
         $plainInk = Get-InkAt $cap $plainRect 'untagged profile icon'
