@@ -625,7 +625,16 @@ $script:functionWriteCommands = @{
     'nal'         = @{ Names = @('Name'); Positions = @(0); Bare = $true }
 }
 
-function Get-DuplicateHelperFindings([string[]]$Files, [string[]]$SharedNames) {
+# A finding names a file by its path under $Root with forward slashes, as both
+# sweeps key it, when it lives there, and by its bare name otherwise (the
+# fixtures in the temp directory).
+function Get-FindingFileName([string]$File, [string]$Root = $PSScriptRoot) {
+    $relative = [System.IO.Path]::GetRelativePath($Root, $File)
+    if ($relative.StartsWith('..') -or [System.IO.Path]::IsPathRooted($relative)) { return [System.IO.Path]::GetFileName($File) }
+    return $relative.Replace('\', '/')
+}
+
+function Get-DuplicateHelperFindings([string[]]$Files, [string[]]$SharedNames, [string]$Root = $PSScriptRoot) {
     $findings = [System.Collections.Generic.List[string]]::new()
     $shared = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($n in $SharedNames) { [void]$shared.Add($n) }
@@ -637,10 +646,10 @@ function Get-DuplicateHelperFindings([string[]]$Files, [string[]]$SharedNames) {
         $tokens = $null; $errors = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
         if ($errors.Count -gt 0) {
-            $findings.Add("$([System.IO.Path]::GetFileName($file)): parse error: $($errors[0].Message)")
+            $findings.Add("$(Get-FindingFileName $file $Root): parse error: $($errors[0].Message)")
             continue
         }
-        $name = [System.IO.Path]::GetFileName($file)
+        $name = Get-FindingFileName $file $Root
         foreach ($fn in @($ast.FindAll({
                     param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]
                 }, $true))) {
@@ -734,7 +743,11 @@ function Get-MissingLibFindings([string]$File, [string]$LibName) {
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($File, [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0) { return @("$([System.IO.Path]::GetFileName($File)): parse error") }
-    $pattern = "(?i)(?:^|[\\/'\s])lib[\\/]" + [regex]::Escape($LibName) + "(?:$|[\\/'\s\)])"
+    # A consumer outside lib/ names it through the folder (lib/<name>); one
+    # that lives beside it names the file alone, possibly double-quoted. Both
+    # spellings are one pattern, and the library itself is not its own
+    # consumer: it never dot-sources its own name at top level.
+    $pattern = "(?i)(?:^|[\\/'`"\s])(?:lib[\\/])?" + [regex]::Escape($LibName) + "(?:$|[\\/'`"\s\)])"
     foreach ($cmd in @($ast.FindAll({
                 param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
                     $n.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot
@@ -763,6 +776,9 @@ function Get-MissingLibFindings([string]$File, [string]$LibName) {
 
 # The scripts a library guard must cover are the ones that actually load it:
 # a top-level dot-source of that exact library, excluding the guard test itself.
+# The sweep is recursive, so a consumer under lib/ is found too, and a script
+# is keyed by its path under the root, forward slashes, as the call-site
+# sweep keys it.
 function Get-LibConsumerFiles {
     param(
         [Parameter(Mandatory)][string]$Root,
@@ -770,10 +786,10 @@ function Get-LibConsumerFiles {
         [string[]]$ExcludeNames = @()
     )
     $hits = [System.Collections.Generic.List[string]]::new()
-    foreach ($f in @(Get-ChildItem -LiteralPath $Root -Filter '*.ps1' -File | Sort-Object Name)) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $Root -Filter '*.ps1' -File -Recurse | Where-Object { $_.Name -ne 'HarnessHelpers.Tests.ps1' } | Sort-Object FullName)) {
         if ($ExcludeNames -contains $f.Name) { continue }
         if (@(Get-MissingLibFindings -File $f.FullName -LibName $LibName).Count -eq 0) {
-            $hits.Add($f.FullName)
+            $hits.Add([System.IO.Path]::GetRelativePath($Root, $f.FullName).Replace('\', '/'))
         }
     }
     return $hits.ToArray()
@@ -864,12 +880,16 @@ foreach ($lib in 'harness-ui.ps1', 'harness-results.ps1', 'seam-geometry.ps1') {
     Assert-True ($expectationDiff.Count -eq 0) ("lib/$lib defines exactly the helpers the export list names: " + $expectationText)
     $members = $script:libraryMembers[$lib]
     $expectedNames = @($members | Sort-Object)
-    $discoveredPaths = @(Get-LibConsumerFiles -Root $PSScriptRoot -LibName $lib -ExcludeNames @('HarnessHelpers.Tests.ps1'))
-    $discoveredNames = @($discoveredPaths | ForEach-Object { [System.IO.Path]::GetFileName($_) } | Sort-Object)
-    $mismatch = @(Compare-Object -ReferenceObject $expectedNames -DifferenceObject $discoveredNames)
+    # Discovered consumers are keyed by their path under the root, as the
+    # unlisted-caller sweep below keys them; the guarded list is by bare name.
+    $discovered = @(Get-LibConsumerFiles -Root $PSScriptRoot -LibName $lib -ExcludeNames @('HarnessHelpers.Tests.ps1'))
+    # The guarded list names scripts by bare name; a consumer found under a
+    # folder is reported by the path discovery keyed it by, so two scripts of
+    # one name in different folders stay apart.
+    $mismatch = @(Compare-Object -ReferenceObject $expectedNames -DifferenceObject @($discovered | Sort-Object))
     $mismatchText = @($mismatch | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ', '
     Assert-True ($mismatch.Count -eq 0) ("guarded scripts for lib/$lib match the consumers that dot-source it: " + $mismatchText)
-    $paths = @((@($members | ForEach-Object { Join-Path $PSScriptRoot $_ }) + $discoveredPaths) | Select-Object -Unique)
+    $paths = @(@($members) + $discovered | Sort-Object -Unique | ForEach-Object { Join-Path $PSScriptRoot $_ })
     $dups = @(Get-DuplicateHelperFindings -Files $paths -SharedNames $exported)
     Assert-True ($dups.Count -eq 0) ("scripts loading $lib define none of its helpers again: " + ($dups -join '; '))
     foreach ($path in $paths) {
@@ -1224,8 +1244,8 @@ try {
     $newConsumerFixture = Join-Path $newConsumerRoot 'new-consumer.ps1'
     [System.IO.File]::WriteAllText($newConsumerFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nfunction Shot { 1 }`n")
     $discoveredFixtures = @(Get-LibConsumerFiles -Root $newConsumerRoot -LibName 'harness-ui.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1'))
-    Assert-True ($discoveredFixtures.Count -eq 1 -and [System.IO.Path]::GetFileName($discoveredFixtures[0]) -eq 'new-consumer.ps1') 'consumer discovery finds a newly added harness that dot-sources the library'
-    $newConsumerFindings = @(Get-DuplicateHelperFindings -Files $discoveredFixtures -SharedNames $script:sharedNames)
+    Assert-True ($discoveredFixtures.Count -eq 1 -and $discoveredFixtures[0] -eq 'new-consumer.ps1') 'consumer discovery finds a newly added harness that dot-sources the library, keyed by its path under the root'
+    $newConsumerFindings = @(Get-DuplicateHelperFindings -Files @($discoveredFixtures | ForEach-Object { Join-Path $newConsumerRoot $_ }) -SharedNames $script:sharedNames)
     Assert-True ($newConsumerFindings.Count -eq 1 -and $newConsumerFindings[0] -like 'new-consumer.ps1:*defines shared helper Shot*') 'full guard catches a planted duplicate in an unlisted new consumer'
     $listMismatch = @(Compare-Object @('clean.ps1') @($discoveredFixtures | ForEach-Object { [System.IO.Path]::GetFileName($_) }))
     Assert-True ($listMismatch.Count -gt 0) 'guarded-list comparison reports a consumer the list does not name'
@@ -1238,19 +1258,40 @@ try {
     $scopedConsumerFixture = Join-Path $scopedConsumerRoot 'scoped-consumer.ps1'
     [System.IO.File]::WriteAllText($scopedConsumerFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nfunction script:Shot { 1 }`n")
     $scopedConsumerPaths = @(Get-LibConsumerFiles -Root $scopedConsumerRoot -LibName 'harness-ui.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1'))
-    $scopedConsumerFindings = @(Get-DuplicateHelperFindings -Files $scopedConsumerPaths -SharedNames $script:sharedNames)
+    $scopedConsumerFindings = @(Get-DuplicateHelperFindings -Files @($scopedConsumerPaths | ForEach-Object { Join-Path $scopedConsumerRoot $_ }) -SharedNames $script:sharedNames)
     Assert-True ($scopedConsumerFindings.Count -eq 1 -and $scopedConsumerFindings[0] -like 'scoped-consumer.ps1:*defines shared helper Shot*') 'full guard catches a scope-qualified duplicate in an unlisted new consumer'
     $providerConsumerFixture = Join-Path $scopedConsumerRoot 'provider-consumer.ps1'
     [System.IO.File]::WriteAllText($providerConsumerFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nSet-Item function:Shot { 1 }`n")
     $providerConsumerPaths = @(Get-LibConsumerFiles -Root $scopedConsumerRoot -LibName 'harness-ui.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1'))
-    $providerConsumerFindings = @(Get-DuplicateHelperFindings -Files $providerConsumerPaths -SharedNames $script:sharedNames)
+    $providerConsumerFindings = @(Get-DuplicateHelperFindings -Files @($providerConsumerPaths | ForEach-Object { Join-Path $scopedConsumerRoot $_ }) -SharedNames $script:sharedNames)
     Assert-True ($providerConsumerFindings.Count -eq 2 -and @($providerConsumerFindings | Where-Object { $_ -like 'scoped-consumer.ps1:*' }).Count -eq 1 -and @($providerConsumerFindings | Where-Object { $_ -like 'provider-consumer.ps1:*Shot*' }).Count -eq 1) 'full guard catches a function-drive write in an unlisted new consumer'
     $readConsumerFixture = Join-Path $scopedConsumerRoot 'read-consumer.ps1'
     [System.IO.File]::WriteAllText($readConsumerFixture, ". (Join-Path `$PSScriptRoot 'lib/harness-ui.ps1')`nInvoke-SeamScenario -Name 'x' -OnFailure `${function:Save-Shot}`n")
     $readConsumerPaths = @(Get-LibConsumerFiles -Root $scopedConsumerRoot -LibName 'harness-ui.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1'))
-    $readConsumerFindings = @(Get-DuplicateHelperFindings -Files $readConsumerPaths -SharedNames $script:sharedNames)
+    $readConsumerFindings = @(Get-DuplicateHelperFindings -Files @($readConsumerPaths | ForEach-Object { Join-Path $scopedConsumerRoot $_ }) -SharedNames $script:sharedNames)
     Assert-True (@($readConsumerFindings | Where-Object { $_ -like 'read-consumer.ps1:*' }).Count -eq 0) 'full guard passes a consumer that only reads the function drive'
     Assert-True (@($readConsumerFindings | Where-Object { $_ -like 'scoped-consumer.ps1:*' -or $_ -like 'provider-consumer.ps1:*' }).Count -eq 2) 'full guard still reports the two planted consumers beside the reading one'
+    # A consumer that lives inside lib/ dot-sources the library by its file
+    # name alone, and discovery must reach it by its relative path: the
+    # spelling a lib/ consumer uses, with a planted duplicate beside it, is
+    # found and reported.
+    $siblingRoot = Join-Path $fixtureRoot 'sibling-consumer/lib'
+    New-Item -ItemType Directory -Force -Path $siblingRoot | Out-Null
+    $siblingConsumerFixture = Join-Path $siblingRoot 'sibling-consumer.ps1'
+    [System.IO.File]::WriteAllText($siblingConsumerFixture, ". `"`$PSScriptRoot/harness-ui.ps1`"`nfunction Shot { 1 }`n")
+    $siblingRootParent = Split-Path -Parent $siblingRoot
+    $siblingPaths = @(Get-LibConsumerFiles -Root $siblingRootParent -LibName 'harness-ui.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1'))
+    $siblingFindings = @(Get-DuplicateHelperFindings -Files @($siblingPaths | ForEach-Object { Join-Path $siblingRootParent $_ }) -SharedNames $script:sharedNames)
+    Assert-True ($siblingPaths.Count -eq 1 -and $siblingPaths[0] -eq 'lib/sibling-consumer.ps1') 'consumer discovery reaches a consumer inside lib/ and keys it by its relative path'
+    Assert-True (@(Get-MissingLibFindings -File $siblingConsumerFixture -LibName 'harness-ui.ps1').Count -eq 0) 'lib guard accepts the sibling spelling a consumer inside lib/ uses'
+    Assert-True ($siblingFindings.Count -eq 1 -and $siblingFindings[0] -like 'sibling-consumer.ps1:*defines shared helper Shot*') 'full guard catches a planted duplicate in a consumer inside lib/'
+    $siblingNestedFixture = Join-Path $siblingRoot 'sibling-nested.ps1'
+    [System.IO.File]::WriteAllText($siblingNestedFixture, "function Never-Called { . `"`$PSScriptRoot/harness-ui.ps1`" }`n")
+    Assert-True (@(Get-MissingLibFindings -File $siblingNestedFixture -LibName 'harness-ui.ps1').Count -eq 1) 'lib guard refuses a sibling-spelled dot-source nested in a function'
+    $siblingPathsAfter = @(Get-LibConsumerFiles -Root $siblingRootParent -LibName 'harness-ui.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1'))
+    Assert-True ($siblingPathsAfter.Count -eq 1 -and $siblingPathsAfter[0] -eq 'lib/sibling-consumer.ps1') 'consumer discovery leaves out a file whose only sibling-spelled dot-source is nested'
+    # The library is not its own consumer: it does not load its own name.
+    Assert-True (@(Get-LibConsumerFiles -Root $PSScriptRoot -LibName 'seam-geometry.ps1' -ExcludeNames @('HarnessHelpers.Tests.ps1')) -notcontains 'lib/seam-geometry.ps1') 'a library is not discovered as a consumer of itself'
     Assert-True (@(Get-ShotPidDesktopScopeFindings -File $goodScopeFixture).Count -eq 0) 'desktop-scope guard accepts -DesktopScope Current'
     Assert-True (@(Get-ShotPidDesktopScopeFindings -File $badScopeFixture).Count -eq 1) 'desktop-scope guard rejects a bare Shot-Pid call'
 }
