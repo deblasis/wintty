@@ -25,49 +25,44 @@ public class TabPinZoneWiringTests
     private static ShellSource Strip() => ShellSource.Load("Tabs.VerticalTabStrip.xaml.cs");
 
     /// <summary>
-    /// The commit classifies the crossing first, pins before it moves,
-    /// and re-reads the row's index in between: SetPinned relocates the
-    /// row, so a Move fired with the pre-pin index would land the row a
-    /// slot off -- or get clamped into the zone it just left, which the
-    /// refused-crossing break then turns into a dropped crossing for the
-    /// rest of the gesture. The arm PINS only: an Unpin classification
-    /// mid-drag rewinds and refuses (the drag wiring fact pins that
-    /// refusal), so the only flag this commit can pass is the literal
-    /// true.
+    /// The tab tick delegates the commit sequence to Core's
+    /// <see cref="TabCrossingCommit"/>, and the vertical strip binds the
+    /// refuse-unpin policy explicitly: a mid-drag Unpin classification is
+    /// stale centers speaking, so the release arm owns the out. The host
+    /// keeps the churn fence around the commit, the boundary repaint
+    /// after a zone commit and the RowElementOf cancel.
     /// </summary>
     [Fact]
-    public void ZoneCrossing_CommitsAsSetPinnedThenMove_WithTheIndexReRead()
+    public void ZoneCrossing_BindsCoreWithTheRefuseUnpinPolicy()
     {
         var commit = Strip().Method("EvaluateDrag");
 
-        var setPinned = commit.Calls("_manager.SetPinned").Single();
-        var move = commit.Calls("_manager.Move").Single();
-        Assert.True(
-            setPinned.Span.Start < move.Span.Start,
-            "the zone crossing must SetPinned before Move: Move clamps into the "
-            + "row's CURRENT zone, so moving first commits nothing");
+        var core = commit.Call("TabCrossingCommit.CommitTabCrossing");
+        Assert.Equal("_manager", core.Arg(0));
+        Assert.Equal("drag.Tab", core.Arg(1));
+        Assert.Equal("drag.Machine", core.Arg(2));
+        Assert.Equal("crossing", core.Arg(3));
+        Assert.Equal(
+            "TabCrossingCommit.PinPolicy.RefuseUnpin", core.Arg(4));
 
-        // The relocation changed where the row sits; the placement has to
-        // start from where it actually ended up.
-        Assert.True(
-            commit.Calls("_manager.IndexOf").Any(
-                call => call.Span.Start > setPinned.Span.Start
-                        && call.Span.End < move.Span.Start),
-            "the row's index must be re-read between SetPinned and Move");
+        // The commit sequence lives in Core: no host-side classify,
+        // SetPinned or Move.
+        Assert.Empty(commit.Calls("TabPinBoundary.Classify"));
+        Assert.Empty(commit.Calls("_manager.SetPinned"));
+        Assert.Empty(commit.Calls("_manager.Move"));
 
-        // The arm pins, literally. An argument that still names a computed
-        // pin boolean would mean the gate widened back to "any zone
-        // change" -- the shape that obeyed a mid-drag Unpin off stale
-        // centers. The gate text itself is the drag wiring fact's pin.
-        Assert.Equal("true", setPinned.Arg(1));
+        // The churn fence wraps the commit so the manager's Remove+Add
+        // churn cannot cancel the drag out of OnTabsCollectionChanged.
+        var churn = commit.AssignsTo("_commitChurn").ToList();
+        Assert.Equal(2, churn.Count);
+        Assert.Equal("true", churn.Single(a => a.SpanStart < core.SpanStart).Right.ToString());
+        Assert.Equal("false", churn.Single(a => a.SpanStart > core.SpanStart).Right.ToString());
 
         // The zone commit repaints the boundary in the same tick: the
         // stroke is the gesture's aiming feedback and it just moved.
-        // Painting it through UpdateSelectionRow or UpdateRowSeparators
-        // alike, the pass has to follow the Move.
         var repaint = commit.Calls("UpdateRowSeparators").Single();
         Assert.True(
-            repaint.Span.Start > move.Span.Start,
+            repaint.Span.Start > core.SpanStart,
             "the boundary must be repainted after the zone commit lands");
     }
 
@@ -85,17 +80,27 @@ public class TabPinZoneWiringTests
     [Fact]
     public void ARefusedCrossing_BreaksTheCommitLoop()
     {
-        var refuse = Strip().Method("EvaluateDrag").DescendantNodes()
-            .OfType<IfStatementSyntax>()
-            .Single(i => i.Condition.ToString() == "actual != managerTo || actualSlot < 0");
-
-        Assert.True(
-            refuse.Statement.DescendantNodesAndSelf().OfType<BreakStatementSyntax>().Any(),
-            "the refused crossing must break out of the commit loop");
-        Assert.True(
-            !refuse.Statement.DescendantNodesAndSelf().OfType<ContinueStatementSyntax>().Any(),
-            "a refused crossing that continues re-fires itself forever: Evaluate "
-            + "is pure per tick, so nothing will have changed by the next pass");
+        var loop = Strip().Method("EvaluateDrag")
+            .DescendantNodes().OfType<WhileStatementSyntax>().Single();
+        Assert.Contains(
+            "if (result.Outcome == TabCrossingCommit.Outcome.Unmapped)",
+            loop.Statement.ToString(), StringComparison.Ordinal);
+        foreach (var outcome in new[]
+                 {
+                     "result.Outcome == TabCrossingCommit.Outcome.Unmapped",
+                     "result.Outcome == TabCrossingCommit.Outcome.Refused",
+                 })
+        {
+            var branch = loop.Statement.DescendantNodes().OfType<IfStatementSyntax>()
+                .Single(i => i.Condition.ToString() == outcome);
+            Assert.True(
+                branch.Statement.DescendantNodesAndSelf().OfType<BreakStatementSyntax>().Any(),
+                $"the {outcome} crossing must break out of the commit loop");
+            Assert.True(
+                !branch.Statement.DescendantNodesAndSelf().OfType<ContinueStatementSyntax>().Any(),
+                "a refused crossing that continues re-fires itself forever: Evaluate "
+                + "is pure per tick, so nothing will have changed by the next pass");
+        }
     }
 
     /// <summary>

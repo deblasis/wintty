@@ -245,11 +245,11 @@ public class TabHorizontalMotionWiringTests
     {
         var host = Host();
         var commit = host.Method("CommitTabCrossing");
-        var move = commit.Call("_manager.Move");
+        var core = commit.Call("TabCrossingCommit.CommitTabCrossing");
         var rebind = commit.Call("RebindLift");
         Assert.True(
-            move.SpanStart < rebind.SpanStart,
-            "the rebind must follow the move: it re-asserts the lift on the "
+            core.SpanStart < rebind.SpanStart,
+            "the rebind must follow the commit: it re-asserts the lift on the "
             + "element the churn just re-slotted, so it cannot run first.");
 
         var rebindBody = host.Method("RebindLift");
@@ -450,95 +450,50 @@ public class TabHorizontalMotionWiringTests
     }
 
     [Fact]
-    public void A_tab_crossing_classifies_the_pin_boundary_before_the_move()
+    public void A_tab_crossing_binds_core_with_the_allow_unpin_policy()
     {
         var commit = Host().Method("CommitTabCrossing");
 
-        var classify = commit.Call("TabPinBoundary.Classify");
-        Assert.True(
-            classify.Arg(0) == "drag.Tab!.IsPinned"
-                && classify.Arg(1) == "_manager.PinCount"
-                && classify.Arg(2) == "_manager.Tabs.Count"
-                && classify.Arg(3) == "managerTo",
-            "the boundary must be classified from the machine's manager target");
-        var setPinned = commit.Call("_manager.SetPinned");
-        var move = commit.Call("_manager.Move");
-        Assert.True(
-            classify.SpanStart < setPinned.SpanStart && setPinned.SpanStart < move.SpanStart,
-            "pin before moving: Move clamps into the row's current zone");
+        var core = commit.Call("TabCrossingCommit.CommitTabCrossing");
+        Assert.Equal("_manager", core.Arg(0));
+        Assert.Equal("drag.Tab!", core.Arg(1));
+        Assert.Equal("drag.Machine", core.Arg(2));
+        Assert.Equal("crossing", core.Arg(3));
+        Assert.Equal(
+            "TabCrossingCommit.PinPolicy.AllowUnpin", core.Arg(4));
 
-        var nowIndexCall = commit.Calls("TabStripProjection.DragSlots")
-            .Single(c => c.SpanStart > move.Span.End);
-        var actual = commit.DescendantNodes().OfType<VariableDeclaratorSyntax>()
-            .Single(v => v.Identifier.ValueText == "actual");
-        Assert.Equal("_manager.IndexOf(drag.Tab)", actual.Initializer!.Value.ToString());
-        var actualSlot = commit.DescendantNodes().OfType<VariableDeclaratorSyntax>()
-            .Single(v => v.Identifier.ValueText == "actualSlot");
-        var slotCall = actualSlot.Initializer!.Value.AssertCallTo("nowIndex.IndexOf");
-        Assert.Equal("actual", slotCall.Arg(0));
-        Assert.True(
-            actual.SpanStart > nowIndexCall.SpanStart,
-            "the truth is read back after the move, from the fresh pairing");
-        Assert.Equal("nowIndex.IndexOf(actual)", actualSlot.Initializer!.Value.ToString());
-
-        var vanish = commit.DescendantNodes().OfType<IfStatementSyntax>()
-            .Single(i => i.Condition.ToString() == "actualSlot < 0");
+        // The commit sequence itself lives in Core now; the host keeps
+        // only the trace, the rebind and the cancel on a closed subject.
+        Assert.Empty(commit.Calls("TabPinBoundary.Classify"));
+        Assert.Empty(commit.Calls("_manager.SetPinned"));
+        Assert.Empty(commit.Calls("_manager.Move"));
         Assert.Contains(
-            vanish.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>(),
+            commit.DescendantNodes().OfType<InvocationExpressionSyntax>(),
             c => c.CalleeText() == "CancelHorizontalDrag" && c.Arg(0) == "\"closed\"");
-        Assert.NotEmpty(vanish.Statement.DescendantNodesAndSelf()
-            .OfType<ReturnStatementSyntax>());
-
-        var clamp = commit.DescendantNodes().OfType<IfStatementSyntax>()
-            .Single(i => i.Condition.ToString() == "actual != managerTo");
-        Assert.Contains(
-            clamp.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>(),
-            c => c.CalleeText() == "drag.Machine.UpdateIndex" && c.Arg(0) == "actualSlot");
-        Assert.True(
-            clamp.SpanStart > actualSlot.SpanStart,
-            "the read-back must follow the move and drives the refusal");
+        Assert.Single(commit.Calls("RebindLift"));
     }
 
     [Fact]
-    public void A_chip_crossing_maps_through_the_unit_formulas_and_reads_the_truth_back()
+    public void A_chip_crossing_binds_core_and_keeps_only_the_lift_and_cancel()
     {
         var commit = Host().Method("CommitGroupCrossing");
 
-        var down = commit.DescendantNodes().OfType<InvocationExpressionSyntax>()
-            .Single(c => c.CalleeText() == "TabGroupDragUnits.TargetAfter");
-        Assert.Equal("(units, units[dragged], pivot)", down.ArgumentList.ToString());
-        var up = commit.Call("TabGroupDragUnits.TargetBefore");
-        Assert.Equal("(units, pivot)", up.ArgumentList.ToString());
-        var direction = commit.DescendantNodes().OfType<VariableDeclaratorSyntax>()
-            .Single(v => v.Identifier.ValueText == "down");
-        Assert.Equal("pivot > dragged", direction.Initializer!.Value.ToString());
-        var chosen = commit.DescendantNodes().OfType<ConditionalExpressionSyntax>()
-            .Single(c => c.Condition.ToString() == "down");
-        Assert.Contains("TargetAfter(units, units[dragged], pivot)",
-            chosen.WhenTrue.ToString(), StringComparison.Ordinal);
-        Assert.Contains("TargetBefore(units, pivot)",
-            chosen.WhenFalse.ToString(), StringComparison.Ordinal);
+        var core = commit.Call("TabCrossingCommit.CommitGroupCrossing");
+        Assert.Equal("_manager", core.Arg(0));
+        Assert.Equal("group", core.Arg(1));
+        Assert.Equal("drag.Machine", core.Arg(2));
+        Assert.Equal("crossing", core.Arg(3));
 
-        var groupCommit = commit.Call("_manager.MoveGroup");
-        var nowUnits = commit.DescendantNodes().OfType<VariableDeclaratorSyntax>()
-            .Single(v => v.Identifier.ValueText == "nowUnits");
-        Assert.True(nowUnits.SpanStart > groupCommit.Span.End,
-            "the truth is read back from a fresh unit build after MoveGroup");
-
-        var groupVanish = commit.DescendantNodes().OfType<IfStatementSyntax>()
-            .Single(i => i.Condition.ToString() == "now < 0");
-        Assert.Contains(
-            groupVanish.Statement.DescendantNodes().OfType<InvocationExpressionSyntax>(),
-            c => c.CalleeText() == "CancelHorizontalDrag" && c.Arg(0) == "\"closed\"");
-
-        var readBack = commit.DescendantNodes().OfType<IfStatementSyntax>()
-            .Single(i => i.Condition.ToString() == "nowUnits[now].First != target");
-        Assert.True(
-            readBack.SpanStart > groupCommit.Span.End && readBack.Statement
-                .DescendantNodes().OfType<InvocationExpressionSyntax>()
-                .Any(c => c.CalleeText() == "drag.Machine.UpdateIndex" && c.Arg(0) == "now"),
-            "a clamped run rewinds to its actual unit and refuses the tick");
+        // The unit formulas, MoveGroup and the read-back live in Core.
+        Assert.Empty(commit.Calls("_manager.MoveGroup"));
+        Assert.Empty(commit.Calls("TabGroupDragUnits.Build"));
         Assert.Empty(commit.Calls("_manager.Move"));
+        Assert.True(
+            core.SpanStart < commit.Call("RebindLift").SpanStart,
+            "the lift rebind follows the commit that churned the chip");
+        Assert.Contains(
+            commit.DescendantNodes().OfType<InvocationExpressionSyntax>(),
+            c => c.CalleeText() == "CancelHorizontalDrag" && c.Arg(0) == "\"closed\"");
     }
 
     [Fact]

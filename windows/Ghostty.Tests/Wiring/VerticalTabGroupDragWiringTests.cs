@@ -94,21 +94,16 @@ public class VerticalTabGroupDragWiringTests
     }
 
     /// <summary>
-    /// The run tick is the tab tick's skeleton with a different commit:
-    /// MoveGroup, fenced by the commit churn (the churn's Remove+Add is
-    /// what would otherwise cancel the drag mid-commit), with the truth
-    /// read back afterwards -- a clamp that swallowed the placement must
-    /// break, not continue into a re-fired identical crossing. The unit
-    /// formulas are the ONLY crossing-to-index mapping, and the ternary's
-    /// polarity is the pin for 3a's review nit: TargetAfter and
-    /// TargetBefore are one transposition apart, a call site that picks
-    /// the wrong direction compiles to a plausible wrong head slot, and
-    /// no clamp corrects a target that is merely plausible. No pin work
-    /// and no ghost: groups cannot be pinned, so there is nothing to
-    /// promise and nothing to honour at release.
+    /// The run tick delegates the crossing commit to Core's
+    /// <see cref="TabCrossingCommit"/>, fenced by the commit churn (the
+    /// churn's Remove+Add is what would otherwise cancel the drag
+    /// mid-commit), and measures its landing anchor inside the pre-commit
+    /// plan callback while the layout is still arranged. The host keeps
+    /// no unit formula, no MoveGroup and no pin or ghost work: groups
+    /// cannot be pinned, and the read-back refusal lives in Core.
     /// </summary>
     [Fact]
-    public void TheRunDrag_TicksThroughMoveGroup_WithTheFormulasAsTheOnlyMapping()
+    public void TheRunDrag_BindsTheCoreCommit_WithTheChurnFenceAndNoPinOrGhostWork()
     {
         var evaluate = Strip().Method("EvaluateDrag");
 
@@ -128,12 +123,25 @@ public class VerticalTabGroupDragWiringTests
 
         var run = Strip().Method("EvaluateRunDrag");
 
-        // MoveGroup is the commit -- and nothing else is: Move (a row at
-        // a time) would split the run across the crossing, and the pin
-        // grammar has no business in a path that cannot reach the zone.
-        Assert.Single(run.Calls("_manager.MoveGroup"));
+        var core = run.Call("TabCrossingCommit.CommitGroupCrossing");
+        Assert.Equal("_manager", core.Arg(0));
+        Assert.Equal("group", core.Arg(1));
+        Assert.Equal("drag.Machine", core.Arg(2));
+        Assert.Equal("crossing", core.Arg(3));
+        var plan = core.Arg(4);
+        Assert.Contains("RunLandingCenter", plan, StringComparison.Ordinal);
+        Assert.Contains("plan.Units", plan, StringComparison.Ordinal);
+        Assert.Contains("plan.Pivot", plan, StringComparison.Ordinal);
+        Assert.Contains("plan.Down", plan, StringComparison.Ordinal);
+
+        // The unit formulas, MoveGroup and the read-back live in Core:
+        // the host keeps no row move, pin op or formula here.
+        Assert.Empty(run.Calls("_manager.MoveGroup"));
         Assert.Empty(run.Calls("_manager.Move"));
         Assert.Empty(run.Calls("_manager.SetPinned"));
+        Assert.Empty(run.Calls("TabGroupDragUnits.TargetAfter"));
+        Assert.Empty(run.Calls("TabGroupDragUnits.TargetBefore"));
+
         Assert.Empty(run.DescendantNodes().OfType<IdentifierNameSyntax>()
             .Where(id => id.Identifier.ValueText == "_pinPreview"));
 
@@ -146,48 +154,40 @@ public class VerticalTabGroupDragWiringTests
         // The churn fence wraps the commit: true before, false in the
         // finally, so a mid-commit close cannot cancel the drag out of
         // RemoveItem.
-        var move = run.Calls("_manager.MoveGroup").Single();
         var churn = run.AssignsTo("_commitChurn").ToList();
         Assert.Equal(2, churn.Count);
-        Assert.Equal("true", churn.Single(a => a.Span.Start < move.Span.Start).Right.ToString());
-        Assert.Equal("false", churn.Single(a => a.Span.Start > move.Span.Start).Right.ToString());
+        Assert.Equal("true", churn.Single(a => a.Span.Start < core.SpanStart).Right.ToString());
+        Assert.Equal("false", churn.Single(a => a.Span.Start > core.SpanStart).Right.ToString());
 
-        // The mapping, pinned at the call site (3a nit 2): down crosses
-        // through TargetAfter fed the DRAGGED unit and the pivot, up
-        // through TargetBefore fed the pivot -- swapped arms or swapped
-        // arguments are plausible wrong head slots.
-        var ternary = run.DescendantNodes().OfType<ConditionalExpressionSyntax>()
-            .Single(c => c.Condition.ToString() == "down");
-        var after = ternary.WhenTrue.DescendantNodesAndSelf()
-            .OfType<InvocationExpressionSyntax>()
-            .Single(i => i.CalleeText() == "TabGroupDragUnits.TargetAfter");
-        Assert.Equal("units[dragged]", after.Arg(1));
-        Assert.Equal("pivot", after.Arg(2));
-        var before = ternary.WhenFalse.DescendantNodesAndSelf()
-            .OfType<InvocationExpressionSyntax>()
-            .Single(i => i.CalleeText() == "TabGroupDragUnits.TargetBefore");
-        Assert.Equal("pivot", before.Arg(1));
+        // The landing estimate is measured pre-commit and feeds the
+        // follow rebind after the commit inside the loop.
+        var rebind = run.Calls("RebindFollow").Single();
+        Assert.Equal("landing", rebind.Arg(1));
+        var loop = run.DescendantNodes().OfType<WhileStatementSyntax>().Single();
+        Assert.Contains(loop.Statement.DescendantNodesAndSelf()
+                .OfType<InvocationExpressionSyntax>(),
+            c => c.CalleeText() == "TabCrossingCommit.CommitGroupCrossing");
+        Assert.True(
+            core.SpanStart < rebind.SpanStart
+            && rebind.SpanStart > loop.SpanStart && rebind.Span.End < loop.Span.End,
+            "the rebind follows the Core commit inside the tick loop");
 
-        // The flag is the direction choice the whole mapping rides, so
-        // the declaration's initializer is pinned like the churn fence's
-        // assignments: inverted, the strip commits TargetBefore on
-        // downward crossings while the ternary above still reads true.
-        var down = run.DescendantNodes().OfType<LocalDeclarationStatementSyntax>()
-            .Single(l => l.Declaration.Variables
-                .Any(v => v.Identifier.ValueText == "down"));
-        Assert.Equal("crossing.To > crossing.From",
-            down.Declaration.Variables.Single().Initializer!.Value.ToString());
-
-        // The read-back: the landed unit's First must equal the target,
-        // and a miss breaks the loop -- a continue would re-fire the
-        // identical refused crossing forever, because Evaluate is pure
-        // per tick.
-        var refused = run.DescendantNodes().OfType<IfStatementSyntax>()
-            .Single(i => i.Condition.ToString() == "now < 0 || nowUnits[now].First != target");
-        Assert.NotEmpty(refused.Statement.DescendantNodesAndSelf()
-            .OfType<BreakStatementSyntax>());
-        Assert.Empty(refused.Statement.DescendantNodesAndSelf()
-            .OfType<ContinueStatementSyntax>());
+        // The read-back refusal and unmapped refusal break the loop -- a
+        // continue re-fires the identical refused crossing forever,
+        // because Evaluate is pure per tick.
+        foreach (var outcome in new[]
+                 {
+                     "result.Outcome == TabCrossingCommit.Outcome.Unmapped",
+                     "result.Outcome == TabCrossingCommit.Outcome.Refused",
+                 })
+        {
+            var branch = loop.Statement.DescendantNodes().OfType<IfStatementSyntax>()
+                .Single(i => i.Condition.ToString() == outcome);
+            Assert.NotEmpty(branch.Statement.DescendantNodesAndSelf()
+                .OfType<BreakStatementSyntax>());
+            Assert.Empty(branch.Statement.DescendantNodesAndSelf()
+                .OfType<ContinueStatementSyntax>());
+        }
     }
 
     /// <summary>
@@ -613,22 +613,17 @@ public class VerticalTabGroupDragWiringTests
             .Single(v => v.Identifier.ValueText == "shelfBottom");
         Assert.Equal("ShelfBottomY()", bound.Initializer!.Value.ToString());
 
-        // The mid-drag crossing arm PINS only: the gate is the Pin
-        // classification, and the Unpin classification hangs off it as an
-        // else that rewinds the machine to the row's still-true slot and
-        // refuses the crossing. Release classification owns the out, so
-        // no unpin may fire mid-drag.
+        // The mid-drag crossing commit is Core's with the vertical strip's
+        // explicit RefuseUnpin policy: the tick never unpins, so release
+        // classification owns the out and no unpin may fire mid-drag.
+        // Core's refusal behaviour is executed in TabCrossingCommitTests;
+        // here the host binding is pinned.
         var evaluated = Strip().Method("EvaluateDrag");
-        var crossingGate = evaluated.DescendantNodes().OfType<IfStatementSyntax>()
-            .Single(i => i.Condition.ToString() == "zone.Op == TabPinZoneOp.Pin");
-        var refuse = Assert.IsType<IfStatementSyntax>(crossingGate.Else!.Statement);
-        Assert.Equal("zone.Op == TabPinZoneOp.Unpin", refuse.Condition.ToString());
-        Assert.Contains(refuse.Statement.DescendantNodes().OfType<BreakStatementSyntax>().ToList(),
-            b => true);
-        Assert.Contains("drag.Machine.UpdateIndex(crossing.From);",
-            refuse.Statement.ToFullString(), StringComparison.Ordinal);
-        Assert.DoesNotContain("SetPinned(drag.Tab, false)", crossingGate.ToFullString(),
-            StringComparison.Ordinal);
+        var core = evaluated.Call("TabCrossingCommit.CommitTabCrossing");
+        Assert.Equal("TabCrossingCommit.PinPolicy.RefuseUnpin", core.Arg(4));
+        Assert.Empty(evaluated.Calls("_manager.SetPinned"));
+        Assert.DoesNotContain("SetPinned(drag.Tab, false)",
+            evaluated.ToFullString(), StringComparison.Ordinal);
     }
 
     // --- The churn crash's named root (dump 2026-08-31, artifacts) ------
