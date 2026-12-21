@@ -3123,131 +3123,73 @@ internal sealed partial class TabHost : UserControl, ITabHost, ITabStripSyncHost
             : CommitTabCrossing(drag, crossing);
 
     /// <summary>
-    /// A plain tab's crossing: the machine's row slot translated through
-    /// the projection, the pin boundary classified FIRST -- a crossing
-    /// over the prefix is a zone change Move alone would clamp away, so
-    /// SetPinned relocates the row to the boundary and the Move then
-    /// places it at the crossing's slot in the new zone -- and the truth
-    /// read back, because Move clamps at the boundary and no-ops on
-    /// collapse. A crossing that did not land rewinds the machine to the
-    /// slot the strip actually shows the row in and refuses the tick.
+    /// A plain tab's crossing: the commit sequence is Core's
+    /// <see cref="TabCrossingCommit"/>; the horizontal strip allows the
+    /// boundary to flip in both directions mid-drag (its release has no
+    /// pin-out arm). The host keeps only the trace, the lift rebind and
+    /// the cancel.
     /// </summary>
     private bool CommitTabCrossing(HorizontalDragSession drag, TabDragCrossing crossing)
     {
-        var (rows, managerIndex) = TabStripProjection.DragSlots(_manager);
-        if (crossing.To < 0 || crossing.To >= managerIndex.Count)
+        var result = TabCrossingCommit.CommitTabCrossing(
+            _manager, drag.Tab!, drag.Machine, crossing,
+            TabCrossingCommit.PinPolicy.AllowUnpin);
+        if (result.PinChanged)
+            TabDragTrace.Line(
+                $"DRAG {(result.ZoneOp == TabPinZoneOp.Pin ? "pin" : "unpin")} {crossing.From}->{crossing.To}");
+        if (result.Outcome != TabCrossingCommit.Outcome.Unmapped
+            && result.FromManager >= 0 && result.ToManager >= 0)
         {
-            drag.Machine.UpdateIndex(crossing.From);
-            return false;
+            TabDragTrace.Line($"DRAG commit {crossing.From}->{crossing.To}");
+            TabDragTrace.Line($"COMMIT move old={result.FromManager} new={result.ToManager}");
         }
-        var managerTo = managerIndex[crossing.To];
-        var from = _manager.IndexOf(drag.Tab!);
-        var zone = TabPinBoundary.Classify(
-            drag.Tab!.IsPinned, _manager.PinCount, _manager.Tabs.Count, managerTo);
-        if (zone.Op != TabPinZoneOp.None)
+        switch (result.Outcome)
         {
-            bool pin = zone.Op == TabPinZoneOp.Pin;
-            // Groups cannot be pinned: a grouped row crossing the
-            // boundary leaves its run, the manager's own SetPinned
-            // contract. The commit speaks the truth the projection will
-            // render, never a tab dragged through the boundary still
-            // pretending to belong to a run.
-            _manager.SetPinned(drag.Tab, pin);
-            TabDragTrace.Line($"DRAG {(pin ? "pin" : "unpin")} {crossing.From}->{crossing.To}");
-            from = _manager.IndexOf(drag.Tab);
-            if (from < 0) { CancelHorizontalDrag("closed"); return false; }
+            case TabCrossingCommit.Outcome.Closed:
+                CancelHorizontalDrag("closed");
+                return false;
+            case TabCrossingCommit.Outcome.Unmapped:
+                return false;
+            case TabCrossingCommit.Outcome.Refused:
+                TabDragTrace.Line($"DRAG refused {crossing.From}->{crossing.To}");
+                return false;
+            default:
+                RebindLift(drag.Item);
+                return true;
         }
-        TabDragTrace.Line($"DRAG commit {crossing.From}->{crossing.To}");
-        TabDragTrace.Line($"COMMIT move old={from} new={managerTo}");
-        _manager.Move(from, managerTo);
-
-        // Read the truth back: the pairing is re-walked post-commit, the
-        // move having displaced other rows.
-        var (_, nowIndex) = TabStripProjection.DragSlots(_manager);
-        var actual = _manager.IndexOf(drag.Tab);
-        var actualSlot = nowIndex.IndexOf(actual);
-        if (actualSlot < 0)
-        {
-            // The row left the pairing mid-drag -- a chord-collapse of
-            // its run, say. The drag's subject is gone; committing
-            // further crossings for a row the strip does not show would
-            // zombie the gesture on.
-            CancelHorizontalDrag("closed");
-            return false;
-        }
-        if (actual != managerTo)
-        {
-            // Clamped, not vanished: rewind to the slot the strip
-            // actually shows and refuse the tick.
-            drag.Machine.UpdateIndex(actualSlot);
-            TabDragTrace.Line($"DRAG refused {crossing.From}->{crossing.To}");
-            return false;
-        }
-        drag.Machine.UpdateIndex(actualSlot);
-        RebindLift(drag.Item);
-        return true;
     }
 
     /// <summary>
-    /// A chip's crossing in unit space: the crossing's pivot run maps
-    /// through the unit formulas -- the only crossing-to-index mapping
-    /// this commit accepts, because a run landed by slot arithmetic
-    /// would split the pivot run across its own head. MoveGroup clamps,
-    /// so the truth is read back against a fresh unit build: a crossing
-    /// that did not land rewinds the machine to the run's actual unit
-    /// and refuses the tick. The group stays collapsed through the drag
-    /// -- MoveGroup relocates a run and touches no collapse bit -- which
-    /// is the contract: a chip drag is a relocation, never an
-    /// expansion.
+    /// A chip's crossing in unit space: Core's
+    /// <see cref="TabCrossingCommit.CommitGroupCrossing"/> maps the pivot
+    /// through the unit formulas and reads the truth back. The host keeps
+    /// only the trace, the lift rebind and the cancel.
     /// </summary>
     private bool CommitGroupCrossing(
         HorizontalDragSession drag, TabGroup group, TabDragCrossing crossing)
     {
-        var units = TabGroupDragUnits.Build(_manager);
-        var dragged = -1;
-        for (var i = 0; i < units.Count; i++)
+        var result = TabCrossingCommit.CommitGroupCrossing(
+            _manager, group, drag.Machine, crossing);
+        if (result.Outcome != TabCrossingCommit.Outcome.Unmapped
+            && result.Target >= 0)
         {
-            if (ReferenceEquals(units[i].Group, group)) { dragged = i; break; }
+            TabDragTrace.Line($"DRAG commit {crossing.From}->{crossing.To}");
+            TabDragTrace.Line($"COMMIT movegroup target={result.Target}");
         }
-        var pivot = crossing.To;
-        if (dragged < 0 || pivot < 0 || pivot >= units.Count || pivot == dragged)
+        switch (result.Outcome)
         {
-            drag.Machine.UpdateIndex(crossing.From);
-            return false;
+            case TabCrossingCommit.Outcome.Closed:
+                CancelHorizontalDrag("closed");
+                return false;
+            case TabCrossingCommit.Outcome.Unmapped:
+                return false;
+            case TabCrossingCommit.Outcome.Refused:
+                TabDragTrace.Line($"DRAG refused {crossing.From}->{crossing.To}");
+                return false;
+            default:
+                RebindLift(drag.Item);
+                return true;
         }
-        bool down = pivot > dragged;
-        var target = down
-            ? TabGroupDragUnits.TargetAfter(units, units[dragged], pivot)
-            : TabGroupDragUnits.TargetBefore(units, pivot);
-        TabDragTrace.Line($"DRAG commit {crossing.From}->{crossing.To}");
-        TabDragTrace.Line($"COMMIT movegroup target={target}");
-        _manager.MoveGroup(group, target);
-
-        var nowUnits = TabGroupDragUnits.Build(_manager);
-        var now = -1;
-        for (var i = 0; i < nowUnits.Count; i++)
-        {
-            if (ReferenceEquals(nowUnits[i].Group, group)) { now = i; break; }
-        }
-        if (now < 0)
-        {
-            // The run left the unit space mid-drag -- dissolved or
-            // regrouped by another actor. Same zombie rule as the tab
-            // path: the subject is gone, so the gesture ends.
-            CancelHorizontalDrag("closed");
-            return false;
-        }
-        if (nowUnits[now].First != target)
-        {
-            // Clamped, not vanished: rewind to the run's actual unit and
-            // refuse the tick.
-            drag.Machine.UpdateIndex(now);
-            TabDragTrace.Line($"DRAG refused {crossing.From}->{crossing.To}");
-            return false;
-        }
-        drag.Machine.UpdateIndex(now);
-        RebindLift(drag.Item);
-        return true;
     }
 
     /// <summary>

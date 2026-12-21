@@ -129,12 +129,11 @@ public class TabPinFlightWiringTests
 
     /// <summary>
     /// The asymmetry, pinned on both landing shapes. The hysteresis
-    /// commit IS motion: SetPinned, Move, RebindFollow -- the follow
-    /// expression carries the row through the churn, so the row never
-    /// detaches and a flight would paint a second copy of something
-    /// that never went anywhere. The release shape is the only caller.
-    /// Letting the tick loop fly too would stack a ghost on top of the
-    /// very re-anchor that already explains the movement.
+    /// commit IS motion: Core's commit churns the row (SetPinned, Move)
+    /// and the tick rebinds the follow on the fresh element, which is
+    /// what the user watches instead of a flight. The release shape is
+    /// the only caller. Letting the tick loop fly too would stack a ghost
+    /// on top of the very re-anchor that already explains the movement.
     /// </summary>
     [Fact]
     public void TheHysteresisCommit_IsItsOwnMotion_AndNeverFlights()
@@ -142,16 +141,21 @@ public class TabPinFlightWiringTests
         var strip = Strip();
         var evaluate = strip.Method("EvaluateDrag");
 
-        // The churn path's own motion: the pin branch rebinds the follow
-        // on the fresh element, which is what the user watches instead
-        // of a flight.
-        Assert.NotEmpty(evaluate.Calls("_manager.SetPinned"));
-        Assert.NotEmpty(evaluate.Calls("_manager.Move"));
-        var rebind = evaluate.Calls("RebindFollow").Single();
+        // The churn path's own motion: Core commits the crossing and the
+        // tick rebinds the follow on the fresh element.
+        var core = evaluate.Call("TabCrossingCommit.CommitTabCrossing");
+        var rebinds = evaluate.Calls("RebindFollow");
+        Assert.True(
+            rebinds.Count == 1,
+            $"the hysteresis commit must rebind the follow once, found {rebinds.Count} RebindFollow calls");
+        var rebind = rebinds[0];
+        Assert.True(
+            core.SpanStart < rebind.SpanStart,
+            "the follow rebind must follow the commit that churned the row");
         var loop = rebind.Ancestors().OfType<WhileStatementSyntax>().First();
         Assert.Contains(loop.Statement.DescendantNodesAndSelf()
                 .OfType<InvocationExpressionSyntax>(),
-            c => c.CalleeText() == "_manager.SetPinned");
+            c => c.CalleeText() == "TabCrossingCommit.CommitTabCrossing");
         Assert.Empty(evaluate.Calls("StartPinFlight"));
         Assert.Empty(strip.Method("EvaluateRunDrag").Calls("StartPinFlight"));
 

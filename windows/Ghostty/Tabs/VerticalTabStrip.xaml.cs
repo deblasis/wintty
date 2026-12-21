@@ -4288,37 +4288,38 @@ internal sealed partial class VerticalTabStrip : UserControl, IStripOrderHost
         var committed = false;
         while (drag.Machine.Evaluate(draggedCenter) is { } crossing)
         {
-            int pivot = crossing.To;
-            if (pivot < 0 || pivot >= units.Count)
+            // Core owns the unit mapping, MoveGroup and the read-back. The
+            // landing estimate is measured in the pre-commit layout, so
+            // the plan callback hands it the units and direction before
+            // the churn replaces the rows.
+            var landing = double.NaN;
+            TabCrossingCommit.GroupResult result;
+            _commitChurn = true;
+            try
             {
-                drag.Machine.UpdateIndex(pivot);
+                result = TabCrossingCommit.CommitGroupCrossing(
+                    _manager, group, drag.Machine, crossing,
+                    plan => landing = RunLandingCenter(
+                        drag, plan.Units, plan.Pivot, plan.Down));
+            }
+            finally { _commitChurn = false; }
+
+            if (result.Outcome == TabCrossingCommit.Outcome.Unmapped)
+            {
                 DragTrace($"DRAG unmapped {crossing.From}->{crossing.To}");
                 break;
             }
-            bool down = crossing.To > crossing.From;
-            var target = down
-                ? TabGroupDragUnits.TargetAfter(units, units[dragged], pivot)
-                : TabGroupDragUnits.TargetBefore(units, pivot);
-            var landing = RunLandingCenter(drag, units, pivot, down);
-            _commitChurn = true;
-            try { _manager.MoveGroup(group, target); }
-            finally { _commitChurn = false; }
-            if (!_manager.Tabs.Contains(drag.Tab)) { CancelDrag("closed"); return; }
-
-            // MoveGroup clamps, so read the truth back: a crossing that
-            // did not land must not re-anchor the run to a slot it never
-            // reached.
-            var nowUnits = TabGroupDragUnits.Build(_manager);
-            int now = RunUnitIndex(nowUnits, group);
-            if (now < 0 || nowUnits[now].First != target)
+            if (result.Outcome == TabCrossingCommit.Outcome.Closed
+                || !_manager.Tabs.Contains(drag.Tab))
             {
-                if (now >= 0) drag.Machine.UpdateIndex(now);
+                CancelDrag("closed");
+                return;
+            }
+            if (result.Outcome == TabCrossingCommit.Outcome.Refused)
+            {
                 DragTrace($"DRAG refused {crossing.From}->{crossing.To}");
                 break;
             }
-            drag.Machine.UpdateIndex(now);
-            units = nowUnits;
-            dragged = now;
             RebindFollow(drag, landing);
             committed = true;
             DragTrace($"DRAG commit {crossing.From}->{crossing.To}");
@@ -4834,51 +4835,41 @@ internal sealed partial class VerticalTabStrip : UserControl, IStripOrderHost
         }
         else while (drag.Machine.Evaluate(draggedCenter) is { } crossing)
         {
-            // The machine speaks in visible slots, the manager in tabs;
-            // a slot the pairing does not name is refused, never guessed.
-            var managerTo = crossing.To >= 0 && crossing.To < managerIndex.Count
-                ? managerIndex[crossing.To]
-                : -1;
-            if (managerTo < 0)
-            {
-                drag.Machine.UpdateIndex(crossing.To);
-                DragTrace($"DRAG unmapped {crossing.From}->{crossing.To}");
-                break;
-            }
-            var from = _manager.IndexOf(drag.Tab);
-            // A crossing over the pin boundary is a zone change Move alone
-            // would clamp away: SetPinned first relocates the row to the
-            // boundary, then the Move places it at the crossing's slot in
-            // the new zone -- the drop position, not append-last. The arm
-            // PINS only: pin-out is release-classified, so a mid-drag
-            // Unpin classification is stale centers speaking, and it is
-            // refused below rather than obeyed.
-            var zone = TabPinBoundary.Classify(
-                drag.Tab.IsPinned, _manager.PinCount, _manager.Tabs.Count, managerTo);
+            // Core owns the crossing commit: slot translation, boundary
+            // classification, SetPinned/Move order and the read-back. The
+            // vertical strip refuses a mid-drag unpin by policy; the
+            // release arm classifies the out by position.
+            TabCrossingCommit.Result result;
             _commitChurn = true;
             try
             {
-                if (zone.Op == TabPinZoneOp.Pin)
-                {
-                    _manager.SetPinned(drag.Tab, true);
-                    DragTrace($"DRAG pin {crossing.From}->{crossing.To}");
-                    from = _manager.IndexOf(drag.Tab);
-                    if (from < 0) { CancelDrag("closed"); return; }
-                }
-                else if (zone.Op == TabPinZoneOp.Unpin)
-                {
-                    // Mid-drag unpin is noise, never intent: nothing was
-                    // committed, so the row still sits at crossing.From.
-                    // Rewind the machine to it and refuse the crossing --
-                    // no SetPinned, no Move; the release arm owns the out.
-                    drag.Machine.UpdateIndex(crossing.From);
-                    DragTrace($"DRAG refused {crossing.From}->{crossing.To}");
-                    break;
-                }
-                _manager.Move(from, managerTo);
+                result = TabCrossingCommit.CommitTabCrossing(
+                    _manager, drag.Tab, drag.Machine, crossing,
+                    TabCrossingCommit.PinPolicy.RefuseUnpin);
             }
             finally { _commitChurn = false; }
-            if (zone.Op != TabPinZoneOp.None)
+
+            if (result.PinChanged && result.ZoneOp == TabPinZoneOp.Pin)
+                DragTrace($"DRAG pin {crossing.From}->{crossing.To}");
+            if (result.Outcome == TabCrossingCommit.Outcome.Unmapped)
+            {
+                DragTrace($"DRAG unmapped {crossing.From}->{crossing.To}");
+                break;
+            }
+            if (result.Outcome == TabCrossingCommit.Outcome.Refused)
+            {
+                // A refused crossing never carries a zone change: the pin
+                // prefix always lands, so the repaint below is not skipped
+                // for the boundary that moved.
+                DragTrace($"DRAG refused {crossing.From}->{crossing.To}");
+                break;
+            }
+            if (result.Outcome == TabCrossingCommit.Outcome.Closed)
+            {
+                CancelDrag("closed");
+                return;
+            }
+            if (result.ZoneOp != TabPinZoneOp.None)
             {
                 // The boundary is what this gesture aims at, so the one
                 // commit that moves it repaints it now; ordinary moves keep
@@ -4887,23 +4878,6 @@ internal sealed partial class VerticalTabStrip : UserControl, IStripOrderHost
                 else UpdateRowSeparators(selectionRowVisible: true);
             }
             if (RowElementOf(drag.Tab) is null) { CancelDrag("closed"); return; }
-
-            // Move clamps at the boundary and no-ops on collapse, so read
-            // the truth back: a crossing that did not land must not
-            // re-anchor the row to a slot it never reached. The pairing is
-            // re-walked post-commit -- the move displaced other rows, so
-            // the pre-commit pairing is stale past any hidden member.
-            var (nowRows, nowIndex) = DragSlots();
-            var actual = _manager.IndexOf(drag.Tab);
-            var actualSlot = nowIndex.IndexOf(actual);
-            if (actual != managerTo || actualSlot < 0)
-            {
-                if (actualSlot >= 0) drag.Machine.UpdateIndex(actualSlot);
-                DragTrace($"DRAG refused {crossing.From}->{crossing.To}");
-                break;
-            }
-            drag.Machine.UpdateIndex(actualSlot);
-            managerIndex = nowIndex;
             RebindFollow(drag, beforeCenters[crossing.To]);
             committed = true;
             DragTrace($"DRAG commit {crossing.From}->{crossing.To}");
