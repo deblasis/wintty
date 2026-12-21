@@ -14,9 +14,8 @@
     pair boots on another's session.json -- so threading it through
     Invoke-Run would tangle every existing row. This file reuses its row
     vocabulary instead (the `& $Body` scenario pattern, settle budgets,
-    results.json rows, PRODUCT_FAIL semantics, exit 0/2/1) and mirrors its
-    oracles (copied, not shared: a shared helper would couple the two
-    harnesses' edits).
+    results.json rows, PRODUCT_FAIL semantics, exit 0/2/1) and shares its
+    pane-geometry oracles through lib/seam-geometry.ps1.
 
     What each row proves, honestly:
       resume-cold[+@daemon]  session 1 builds two tabs and the debounced persist
@@ -63,6 +62,7 @@ param(
 . (Join-Path $PSScriptRoot 'lib/wintty-process.ps1')
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
 . (Join-Path $PSScriptRoot 'lib/harness-results.ps1')
+. (Join-Path $PSScriptRoot 'lib/seam-geometry.ps1')
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -87,137 +87,6 @@ $MarkerVanish = 'PANE-BIRTH-RESUME-VANISH-MARKER-1234567890'
 # shells cold-start, so every first render here is a cold one.
 $ColdReadySec = 10
 $SettleSec = 15
-
-function Read-Size($s, [int]$Index) {
-    $r = Invoke-SeamCommand $s @{ op = 'surface-size'; index = $Index }
-    foreach ($field in 'live', 'scale') {
-        if ($null -eq $r.PSObject.Properties[$field]) { throw "HARNESS: the seam no longer reports '$field'" }
-    }
-    if ($r.live) {
-        foreach ($field in 'spawnCols', 'spawnRows', 'spawnWidthPx', 'spawnHeightPx', 'cols', 'rows', 'widthPx', 'heightPx', 'cellWidthPx', 'cellHeightPx') {
-            if ($null -eq $r.PSObject.Properties[$field]) { throw "HARNESS: the seam no longer reports '$field'" }
-        }
-    }
-    return $r
-}
-
-# A leaf's own viewport. "no live surface" is a documented transient (the
-# surface spawns asynchronously), so it retries within a short budget rather
-# than failing the scenario outright; the surface-state readback names the
-# stuck state when the budget runs out.
-function Read-Screen($s, [int]$Index, [int]$Leaf) {
-    $deadline = [DateTime]::UtcNow.AddSeconds(5)
-    while ($true) {
-        try {
-            return Invoke-SeamCommand $s @{ op = 'screen-text'; index = $Index; leaf = $Leaf }
-        }
-        catch {
-            if ($_.Exception.Message -notmatch 'no live surface' -or
-                [DateTime]::UtcNow -ge $deadline) {
-                if ($_.Exception.Message -match 'no live surface') {
-                    $st = $null
-                    try { $st = Invoke-SeamCommand $s @{ op = 'surface-state'; index = $Index; leaf = $Leaf } } catch { }
-                    if ($st) {
-                        throw ("{0} [surface-state: live={1} attempted={2} retriesLeft={3} panel={4}x{5}]" -f `
-                            $_.Exception.Message, $st.hasSurface, $st.attempted, $st.retriesLeft, $st.panelW, $st.panelH)
-                    }
-                }
-                throw
-            }
-            Start-Sleep -Milliseconds 250
-        }
-    }
-}
-
-# The pane's settled size: read until two reads a second apart agree, so a
-# layout pass still in flight is not taken for the answer.
-function Get-Settled($s, [int]$Index, [int]$BudgetSec = 15) {
-    $prev = $null
-    $r = $null
-    $deadline = (Get-Date).AddSeconds($BudgetSec)
-    while ((Get-Date) -lt $deadline) {
-        $r = Read-Size $s $Index
-        if ($r.live -and $prev -and $prev.live -and $prev.widthPx -eq $r.widthPx -and $prev.heightPx -eq $r.heightPx) { break }
-        $prev = $r
-        Start-Sleep -Milliseconds 1000
-    }
-    if (-not $r.live) { throw "HARNESS: tab $Index never got a live surface inside ${BudgetSec}s" }
-    return $r
-}
-
-function Format-Pane($r) {
-    return "pty $($r.spawnCols)x$($r.spawnRows) ($($r.spawnWidthPx)x$($r.spawnHeightPx) px), pane $($r.cols)x$($r.rows) ($($r.widthPx)x$($r.heightPx) px)"
-}
-
-function Format-Screen([string]$Text) {
-    return ((($Text -split "`n") | Where-Object { $_.TrimEnd() -ne '' } | Select-Object -First 6) -join ' | ')
-}
-
-# The #1159 equality oracle: the pty started at the pane's size.
-function Test-Pane([string]$What, $r) {
-    if ($r.spawnWidthPx -ne $r.widthPx -or $r.spawnHeightPx -ne $r.heightPx -or
-        $r.spawnCols -ne $r.cols -or $r.spawnRows -ne $r.rows) {
-        return "${What}: $(Format-Pane $r)"
-    }
-    return $null
-}
-
-# The longest run of consecutive one-character lines in a screen.
-function Count-OneCharRun([string]$Text) {
-    $run = 0
-    $worst = 0
-    foreach ($line in ($Text -split "`n")) {
-        if ($line.TrimEnd().Length -eq 1) { $run++; if ($run -gt $worst) { $worst = $run } }
-        else { $run = 0 }
-    }
-    return $worst
-}
-
-# The I-3 signature: one-character-per-line wrap while the grid is wider
-# than one column. Cols <= 1 is the floor's finding, not this one's.
-function Test-OneCharWrap([string]$What, [string]$Text, [int]$Cols) {
-    if ($Cols -le 1) { return $null }
-    $worst = Count-OneCharRun $Text
-    if ($worst -ge $WrapRunLimit) {
-        return "${What}: ${worst} consecutive one-character lines at cols ${Cols}: the one-char-per-line wrap signature (I-3)"
-    }
-    return $null
-}
-
-# The absolute-floor oracle on one restored pane: settled AND creation size
-# meet the floor, the pty started at the settled size (every restored pane is
-# read at its own rebirth -- a restore re-spawns every shell), and the screen
-# carries no wrap signature.
-function Test-Newborn([string]$What, $r, [string]$ScreenText) {
-    $fails = @()
-    if ([int]$r.cols -lt $MinCols -or [int]$r.rows -lt $MinRows) {
-        $fails += "${What}: settled at $($r.cols)x$($r.rows), floor is ${MinCols}x${MinRows} (I-1)"
-    }
-    if ([int]$r.spawnCols -lt $MinCols -or [int]$r.spawnRows -lt $MinRows) {
-        $fails += "${What}: born at $($r.spawnCols)x$($r.spawnRows), floor is ${MinCols}x${MinRows} (I-1, creation size)"
-    }
-    if ($f = Test-Pane $What $r) { $fails += $f }
-    if ($f = Test-OneCharWrap $What $ScreenText ([int]$r.cols)) { $fails += $f }
-    return $fails
-}
-
-# Wait until the pane's own program output is on screen, in either shape a
-# grid can hold it: the marker as a line (sane grid) or its vertical wrap
-# (the #1262 shape -- at least 8 one-char lines means output landed and
-# wrapped, mirrored from seam-initial-size.ps1:560). 8 is deliberately below
-# the $WrapRunLimit=10 signature Test-Newborn flags: arrival versus defect,
-# so a marker-less 8-9 run returns here and the oracle still judges it
-# non-signature. $null when nothing arrived inside the budget.
-function Wait-PaneOutput($s, [int]$Index, [int]$Leaf, [string]$Marker, [int]$Seconds) {
-    $deadline = (Get-Date).AddSeconds($Seconds)
-    while ((Get-Date) -lt $deadline) {
-        $screen = Read-Screen $s $Index $Leaf
-        if ((("$($screen.text)" -replace '\s', '') -like "*$Marker*")) { return $screen }
-        if ((Count-OneCharRun $screen.text) -ge 8) { return $screen }
-        Start-Sleep -Milliseconds 250
-    }
-    return $null
-}
 
 $script:Results = [System.Collections.Generic.List[object]]::new()
 

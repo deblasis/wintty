@@ -1,8 +1,8 @@
 #requires -Version 7
 <#
-    Tests for lib/harness-ui.ps1 and lib/harness-results.ps1, plus the AST
-    guard that migrated harnesses keep calling the shared helpers instead of
-    growing local copies again.
+    Tests for lib/harness-ui.ps1, lib/harness-results.ps1 and
+    lib/seam-geometry.ps1, plus the AST guard that migrated harnesses keep
+    calling the shared helpers instead of growing local copies again.
 
     Plain asserts, no Pester, run directly (exit 0 green, 1 red):
 
@@ -46,6 +46,13 @@ Add-Type -AssemblyName UIAutomationTypes
 . (Join-Path $PSScriptRoot 'lib/seam-client.ps1')
 . (Join-Path $PSScriptRoot 'lib/harness-ui.ps1')
 . (Join-Path $PSScriptRoot 'lib/harness-results.ps1')
+. (Join-Path $PSScriptRoot 'lib/seam-geometry.ps1')
+
+# The floor and wrap-signature constants the two pane harnesses define at
+# script scope; lib/seam-geometry.ps1 reads them from its caller's scope.
+$MinCols = 2
+$MinRows = 2
+$WrapRunLimit = 10
 
 # ---- exports -----------------------------------------------------------------
 
@@ -54,10 +61,15 @@ $expectedUi = @(
     'Get-ListItemAncestor', 'Invoke-El', 'ConvertTo-ShotSlug', 'Get-ShotHwnd64', 'Shot', 'Shot-Pid',
     'Save-Shot', 'Get-WindowShot', 'Format-Rgb', 'Format-RgbCsv',
     'Invoke-Chord', 'Open-Palette', 'Set-PaletteFilter', 'Invoke-PaletteRow', 'Invoke-PaletteCommand',
-    'Get-WinUiWindows', 'Find-NameOnPid'
+    'Get-WinUiWindows', 'Find-NameOnPid',
+    'Select-Nav', 'Wait-SettingsWindow', 'New-WindowCapture'
 )
 $expectedResults = @('Add-Result', 'Get-ScenarioFailureClass', 'Invoke-ResultScenario', 'Invoke-SeamScenario')
-foreach ($name in @($expectedUi + $expectedResults)) {
+$expectedGeometry = @(
+    'Read-Size', 'Read-Screen', 'Get-Settled', 'Format-Pane', 'Format-Screen',
+    'Test-Pane', 'Count-OneCharRun', 'Test-OneCharWrap', 'Test-Newborn', 'Wait-PaneOutput'
+)
+foreach ($name in @($expectedUi + $expectedResults + $expectedGeometry)) {
     Assert-True ([bool](Get-Command $name -CommandType Function -ErrorAction SilentlyContinue)) "shared helper exports $name"
 }
 
@@ -71,6 +83,85 @@ Assert-True ((ConvertTo-ShotSlug '123') -eq '123') 'digits survive the shot slug
 Assert-True ((Format-Rgb ([pscustomobject]@{ R = 18; G = 52; B = 86 })) -eq '#123456') 'Format-Rgb formats an R/G/B object as hex'
 Assert-True ((Format-Rgb @(18, 52, 86)) -eq '#123456') 'Format-Rgb formats an R/G/B array as hex'
 Assert-True ((Format-RgbCsv ([pscustomobject]@{ R = 18; G = 52; B = 86 })) -eq '18,52,86') 'Format-RgbCsv formats an R/G/B object as decimals'
+
+# ---- pane geometry -----------------------------------------------------------
+
+$sizeOk = [pscustomobject]@{
+    live = $true; scale = 1.0
+    spawnCols = 80; spawnRows = 24; spawnWidthPx = 800; spawnHeightPx = 480
+    cols = 80; rows = 24; widthPx = 800; heightPx = 480
+    cellWidthPx = 10; cellHeightPx = 20
+}
+Assert-True ((Format-Pane $sizeOk) -eq 'pty 80x24 (800x480 px), pane 80x24 (800x480 px)') 'Format-Pane reads the spawn and settled size'
+Assert-True ((Format-Screen "one`n`ntwo`nthree") -eq 'one | two | three') 'Format-Screen drops blank lines and joins with pipes'
+Assert-True ((Count-OneCharRun "ab`nx`ny`nz`ncd") -eq 3) 'Count-OneCharRun counts the longest run of one-character lines'
+Assert-True ($null -eq (Test-OneCharWrap 'wrap' ((1..9 | ForEach-Object { 'x' }) -join "`n") 80)) 'Test-OneCharWrap passes a run below the wrap limit'
+Assert-True ($null -ne (Test-OneCharWrap 'wrap' ((1..10 | ForEach-Object { 'x' }) -join "`n") 80)) 'Test-OneCharWrap flags the wrap signature at the limit'
+Assert-True ($null -eq (Test-OneCharWrap 'wrap' ((1..10 | ForEach-Object { 'x' }) -join "`n") 1)) 'Test-OneCharWrap ignores cols <= 1 (a floor finding)'
+
+Assert-True ($null -eq (Test-Pane 'exact' $sizeOk)) 'Test-Pane passes an exact spawn and settled size'
+$sizeNear = $sizeOk.PSObject.Copy()
+$sizeNear.spawnWidthPx = 804
+Assert-True ($null -ne (Test-Pane 'near' $sizeNear)) 'Test-Pane default requires exact pixels (the resume rule)'
+Assert-True ($null -eq (Test-Pane 'near' $sizeNear -AllowCellSlack)) 'Test-Pane -AllowCellSlack tolerates a sub-cell pixel delta (the birth rule)'
+$sizeFar = $sizeOk.PSObject.Copy()
+$sizeFar.spawnWidthPx = 810
+Assert-True ($null -ne (Test-Pane 'far' $sizeFar -AllowCellSlack)) 'Test-Pane -AllowCellSlack still rejects a delta of a full cell'
+$sizeGrid = $sizeOk.PSObject.Copy()
+$sizeGrid.spawnCols = 79
+Assert-True ($null -ne (Test-Pane 'grid' $sizeGrid -AllowCellSlack)) 'Test-Pane still requires the exact grid with -AllowCellSlack'
+
+Assert-True (@(Test-Newborn 'exact' $sizeOk 'hello').Count -eq 0) 'Test-Newborn passes a healthy pane'
+Assert-True (@(Test-Newborn 'near' $sizeNear 'hello').Count -eq 1) 'Test-Newborn default keeps Test-Pane exact'
+Assert-True (@(Test-Newborn 'near' $sizeNear 'hello' -AllowCellSlack).Count -eq 0) 'Test-Newborn -AllowCellSlack carries the birth pixel tolerance'
+$sizeResized = $sizeOk.PSObject.Copy()
+$sizeResized.spawnCols = 2
+$sizeResized.spawnRows = 2
+Assert-True (@(Test-Newborn 'resized' $sizeResized 'hi').Count -eq 1) 'Test-Newborn default flags a pane resized after birth'
+Assert-True (@(Test-Newborn 'resized' $sizeResized 'hi' -PaneWasResizedAfterBirth).Count -eq 0) 'Test-Newborn -PaneWasResizedAfterBirth skips the equality for a resized split leaf'
+$sizeSmall = $sizeOk.PSObject.Copy()
+$sizeSmall.spawnCols = 1; $sizeSmall.spawnRows = 1; $sizeSmall.cols = 1; $sizeSmall.rows = 1
+$floorFails = @(Test-Newborn 'floor' $sizeSmall 'hello')
+Assert-True ($floorFails.Count -eq 2 -and @($floorFails | Where-Object { $_ -match 'I-1' }).Count -eq 2) 'Test-Newborn flags the settled and creation floor separately'
+$wrapFails = @(Test-Newborn 'wraptest' $sizeOk ((1..10 | ForEach-Object { 'x' }) -join "`n"))
+Assert-True ($wrapFails.Count -eq 1 -and $wrapFails[0] -match 'I-3') 'Test-Newborn flags the one-char wrap signature'
+
+& {
+    function Invoke-SeamCommand($Session, [hashtable]$Command) {
+        return [pscustomobject]@{ live = $false; scale = 1.0 }
+    }
+    $r = Read-Size @{ Hwnd64 = 0 } 0
+    Assert-True ($r.live -eq $false) 'Read-Size reads surface-size through Invoke-SeamCommand'
+}
+& {
+    function Invoke-SeamCommand($Session, [hashtable]$Command) {
+        return [pscustomobject]@{ live = $false }
+    }
+    Assert-Throws { Read-Size @{ Hwnd64 = 0 } 0 } "*HARNESS: the seam no longer reports 'scale'*" 'Read-Size refuses a reply missing a field it pins'
+}
+& {
+    function Invoke-SeamCommand($Session, [hashtable]$Command) {
+        return [pscustomobject]@{ text = 'hello MARKER world' }
+    }
+    $screen = Read-Screen @{ Hwnd64 = 0 } 0 -1
+    Assert-True ($screen.text -match 'MARKER') 'Read-Screen reads screen-text through Invoke-SeamCommand'
+    $waited = Wait-PaneOutput @{ Hwnd64 = 0 } 0 -1 'MARKER' 2
+    Assert-True ($null -ne $waited -and $waited.text -match 'MARKER') 'Wait-PaneOutput returns the screen once the marker is present'
+}
+& {
+    $script:sizeReads = 0
+    function Invoke-SeamCommand($Session, [hashtable]$Command) {
+        $script:sizeReads++
+        return [pscustomobject]@{
+            live = $true; scale = 1.0
+            spawnCols = 80; spawnRows = 24; spawnWidthPx = 800; spawnHeightPx = 480
+            cols = 80; rows = 24; widthPx = 800; heightPx = 480
+            cellWidthPx = 10; cellHeightPx = 20
+        }
+    }
+    $settled = Get-Settled @{ Hwnd64 = 0 } 0 5
+    Assert-True ($null -ne $settled -and $script:sizeReads -ge 2) 'Get-Settled reads until two reads agree'
+}
 
 # ---- UIA lookup --------------------------------------------------------------
 
@@ -127,6 +218,38 @@ $item = [pscustomobject]@{
     }
 }
 Assert-True ([object]::ReferenceEquals((Get-ListItemAncestor $item), $item)) 'Get-ListItemAncestor returns a ListItem itself'
+
+# Select-Nav selects the named Settings nav item and refuses a missing one.
+Assert-Throws { Select-Nav (New-FakeUiaRoot 'none' 'x') 'Absent' } "*HARVEST_MISS: nav 'Absent'*" 'Select-Nav reports a missing nav item'
+$script:navSelected = $false
+$navPat = [pscustomobject]@{}
+$navPat | Add-Member -MemberType ScriptMethod -Name Select -Value { $script:navSelected = $true }
+$navEl = [pscustomobject]@{}
+$navEl | Add-Member -MemberType ScriptMethod -Name GetCurrentPattern -Value { param($p) $navPat }
+$navRoot = [pscustomobject]@{ Match = $navEl }
+$navRoot | Add-Member -MemberType ScriptMethod -Name FindFirst -Value {
+    param($scope, $cond)
+    if ($cond.Value -eq 'Appearance') { return $this.Match }
+    return $null
+}
+$navOut = (Select-Nav $navRoot 'Appearance' 6>&1) | Out-String
+Assert-True ($script:navSelected -and $navOut -match 'select Appearance') 'Select-Nav selects the named nav item and logs it'
+
+# Wait-SettingsWindow walks Get-WinUiWindows for the window beside the main hwnd.
+& {
+    function Get-WinUiWindows([uint32]$ProcId) {
+        @(
+            [pscustomobject]@{ Hwnd64 = 10; Title = 'Wintty' },
+            [pscustomobject]@{ Hwnd64 = 11; Title = 'Settings' }
+        )
+    }
+    $settingsWin = Wait-SettingsWindow 42 10
+    Assert-True ($null -ne $settingsWin -and $settingsWin.Hwnd64 -eq 11) 'Wait-SettingsWindow picks the Settings window beside the main hwnd'
+}
+
+# New-WindowCapture's miss wording is the caller's default or an override.
+Assert-Throws { New-WindowCapture 0 ([uint32]1) 'probe' -ProbeClass 'Unused' } "*HARNESS: degenerate window rect for 'probe'*" 'New-WindowCapture reports a missing rect with the label'
+Assert-Throws { New-WindowCapture 0 ([uint32]1) 'probe' -ProbeClass 'Unused' -MissMessage 'HARVEST_MISS: degenerate window rect' } '*HARVEST_MISS: degenerate window rect*' 'New-WindowCapture -MissMessage carries the caller wording'
 
 $script:invokePattern = [pscustomobject]@{ Invoked = $false }
 $script:invokePattern | Add-Member -MemberType ScriptMethod -Name Invoke -Value { $this.Invoked = $true }
@@ -661,6 +784,10 @@ $script:migratedResults = @(
     'mouse-fuzz-tab-drag.ps1',
     'pane-focus-tab-switch.ps1'
 )
+$script:migratedGeometry = @(
+    'seam-initial-size.ps1',
+    'seam-session-resume.ps1'
+)
 
 # A script may not redefine a name exported by a library it dot-sources. The
 # check is per library: a harness that loads only harness-results is free to
@@ -669,9 +796,15 @@ $script:migratedResults = @(
 $script:libraryNames = @{
     'harness-ui.ps1'      = $expectedUi
     'harness-results.ps1' = $expectedResults
+    'seam-geometry.ps1'   = $expectedGeometry
 }
-foreach ($lib in 'harness-ui.ps1', 'harness-results.ps1') {
-    $members = if ($lib -eq 'harness-ui.ps1') { $script:migratedUi } else { $script:migratedResults }
+$script:libraryMembers = @{
+    'harness-ui.ps1'      = $script:migratedUi
+    'harness-results.ps1' = $script:migratedResults
+    'seam-geometry.ps1'   = $script:migratedGeometry
+}
+foreach ($lib in 'harness-ui.ps1', 'harness-results.ps1', 'seam-geometry.ps1') {
+    $members = $script:libraryMembers[$lib]
     $expectedNames = @($members | Sort-Object)
     $discoveredPaths = @(Get-LibConsumerFiles -Root $PSScriptRoot -LibName $lib -ExcludeNames @('HarnessHelpers.Tests.ps1'))
     $discoveredNames = @($discoveredPaths | ForEach-Object { [System.IO.Path]::GetFileName($_) } | Sort-Object)
@@ -687,7 +820,7 @@ foreach ($lib in 'harness-ui.ps1', 'harness-results.ps1') {
     }
 }
 # The union still guards the fixture negative controls below.
-$script:sharedNames = @($expectedUi + $expectedResults)
+$script:sharedNames = @($expectedUi + $expectedResults + $expectedGeometry)
 
 # The settings harness's one Shot-Pid call must keep the current-desktop read.
 function Get-ShotPidDesktopScopeFindings([string]$File) {

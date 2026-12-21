@@ -170,28 +170,6 @@ function Select-ComboItem($root, [string]$card, [string]$item, [string]$Automati
     Invoke-El $itemEl $item
 }
 
-function Select-Nav($root, [string]$name) {
-    $el = Find-Name $root $name
-    if ($null -eq $el) { throw "HARVEST_MISS: nav '$name'" }
-    $pat = $el.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
-    $pat.Select()
-    Write-Host "select $name"
-    Start-Sleep -Milliseconds 700
-}
-
-function Wait-SettingsWindow([uint32]$ProcId, [int64]$MainHwnd) {
-    $dl = (Get-Date).AddSeconds(8)
-    while ((Get-Date) -lt $dl) {
-        $w = @(Get-WinUiWindows $ProcId | Where-Object {
-            $_.Hwnd64 -ne $MainHwnd -and $_.Title -match 'Settings'
-        })
-        if ($w.Count -gt 0) { return $w[0] }
-        Start-Sleep -Milliseconds 200
-    }
-    $titles = @(Get-WinUiWindows $ProcId | ForEach-Object { $_.Title })
-    throw "HARVEST_MISS: no Settings window (Open Config probably shelled the file). titles=$($titles -join '|')"
-}
-
 function New-ConfigText {
     return @"
 windows-single-instance = false

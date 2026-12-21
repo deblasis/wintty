@@ -75,29 +75,6 @@ public static class MzS {
 }
 '@
 
-function Select-Nav($root, [string]$name) {
-    $el = Find-Name $root $name
-    if ($null -eq $el) { throw "HARVEST_MISS: nav '$name'" }
-    # Selection or a loud miss - no click fallback, same rule as Invoke-El.
-    $pat = $el.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
-    $pat.Select()
-    Write-Host "select $name"
-    Start-Sleep -Milliseconds 700
-}
-
-function Wait-SettingsWindow([uint32]$ProcId, [int64]$MainHwnd) {
-    $dl = (Get-Date).AddSeconds(8)
-    while ((Get-Date) -lt $dl) {
-        $w = @(Get-WinUiWindows $ProcId | Where-Object {
-            $_.Hwnd64 -ne $MainHwnd -and $_.Title -match 'Settings'
-        })
-        if ($w.Count -gt 0) { return $w[0] }
-        Start-Sleep -Milliseconds 200
-    }
-    $titles = @(Get-WinUiWindows $ProcId | ForEach-Object { $_.Title })
-    throw "HARVEST_MISS: no Settings window (Open Config probably shelled the file). titles=$($titles -join '|')"
-}
-
 function New-ConfigText {
     # Same content policy the isolated XDG copy had: the developer's real
     # config, with windows-settings-ui forced on - Start-SeamSession stages

@@ -137,30 +137,6 @@ function Get-MaxChannelDelta($A, $B) {
     return $d
 }
 
-# One capture of the app window, refusing outright if anything is on top of
-# it: a verdict read out of somebody else's pixels is worse than no verdict.
-function New-WindowCapture([long]$Hwnd64, [uint32]$ProcId, [string]$Label) {
-    $rc = [SeamWin]::RectOf($Hwnd64)
-    if ($null -eq $rc) { throw "HARNESS: degenerate window rect for '$Label'" }
-    for ($gx = 1; $gx -le 5; $gx++) {
-        for ($gy = 1; $gy -le 5; $gy++) {
-            $px = [int]($rc.L + $rc.W * $gx / 6.0)
-            $py = [int]($rc.T + $rc.Hh * $gy / 6.0)
-            $owner = [PreviewWin]::PidAt($px, $py)
-            if ($owner -ne $ProcId) {
-                throw ("HARNESS: at '{0}' the point {1},{2} inside the window belongs to pid {3}, not to the app under test (pid {4})" -f
-                    $Label, $px, $py, $owner, $ProcId)
-            }
-        }
-    }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $g.Dispose()
-    $bmp.Save((Join-Path $OutDir "shots\$Label.png"))
-    return [pscustomobject]@{ Bmp = $bmp; L = $rc.L; T = $rc.T; W = $rc.W; H = $rc.Hh }
-}
-
 # The preview's fill, sampled out of the capture. The inset drops the pane's
 # own 1px divider inset and the Border's rounded corners, neither of which is
 # the fill being asked about.
@@ -229,7 +205,7 @@ theme = $themePath
                 # The highlight crosses on a short clock; a capture taken
                 # inside it reads the previous frame's opacity.
                 Start-Sleep -Milliseconds 300
-                $cap = New-WindowCapture $s.Hwnd64 ([uint32]$s.Proc.Id) "switcher-$Name-$attempt-$shot"
+                $cap = New-WindowCapture $s.Hwnd64 ([uint32]$s.Proc.Id) "switcher-$Name-$attempt-$shot" -ProbeClass 'PreviewWin'
                 try { $reads += , (Measure-PreviewFill $cap $rect) } finally { $cap.Bmp.Dispose() }
             }
             $a = @($reads[0].BgR, $reads[0].BgG, $reads[0].BgB)

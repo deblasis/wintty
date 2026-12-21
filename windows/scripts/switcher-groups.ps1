@@ -158,30 +158,6 @@ function Add-Finding([string]$Text) {
     Write-Host "  FAIL $Text"
 }
 
-# One capture of the app window, refusing outright if anything is on top of
-# it: a verdict read out of somebody else's pixels is worse than no verdict.
-function New-WindowCapture([long]$Hwnd64, [uint32]$ProcId, [string]$Label) {
-    $rc = [SeamWin]::RectOf($Hwnd64)
-    if ($null -eq $rc) { throw "HARNESS: degenerate window rect for '$Label'" }
-    for ($gx = 1; $gx -le 5; $gx++) {
-        for ($gy = 1; $gy -le 5; $gy++) {
-            $px = [int]($rc.L + $rc.W * $gx / 6.0)
-            $py = [int]($rc.T + $rc.Hh * $gy / 6.0)
-            $owner = [SwitcherWin]::PidAt($px, $py)
-            if ($owner -ne $ProcId) {
-                throw ("HARNESS: at '{0}' the point {1},{2} inside the window belongs to pid {3}, not to the app under test (pid {4})" -f
-                    $Label, $px, $py, $owner, $ProcId)
-            }
-        }
-    }
-    $bmp = New-Object System.Drawing.Bitmap $rc.W, $rc.Hh
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($rc.L, $rc.T, 0, 0, $bmp.Size)
-    $g.Dispose()
-    $bmp.Save((Join-Path $OutDir "shots\$Label.png"))
-    return [pscustomobject]@{ Bmp = $bmp; L = $rc.L; T = $rc.T; W = $rc.W; H = $rc.Hh }
-}
-
 # A seam rect, sampled out of the capture. The inset drops rounded corners
 # and any 1px stroke at the edge, neither of which is the fill being asked
 # about.
@@ -269,7 +245,7 @@ window-save-state = never
 
     # ---------------- field ----------------
     Write-Host '-- field: the wash paints, and it is not the card ground'
-    $cap = New-WindowCapture $session.Hwnd64 ([uint32]$session.Proc.Id) 'switcher-field'
+    $cap = New-WindowCapture $session.Hwnd64 ([uint32]$session.Proc.Id) 'switcher-field' -ProbeClass 'SwitcherWin'
     try {
         # Every tile's preview, before the step. The moves leg compares each
         # tile with ITSELF one step later, which is what keeps the field wash
@@ -370,7 +346,7 @@ window-save-state = never
         Add-Finding ("one more cycle step left the selection on '{0}': the highlight does not follow the cycle" -f $script:LitTitle)
     }
 
-    $cap2 = New-WindowCapture $session.Hwnd64 ([uint32]$session.Proc.Id) 'switcher-moved'
+    $cap2 = New-WindowCapture $session.Hwnd64 ([uint32]$session.Proc.Id) 'switcher-moved' -ProbeClass 'SwitcherWin'
     try {
         # The popup must still be up, or the "after" sample is terminal
         # content and every number below is fiction.
@@ -457,7 +433,7 @@ window-save-state = never
     if ($null -ne $script:LoserAfter) {
         $third = Get-SwitcherCells $session
         $thirdCells = @($third.cells)
-        $cap3 = New-WindowCapture $session.Hwnd64 ([uint32]$session.Proc.Id) 'switcher-third'
+        $cap3 = New-WindowCapture $session.Hwnd64 ([uint32]$session.Proc.Id) 'switcher-third' -ProbeClass 'SwitcherWin'
         try {
             $stillUp3 = Invoke-SeamCommand $session @{ op = 'switcher-cells' }
             if (-not $stillUp3.ok) { throw 'HARNESS: the popup dismissed before the third capture' }
