@@ -251,10 +251,13 @@ Assert-True ($script:navSelected -and $navOut -match 'select Appearance') 'Selec
 Assert-Throws { New-WindowCapture 0 ([uint32]1) 'probe' -ProbeClass 'Unused' } "*HARNESS: degenerate window rect for 'probe'*" 'New-WindowCapture reports a missing rect with the label'
 Assert-Throws { New-WindowCapture 0 ([uint32]1) 'probe' -ProbeClass 'Unused' -MissMessage 'HARVEST_MISS: degenerate window rect' } '*HARVEST_MISS: degenerate window rect*' 'New-WindowCapture -MissMessage carries the caller wording'
 
-# The probe loop, the occlusion override and the save path, with no screen: a
-# stub probe class answers the owner of each probed point and the rect comes
-# from a shadowed Get-WindowCaptureRect. A foreign owner throws inside the
-# probe grid, before anything is copied from the screen.
+# The probe loop and the occlusion override, with no screen: a stub probe
+# class answers the owner of each probed point and the rect comes from a
+# shadowed Get-WindowCaptureRect. A foreign owner throws inside the probe
+# grid, before anything is copied from the screen. The override RETURNS its
+# message, as tab-tag-ink.ps1's does: the capture's own throw is the one
+# statement that stops it, so the thrown text is asserted, not only that the
+# override ran or in what order it received its arguments.
 Add-Type -TypeDefinition @'
 public static class CaptureProbeStub {
     public static uint PidAt(int x, int y) { return (x == 110 && y == 90) ? 999u : 1u; }
@@ -269,9 +272,9 @@ public static class CaptureProbeStub {
         New-WindowCapture 5 ([uint32]1) 'strip' -ProbeClass 'CaptureProbeStub' -OcclusionMessage {
             param($Label, $Px, $Py, $Owner, $ProcId)
             $script:captureOverrideArgs = @($Label, $Px, $Py, $Owner, $ProcId)
-            throw 'override'
+            "OCCLUDED-STUB: $Px,$Py pid $Owner"
         }
-    } 'override' 'New-WindowCapture hands an occlusion to the override scriptblock'
+    } 'OCCLUDED-STUB: 110,90 pid 999' 'New-WindowCapture throws the message the override returns'
     Assert-True (($script:captureOverrideArgs -join ',') -eq 'strip,110,90,999,1') ("New-WindowCapture passes the override (Label, Px, Py, Owner, ProcId) in that order: " + ($script:captureOverrideArgs -join ','))
     Assert-Throws { New-WindowCapture 5 ([uint32]1) 'strip' -ProbeClass 'CaptureProbeStub' } "*HARNESS: at 'strip' the point 110,90 inside the window belongs to pid 999, not to the app under test (pid 1)*" 'New-WindowCapture uses the switcher wording when no override is passed'
 }
@@ -983,7 +986,10 @@ function Get-AddTypeClasses([string]$File) {
 # value.
 function Get-CallSiteSwitchFindings([hashtable]$Sites, [string]$Root = $PSScriptRoot) {
     $out = [System.Collections.Generic.List[string]]::new()
-    $parameterised = 'Test-Newborn', 'New-WindowCapture', 'Wait-SettingsWindow', 'Select-Nav'
+    # Get-WindowCapturePath is in the list for the library's own save call:
+    # New-WindowCapture forwards -Flat to it, and that forward is a call site
+    # like any consumer's.
+    $parameterised = 'Test-Newborn', 'New-WindowCapture', 'Wait-SettingsWindow', 'Select-Nav', 'Get-WindowCapturePath'
     foreach ($file in @($Sites.Keys | Sort-Object)) {
         $path = Join-Path $Root $file
         $classes = @(Get-AddTypeClasses $path)
@@ -1023,12 +1029,15 @@ function Get-CallSiteSwitchFindings([hashtable]$Sites, [string]$Root = $PSScript
         }
     }
     # A harness that calls a parameterised helper and is absent from the table
-    # would be swept by nothing: every such script has to be listed.
-    foreach ($f in @(Get-ChildItem -LiteralPath $Root -Filter '*.ps1' -File | Where-Object { $_.Name -ne 'HarnessHelpers.Tests.ps1' })) {
-        if ($Sites.ContainsKey($f.Name)) { continue }
+    # would be swept by nothing: every such script has to be listed. The sweep
+    # is recursive, so a caller under lib/ is seen; a script is keyed by its
+    # path under the root, which is a bare name at the top level.
+    foreach ($f in @(Get-ChildItem -LiteralPath $Root -Filter '*.ps1' -File -Recurse | Where-Object { $_.Name -ne 'HarnessHelpers.Tests.ps1' } | Sort-Object FullName)) {
+        $relative = [System.IO.Path]::GetRelativePath($Root, $f.FullName).Replace('\', '/')
+        if ($Sites.ContainsKey($relative)) { continue }
         foreach ($name in $parameterised) {
             if (@(Get-CommandCalls -File $f.FullName -Name $name).Count -gt 0) {
-                $out.Add("$($f.Name) calls $name but is not in the call-site table")
+                $out.Add("$relative calls $name but is not in the call-site table")
             }
         }
     }
@@ -1070,6 +1079,13 @@ $script:callSites = @{
         @{ Call = 'Wait-SettingsWindow'; N = 0; Switches = @{} }
         @{ Call = 'Select-Nav'; N = 0; Switches = @{} }
         @{ Call = 'Select-Nav'; N = 1; Switches = @{} }
+    )
+    # The library's own save call: New-WindowCapture must forward its -Flat
+    # to Get-WindowCapturePath unchanged. Inverting or dropping the forward
+    # saves tab-tag-ink's strip under shots/ instead of the out root, and no
+    # screen-free test executes that line.
+    'lib/harness-ui.ps1' = @(
+        @{ Call = 'Get-WindowCapturePath'; N = 0; Switches = @{ Flat = '$Flat' } }
     )
 }
 $siteFindings = @(Get-CallSiteSwitchFindings -Sites $script:callSites)
@@ -1118,9 +1134,14 @@ try {
     Assert-True ($extraFindings.Count -eq 1 -and $extraFindings[0] -like 'extra.ps1:1 Test-Newborn passes -PaneWasResizedAfterBirth*') 'call-site guard reports a switch the base call site never passed'
 
     # A script that calls a parameterised helper and is absent from the table
-    # is reported by name: the faithful table alone must list the other four.
+    # is reported by name: the faithful table alone must list the other four,
+    # and the sweep reaches into subdirectories.
+    $wrapped = Join-Path $callSiteFixtureRoot 'lib/wrapped.ps1'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $wrapped) | Out-Null
+    [System.IO.File]::WriteAllText($wrapped, "function Invoke-Wrapped { Test-Newborn 'wrapped' `$a `$b }`n")
     $unlisted = @(Get-CallSiteSwitchFindings -Sites $faithfulSites -Root $callSiteFixtureRoot | Where-Object { $_ -like '*is not in the call-site table' })
-    Assert-True ($unlisted.Count -eq 4 -and @($unlisted | Where-Object { $_ -like 'dropped.ps1 calls Test-Newborn*' }).Count -eq 1) 'call-site guard reports scripts that call a parameterised helper but are absent from the table'
+    Assert-True ($unlisted.Count -eq 5 -and @($unlisted | Where-Object { $_ -like 'dropped.ps1 calls Test-Newborn*' }).Count -eq 1) 'call-site guard reports scripts that call a parameterised helper but are absent from the table'
+    Assert-True (@($unlisted | Where-Object { $_ -eq 'lib/wrapped.ps1 calls Test-Newborn but is not in the call-site table' }).Count -eq 1) 'call-site guard sweeps subdirectories for callers absent from the table'
 }
 finally {
     Remove-Item -LiteralPath $callSiteFixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
