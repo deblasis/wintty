@@ -942,59 +942,145 @@ public class TestSeamWiringTests
         // identifier and would walk straight through a substring rule.
         Assert.DoesNotContain(
             SeamModules().SelectMany(module =>
-                module.Root.Calls("Error").Concat(module.Root.Calls("TestSeamResponse.Error"))),
+                module.Source.Root.Calls("Error").Concat(module.Source.Root.Calls("TestSeamResponse.Error"))),
             c => c.ArgumentList.Arguments.Count > 1
                  && c.ArgumentList.Arguments[1].Expression is MemberAccessExpressionSyntax m
                  && m.Name.Identifier.ValueText == "Message");
 
-        // The unfiltered general handlers split into two shapes, and both
-        // describe. The ones that can still answer a client -- the
-        // dispatch's, the marshal's, and the per-command infrastructure
-        // catch -- report through Error carrying Describe's result. "Describe
-        // is called somewhere in the handler" is satisfied by
+        // The unfiltered general handlers split into three shapes, and every
+        // one of them keeps the type in front of the client. The ones that
+        // can still answer a client -- the dispatch's, the marshal's, and the
+        // per-command infrastructure catch -- report through Error carrying
+        // Describe's result. "Describe is called somewhere in the handler" is
+        // satisfied by
         //     Debug.WriteLine(Describe(ex));
         //     done.SetResult(Error(op, "command failed"));
         // which restores #942's symptom exactly, so the argument is pinned.
         // The ones with no client left to answer -- the response write and
         // the accept loop -- record through Diag instead, still carrying
         // Describe; a bare Diag(ex.Message) there would be the same
-        // empty-message hole, just off the pipe.
+        // empty-message hole, just off the pipe. A third shape reports beside
+        // the rest of an answer: the palette readout keeps every other field
+        // when one cannot be taken, and puts Describe's text in the answer's
+        // lookError instead of failing it.
         //
         // Swept across every seam module, not the host alone: the handlers
         // live wherever their ops do, and a sweep that read only TestSeam.cs
-        // would report green the day a module grew a bare one.
+        // would report green the day a module grew a bare one. The corpus is
+        // whatever the tier composed, so this asserts no count: a composed
+        // tier legitimately carries handlers of its own (a composed op module
+        // is swept here the day it lands). What is pinned is that every
+        // handler found lands in exactly one shape and satisfies that shape's
+        // rule, plus the non-vacuity guards below the sweep.
+        // Every handler is read through SeamModules(), and the module's tail
+        // travels with it: a loaded ShellSource names itself by the caller's
+        // dotted tail (ShellSource.Name is empty on a Load-ed instance), and
+        // a failure message has to say which module the handler is in.
         var general = SeamModules()
-            .SelectMany(module => module.Root.DescendantNodes().OfType<CatchClauseSyntax>())
-            .Where(c => c.Filter is null && c.Declaration?.Type.ToString() == "Exception")
+            .SelectMany(module => module.Source.Root.DescendantNodes().OfType<CatchClauseSyntax>()
+                .Select(c => (Module: module.Tail, Handler: c)))
+            .Where(entry => entry.Handler.Filter is null
+                            && entry.Handler.Declaration?.Type.ToString() == "Exception")
             .ToList();
-        // A third shape reports beside the rest of an answer: the palette
-        // readout keeps every other field when one cannot be taken, and puts
-        // Describe's text in the answer's lookError instead of failing it.
-        Assert.Equal(6, general.Count);
-        var answering = general.Where(h => h.Calls("Error").Any()).ToList();
-        var recording = general.Where(h => !h.Calls("Error").Any() && h.Calls("Diag").Any()).ToList();
-        var readout = general.Where(h => !h.Calls("Error").Any() && !h.Calls("Diag").Any()).ToList();
-        Assert.Equal(3, answering.Count);
-        Assert.Equal(2, recording.Count);
-        var inAnswer = Assert.Single(readout);
+        static string Where((string Module, CatchClauseSyntax Handler) entry)
+            => $"{entry.Module}:{entry.Handler.GetLocation().GetLineSpan().StartLinePosition.Line + 1}";
+        // Not a count, a floor: an empty corpus, or a host stripped of its
+        // handlers, must not read green. The host keeps its five (the
+        // dispatch, the marshal, the response write, the accept loop and the
+        // per-command infrastructure catch); a module below names itself.
+        Assert.NotEmpty(general);
+
+        var answering = general.Where(e => e.Handler.Calls("Error").Any()).ToList();
+        var recording = general.Where(e => !e.Handler.Calls("Error").Any() && e.Handler.Calls("Diag").Any()).ToList();
+        var readout = general.Where(e => !e.Handler.Calls("Error").Any() && !e.Handler.Calls("Diag").Any()).ToList();
+        // Every shape stays lived-in somewhere. The host floor below only
+        // guarantees the host's own handlers, so a refactor that moves a whole
+        // shape out of every module (the readout, say, when the palette
+        // readout is pulled into a module of its own and that module stops
+        // being embedded) would lose a class of error handling and the floor
+        // would still pass. Checked before the floor, so a shape lost from the
+        // host is named as the shape it is and not as a smaller host.
+        Assert.True(answering.Any(),
+            "no general handler answers a client through Error any more: the shape that reports a "
+            + "fault back to the caller is gone from every module");
+        Assert.True(recording.Any(),
+            "no general handler records through Diag any more: the shape that keeps a fault on the "
+            + "record when no client is left to answer is gone from every module");
+        Assert.True(readout.Any(),
+            "no general handler reports beside the rest of an answer any more (the readout shape: "
+            + "Describe in an assignment, a sentinel in the reply, or a relay): it is gone from every module");
+
+        const string host = "Testing.TestSeam.cs";
+        var byModule = general.GroupBy(entry => entry.Module).ToDictionary(g => g.Key, g => g.Count());
+        Assert.True(byModule.GetValueOrDefault(host) >= 5,
+            $"the host carries {byModule.GetValueOrDefault(host)} general handlers, expected at least 5: "
+            + string.Join(", ", byModule.Select(pair => $"{pair.Key}={pair.Value}")));
         // Matched on the callee, receiver allowed: the readout lives in the
         // palette module and reaches Describe as TestSeam.Describe, while a
         // handler in the host spells it bare. What must hold in both is that
         // the text put in the answer is Describe's, not the bare message.
-        Assert.Contains(inAnswer.DescendantNodes().OfType<AssignmentExpressionSyntax>(),
+        static bool Described(CatchClauseSyntax handler)
+            => handler.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+                .Any(a => a.Right.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>()
+                    .Any(i => (i.CalleeText() is "Describe" or "TestSeam.Describe")
+                              && i.ArgumentList.Arguments.Count == 1
+                              && i.ArgumentList.Arguments[0].ToString() == "ex"));
+        // A best-effort read that failed writes its sentinel straight into
+        // the answer's JSON, where the sentinel IS the failure's description
+        // and a type name has nothing to add.
+        static bool Degraded(CatchClauseSyntax handler)
+            => handler.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                .Any(i => i.Expression.ToString().StartsWith("json.Write", StringComparison.Ordinal)
+                          && i.ArgumentList.Arguments.Any(
+                              a => a.ToString().Contains("-1", StringComparison.Ordinal)));
+        // A relay: the handler hands the exception to the task its caller is
+        // awaiting (TrySetException / SetException), and that caller's own
+        // general handler reports it through one of the shapes above. This is
+        // not a swallow: the fault travels to the client with its type, one
+        // hop later, which is the shape a timer tick or a callback has to take
+        // when it has no client of its own to answer. Both shapes answer; a
+        // handler doing none of these swallows the exception silently, and
+        // that is the defect this pin exists for.
+        static bool Relayed(CatchClauseSyntax handler)
+            => handler.CallsEndingWith("TrySetException").Concat(handler.CallsEndingWith("SetException"))
+                .Any(i => i.ArgumentList.Arguments.Count == 1
+                          && i.ArgumentList.Arguments[0].ToString() == "ex");
+        foreach (var entry in answering)
+        {
+            Assert.True(entry.Handler.Call("Error").Arg(1) == "Describe(ex)",
+                $"{Where(entry)}: an answering handler reports '{entry.Handler.Call("Error").Arg(1)}' where Describe(ex) belongs, "
+                + "so a failure is reported without its type");
+        }
+        foreach (var entry in recording)
+        {
+            var diag = Assert.Single(entry.Handler.Calls("Diag"));
+            Assert.True(diag.ToString().Contains("Describe(ex)", StringComparison.Ordinal),
+                $"{Where(entry)}: a recording handler writes Diag without Describe(ex), "
+                + "so an empty-message exception leaves no type behind");
+        }
+        foreach (var entry in readout)
+        {
+            Assert.True(Described(entry.Handler) || Degraded(entry.Handler) || Relayed(entry.Handler),
+                $"{Where(entry)}: a general handler answers with neither Describe(ex), a sentinel written into the reply, "
+                + "nor a relay to the awaiting caller's handler: it swallows the exception without a type and without a "
+                + "visible degradation");
+        }
+        // The fork's own readout is named, so its loss is a failure rather
+        // than a smaller bucket: the palette module keeps every other field
+        // when one cannot be taken, and puts Describe's text into the answer's
+        // lookError. Matched on the callee, receiver allowed: the palette
+        // reaches Describe as TestSeam.Describe, while a handler in the host
+        // spells it bare.
+        var paletteReadout = readout.Where(e => e.Module == "Testing.TestSeamPaletteOps.cs").ToList();
+        Assert.True(paletteReadout.Count == 1,
+            $"the palette readout is {paletteReadout.Count} where 1 belongs: a composed tier may add handlers, "
+            + "but the fork's own readout must stay exactly once");
+        var inAnswer = paletteReadout[0];
+        Assert.Contains(inAnswer.Handler.DescendantNodes().OfType<AssignmentExpressionSyntax>(),
             a => a.Right.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>()
                 .Any(i => (i.CalleeText() is "Describe" or "TestSeam.Describe")
                           && i.ArgumentList.Arguments.Count == 1
                           && i.ArgumentList.Arguments[0].ToString() == "ex"));
-        foreach (var handler in answering)
-        {
-            Assert.Equal("Describe(ex)", handler.Call("Error").Arg(1));
-        }
-        foreach (var handler in recording)
-        {
-            var diag = Assert.Single(handler.Calls("Diag"));
-            Assert.Contains("Describe(ex)", diag.ToString());
-        }
 
         // Describe leads with the type, whatever the message turns out to
         // be, and reaches for the frame that threw.
@@ -1159,8 +1245,18 @@ public class TestSeamWiringTests
     /// Every seam source under Testing/, discovered from the embedded corpus
     /// rather than a hand-kept list: a new module is swept the day it lands.
     /// For sweeps whose claim is about the whole seam rather than one file.
+    /// Each source comes with the dotted tail it was loaded from, so a sweep
+    /// can name the module a finding sits in.
+    ///
+    /// The handler sweep over this corpus asserts no count. The corpus is
+    /// whatever the tier composed, and a composed tier carries handlers of
+    /// its own, so a number pinned here would be the fork's shape enforced on
+    /// every tier. Instead the sweep is guarded three ways: it refuses an
+    /// empty result and a host with fewer than its five handlers (below), it
+    /// requires every module named below to be present (the floor that
+    /// follows), and it holds each handler it finds to the rule of its shape.
     /// </summary>
-    private static IEnumerable<ShellSource> SeamModules()
+    private static IEnumerable<(string Tail, ShellSource Source)> SeamModules()
     {
         var tails = ShellSource.AllUnder("Ghostty.Tests.Interop.Sources.Ghostty.Testing.")
             .Select(entry => entry.Tail)
@@ -1169,9 +1265,9 @@ public class TestSeamWiringTests
             .OrderBy(tail => tail, StringComparer.Ordinal)
             .ToList();
         Assert.Contains("Testing.TestSeam.cs", tails);
-        // Every op module, by name. The sweeps over this corpus pin counts
-        // (the unfiltered catch handlers, the bare-message sites), and a
-        // count over a corpus that lost a module is a count over less code:
+        // Every op module, by name. The sweeps over this corpus claim the
+        // whole seam (every general handler, every bare-message site), and a
+        // sweep over a corpus that lost a module is a sweep over less code:
         // a module that stopped being embedded would turn every sweep green
         // without ever being read. Load then refuses a tail that matches
         // nothing, so the corpus and the names cannot drift apart quietly.
@@ -1186,7 +1282,7 @@ public class TestSeamWiringTests
         {
             Assert.Contains(module, tails);
         }
-        return tails.Select(ShellSource.Load);
+        return tails.Select(tail => (tail, ShellSource.Load(tail)));
     }
 
     /// <summary>The one method, property or field with this name in the file.</summary>
