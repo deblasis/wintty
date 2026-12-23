@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Linq;
 using Ghostty.Core.Notifications;
 using Ghostty.Core.Tabs;
 using Ghostty.Core.Taskbar;
@@ -33,18 +32,18 @@ public class TaskbarAttentionCoordinatorTests
     }
 
     [Fact]
-    public void Bell_while_unfocused_shows_badge_and_notice()
+    public void Bell_while_unfocused_shows_badge_without_notice()
     {
         var (_, hosts, sink, notices, coord) = New();
         coord.SetFocused(false);
         hosts[0].RaiseBellRang(Ghostty.Tests.Bell.BellFixtures.All);
         Assert.Equal(TaskbarBadgeKind.Bell, sink.Current);
-        // Namespaced by a per-arbiter scope, so match the shape rather than
-        // the literal: two windows must not share a key, or the second
-        // window's notice is deduped away and its dot has nothing behind it.
-        var key = Assert.Single(notices.Active).DedupKey;
-        Assert.StartsWith("badge:", key);
-        Assert.EndsWith(":bell", key);
+        // The taskbar badge is the signal; the toast only repeated what the
+        // badge already says, so a background bell raises no notice at all.
+        Assert.Empty(notices.Active);
+        // The badge's title is the overlay's alt text; pin it reaching the
+        // sink so blanking it fails here and not in the screen reader.
+        Assert.Equal("Bell", Assert.Single(sink.Writes).Description);
     }
 
     [Fact]
@@ -71,14 +70,14 @@ public class TaskbarAttentionCoordinatorTests
     }
 
     [Fact]
-    public void Focus_clears_the_badge_but_keeps_the_notice()
+    public void Focus_clears_the_badge()
     {
         var (_, hosts, sink, notices, coord) = New();
         coord.SetFocused(false);
         hosts[0].RaiseBellRang(Ghostty.Tests.Bell.BellFixtures.All);
         coord.SetFocused(true);
         Assert.Null(sink.Current);
-        Assert.Single(notices.Active);
+        Assert.Empty(notices.Active);
     }
 
     [Fact]
@@ -108,9 +107,9 @@ public class TaskbarAttentionCoordinatorTests
         coord.SetFocused(false);
         hosts[0].RaiseBellRang(Ghostty.Tests.Bell.BellFixtures.All);
         coord.SetFocused(true);
-        notices.Dismiss(notices.Active.Single());
         coord.SetFocused(false);
         hosts[0].RaiseBellRang(Ghostty.Tests.Bell.BellFixtures.All);
         Assert.Equal(TaskbarBadgeKind.Bell, sink.Current);
+        Assert.Empty(notices.Active);
     }
 }
