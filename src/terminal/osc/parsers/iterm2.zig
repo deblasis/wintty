@@ -390,10 +390,9 @@ pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
 
         .Capabilities => {
             // Bare-key query only. ANY value after `=` is the response
-            // shape `Capabilities=<list>`, empty list included: this
-            // build's reply is an empty list, and answering a sequence
-            // shaped like a reply would let a terminal's own reply, or
-            // another terminal's, be answered again.
+            // shape `Capabilities=<list>`: answering a sequence shaped
+            // like a reply would let a terminal's own reply, or another
+            // terminal's, be answered again.
             if (value_ != null) {
                 parser.command = .invalid;
                 return null;
