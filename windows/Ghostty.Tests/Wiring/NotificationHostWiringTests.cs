@@ -293,17 +293,21 @@ public sealed class NotificationHostWiringTests
             decision.Count == 1,
             $"expected exactly one local in RemoveBar holding BarHasFocus(bar), found {decision.Count}");
 
-        // Asked while the bar is still in the tree: once its element is
-        // gone, FocusManager no longer reports focus inside it.
-        var removal = block.DescendantNodes().OfType<InvocationExpressionSyntax>()
-            .Where(i => i.Expression.ToString() == "Stack.Children.Remove")
+        // Asked before the bar closes or leaves the tree. IsOpen = false
+        // collapses the bar's content, which moves focus off an action or
+        // the close button at once: a read after it reports no focus for
+        // exactly the bars this hand-back is for.
+        var leaving = block.DescendantNodes()
+            .Where(n => n is AssignmentExpressionSyntax a && a.Left.ToString() == "bar.IsOpen"
+                || n is InvocationExpressionSyntax i && i.Expression.ToString() == "Stack.Children.Remove")
             .ToList();
         Assert.True(
-            removal.Count == 1,
-            $"expected exactly one Stack.Children.Remove in RemoveBar, found {removal.Count}");
-        Assert.True(
-            decision[0].SpanStart < removal[0].SpanStart,
-            "BarHasFocus must be read before the bar leaves the tree");
+            leaving.Count == 2,
+            "expected RemoveBar to close the bar once and remove it once, found "
+            + $"[{string.Join(", ", leaving)}]");
+        Assert.All(leaving, step => Assert.True(
+            decision[0].SpanStart < step.SpanStart,
+            $"BarHasFocus must be read before `{step}`, which takes focus out of the bar"));
 
         // FocusReturn?.Invoke() is a conditional-access expression: the
         // receiver ("FocusReturn") belongs to the ConditionalAccessExpression,
