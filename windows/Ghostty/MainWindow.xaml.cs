@@ -5305,8 +5305,9 @@ public sealed partial class MainWindow : Window
             // A turn later, and only while focus is still where the bar left
             // it: the click that brought the user back may have put it on a
             // button, and a button that loses focus drops its click. WinUI
-            // leaves focus on a button too (the app icon), and a click on
-            // that one moves nothing: it shows only as the button being down.
+            // leaves focus on a button too (the app icon, or the toggle of
+            // the vertical tab strip), and a click on that one moves
+            // nothing: it shows only as the button being down.
             DispatcherQueue.TryEnqueue(() =>
             {
                 if (ReferenceEquals(FocusedElement(), left) && left is not ButtonBase { IsPressed: true })
