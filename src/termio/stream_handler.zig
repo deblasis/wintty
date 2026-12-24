@@ -165,6 +165,21 @@ pub const StreamHandler = struct {
     /// (OSC 5522) write transaction; exceeding it aborts with EFBIG.
     clipboard_write_limit: usize,
 
+    /// Whether programs may show desktop notifications
+    /// (`desktop-notifications`). The surface drops notifications when
+    /// false, so the capability reply withholds `No`.
+    desktop_notifications: bool = true,
+
+    /// Whether mouse reporting is enabled (`mouse-reporting`). The surface
+    /// sends no mouse reports when false, so the capability reply withholds
+    /// `M`.
+    mouse_reporting: bool = true,
+
+    /// Whether OSC 9;4 progress reports are enabled (`progress-style`).
+    /// When false the report is ignored and the capability reply withholds
+    /// `P`.
+    progress_style: bool = true,
+
     /// Whether a program running in the terminal is allowed to put it
     /// into tmux control mode.
     tmux_control_mode: bool,
@@ -381,6 +396,9 @@ pub const StreamHandler = struct {
         self.bold_color = config.bold_color;
         self.clipboard_write = config.clipboard_write;
         self.clipboard_write_limit = config.clipboard_write_limit;
+        self.desktop_notifications = config.desktop_notifications;
+        self.mouse_reporting = config.mouse_reporting;
+        self.progress_style = config.progress_style;
         self.tmux_control_mode = config.tmux_control_mode;
         self.vt_window_resize_allowed = config.vt_window_resize_allowed;
         self.enquiry_response = config.enquiry_response;
@@ -1306,11 +1324,12 @@ pub const StreamHandler = struct {
                 },
             }),
 
-            // Enabling the mode reports the scheme in use now. Unforced:
-            // the mode was just set above, and that is what lets the
-            // report through on the termio thread.
+            // Enabling the mode reports the scheme in use now. The report is
+            // forced: a program can reset the mode before the termio thread
+            // drains the mailbox, and what was asked for is a report for the
+            // enable, not a check of the mode's value when it is written.
             .report_color_scheme => if (enabled) self.messageWriter(.{
-                .color_scheme_report = .{ .force = false },
+                .color_scheme_report = .{ .force = true },
             }),
 
             .focus_event => if (enabled) self.messageWriter(.{
@@ -2718,13 +2737,21 @@ pub const StreamHandler = struct {
     ///   - T3: direct colour, both `38;2;r;g;b` and the colon form;
     ///   - Cw: clipboard writes, only while `clipboard-write` is not deny;
     ///   - Lr: DECSLRM;
-    ///   - M: mouse reporting;
+    ///   - M: mouse reporting, only while `mouse-reporting` is enabled;
     ///   - Sc7: DECSCUSR, all seven cursor styles (shapes 1-6 and default);
     ///   - U: basic Unicode;
     ///   - Ts3: title stacks and title setting;
-    ///   - B, F, Gs, Go, Sy, H, No, Sx, P: bracketed paste, focus
-    ///     reporting, strikethrough, overline, synchronized output,
-    ///     hyperlinks, notifications, sixel, and progress (OSC 9;4).
+    ///   - B, F, Gs, Go, Sy, H: bracketed paste, focus reporting,
+    ///     strikethrough, overline, synchronized output, and hyperlinks;
+    ///   - No: notifications, only while `desktop-notifications` is enabled;
+    ///   - Sx: sixel;
+    ///   - P: progress (OSC 9;4), only while `progress-style` is enabled.
+    ///
+    /// iTerm2's table gives `F` two meanings at two positions: focus
+    /// reporting after B, and File after Sx. Only inline
+    /// `OSC 1337;File=inline=1` transmissions are honoured and the
+    /// download-to-disk form has no analog, so the second `F` is omitted;
+    /// the `F` above is focus reporting only.
     ///
     /// `Aw` is omitted because ambiguous width renders as one cell and
     /// `Uw` because there is no Unicode version to state. Cell-size
@@ -2737,17 +2764,27 @@ pub const StreamHandler = struct {
         self: *StreamHandler,
         query: terminal.osc.Iterm2ReportCapabilities,
     ) !void {
-        const capabilities = if (self.clipboard_write != .deny)
-            "T3CwLrMSc7UTs3BFGsGoSyHNoSxP"
-        else
-            "T3LrMSc7UTs3BFGsGoSyHNoSxP";
         var buf: [128]u8 = undefined;
-        const reply = try std.mem.print(
-            &buf,
-            "\x1b]1337;Capabilities={s}{s}",
-            .{ capabilities, query.terminator.string() },
-        );
-        const msg = try termio.Message.writeReq(self.alloc, reply);
+        var len: usize = 0;
+        const append = struct {
+            fn bytes(dst: []u8, at: *usize, text: []const u8) void {
+                @memcpy(dst[at.*..][0..text.len], text);
+                at.* += text.len;
+            }
+        };
+
+        append.bytes(&buf, &len, "\x1b]1337;Capabilities=");
+        append.bytes(&buf, &len, "T3");
+        if (self.clipboard_write != .deny) append.bytes(&buf, &len, "Cw");
+        append.bytes(&buf, &len, "Lr");
+        if (self.mouse_reporting) append.bytes(&buf, &len, "M");
+        append.bytes(&buf, &len, "Sc7UTs3BFGsGoSyH");
+        if (self.desktop_notifications) append.bytes(&buf, &len, "No");
+        append.bytes(&buf, &len, "Sx");
+        if (self.progress_style) append.bytes(&buf, &len, "P");
+        append.bytes(&buf, &len, query.terminator.string());
+
+        const msg = try termio.Message.writeReq(self.alloc, buf[0..len]);
         self.messageWriter(msg);
     }
 
@@ -3842,6 +3879,66 @@ test "OSC 1337: the capabilities reply advertises the supported codes" {
     try testing.expectEqualStrings(
         "\x1b]1337;Capabilities=T3LrMSc7UTs3BFGsGoSyHNoSxP\x07",
         denied.items,
+    );
+}
+
+test "OSC 1337: the capabilities reply withholds features disabled by config" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // Each setting removes only the code for the feature it disables.
+    th.handler.mouse_reporting = false;
+    th.handler.desktop_notifications = false;
+    th.handler.progress_style = false;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrSc7UTs3BFGsGoSyHSx\x07",
+        answered.items,
+    );
+    answered.clearRetainingCapacity();
+
+    th.handler.mouse_reporting = true;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHSx\x07",
+        answered.items,
+    );
+    answered.clearRetainingCapacity();
+
+    th.handler.desktop_notifications = true;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHNoSx\x07",
+        answered.items,
+    );
+    answered.clearRetainingCapacity();
+
+    th.handler.progress_style = true;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHNoSxP\x07",
+        answered.items,
+    );
+
+    // Clipboard deny still withholds Cw beside the disabled settings.
+    th.handler.clipboard_write = .deny;
+    th.handler.desktop_notifications = false;
+    answered.clearRetainingCapacity();
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3LrMSc7UTs3BFGsGoSyHSxP\x07",
+        answered.items,
     );
 }
 
@@ -5491,8 +5588,8 @@ test "mode 2031: enabling it reports the color scheme once" {
     // Enabling the mode stores it and asks for the current scheme, the
     // same way mode 2033 reports visibility when it is enabled. The
     // report itself is written by the termio thread from the surface's
-    // theme, so what the handler queues is the request, unforced: it is
-    // the mode, which was just set, that lets it through.
+    // theme, so what the handler queues is the request, forced: the mode
+    // may be reset before the termio thread drains the mailbox.
     th.feed("\x1b[?2031h");
     try testing.expect(th.term.modes.get(.report_color_scheme));
 
@@ -5500,12 +5597,23 @@ test "mode 2031: enabling it reports the color scheme once" {
         return error.TestUnexpectedResult;
     defer msg.deinit();
     try testing.expect(msg == .color_scheme_report);
-    try testing.expectEqual(false, msg.color_scheme_report.force);
+    try testing.expectEqual(true, msg.color_scheme_report.force);
     try testing.expect(th.termio_mailbox.spsc.queue.pop(global.io()) == null);
 
     // Disabling the mode stores that and says nothing.
     th.feed("\x1b[?2031l");
     try testing.expect(!th.term.modes.get(.report_color_scheme));
+    try testing.expect(th.termio_mailbox.spsc.queue.pop(global.io()) == null);
+
+    // Enable and reset in one write still reports the enable: the queued
+    // request carries force, so the reset cannot suppress it later.
+    th.feed("\x1b[?2031h\x1b[?2031l");
+    try testing.expect(!th.term.modes.get(.report_color_scheme));
+    const reset_msg = th.termio_mailbox.spsc.queue.pop(global.io()) orelse
+        return error.TestUnexpectedResult;
+    defer reset_msg.deinit();
+    try testing.expect(reset_msg == .color_scheme_report);
+    try testing.expectEqual(true, reset_msg.color_scheme_report.force);
     try testing.expect(th.termio_mailbox.spsc.queue.pop(global.io()) == null);
 }
 
