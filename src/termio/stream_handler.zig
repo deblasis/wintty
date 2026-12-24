@@ -2711,19 +2711,25 @@ pub const StreamHandler = struct {
 
     /// iTerm2 OSC 1337 Capabilities query.
     ///
-    /// The reply is an EMPTY list: this build advertises none of iTerm2's
-    /// capability codes, a product choice recorded in the batch ledger.
     /// iTerm2 defines the list as concatenated codes from a fixed table
     /// (T, Cw, Lr, M, Sc, U, Aw, Uw, Ts, B, F, Gs, Go, Sy, H, No, Sx, P),
-    /// and a code may be present only for a feature the build honours.
-    /// Several of those features exist here (mouse, bracketed paste,
-    /// focus, OSC 8, DECSCUSR), so the empty list under-advertises rather
-    /// than claiming they are absent. Cell-size reporting is a separate
-    /// iTerm2 escape (`OSC 1337 ; ReportCellSize`) and has no entry in the
-    /// table; `ReportCellSize` was sent here before, and by the table's
-    /// grammar it reads as three unknown features, so it advertised
-    /// nothing a client could use. Its absence implies the feature is not
-    /// advertised.
+    /// and a code is present only for a feature the build honours. This
+    /// build emits them in that order:
+    ///   - T3: direct colour, both `38;2;r;g;b` and the colon form;
+    ///   - Cw: clipboard writes, only while `clipboard-write` is not deny;
+    ///   - Lr: DECSLRM;
+    ///   - M: mouse reporting;
+    ///   - Sc7: DECSCUSR, all seven cursor styles (shapes 1-6 and default);
+    ///   - U: basic Unicode;
+    ///   - Ts3: title stacks and title setting;
+    ///   - B, F, Gs, Go, Sy, H, No, Sx, P: bracketed paste, focus
+    ///     reporting, strikethrough, overline, synchronized output,
+    ///     hyperlinks, notifications, sixel, and progress (OSC 9;4).
+    ///
+    /// `Aw` is omitted because ambiguous width renders as one cell and
+    /// `Uw` because there is no Unicode version to state. Cell-size
+    /// reporting is a separate iTerm2 escape (`OSC 1337 ; ReportCellSize`)
+    /// and has no entry in the table.
     ///
     /// The reply ends the way the request did: a program that ends with ST
     /// may be reading for ST and never consume a BEL.
@@ -2731,11 +2737,15 @@ pub const StreamHandler = struct {
         self: *StreamHandler,
         query: terminal.osc.Iterm2ReportCapabilities,
     ) !void {
-        var buf: [64]u8 = undefined;
+        const capabilities = if (self.clipboard_write != .deny)
+            "T3CwLrMSc7UTs3BFGsGoSyHNoSxP"
+        else
+            "T3LrMSc7UTs3BFGsGoSyHNoSxP";
+        var buf: [128]u8 = undefined;
         const reply = try std.mem.print(
             &buf,
-            "\x1b]1337;Capabilities={s}",
-            .{query.terminator.string()},
+            "\x1b]1337;Capabilities={s}{s}",
+            .{ capabilities, query.terminator.string() },
         );
         const msg = try termio.Message.writeReq(self.alloc, reply);
         self.messageWriter(msg);
@@ -3762,22 +3772,77 @@ test "OSC 99: the o= occasion decides whether a notification is shown" {
     }
 }
 
-test "OSC 1337: the capabilities query is answered with an empty list" {
+test "OSC 1337: the capabilities query is answered with the supported list" {
     const testing = std.testing;
 
     var th: TestHandler = undefined;
     try th.init(testing.allocator);
     defer th.deinit(testing.allocator);
 
-    // The form terminfo.dev's osc1337-capabilities sends. The list is
-    // empty because this build honours none of iTerm2's capability codes:
-    // cell-size reporting is a separate escape and has no code.
+    // The form terminfo.dev's osc1337-capabilities sends. Clipboard
+    // writes are allowed by default in this harness, so Cw is present.
+    // Cell-size reporting is a separate escape and has no code.
     th.feed("\x1b]1337;Capabilities\x07");
 
     var answered: std.ArrayList(u8) = .empty;
     defer answered.deinit(testing.allocator);
     try th.ptyWrites(&answered, testing.allocator);
-    try testing.expectEqualStrings("\x1b]1337;Capabilities=\x07", answered.items);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHNoSxP\x07",
+        answered.items,
+    );
+}
+
+test "OSC 1337: the capabilities reply advertises the supported codes" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    const prefix = "\x1b]1337;Capabilities=";
+
+    // BEL-terminated query: the list is non-empty and carries the codes
+    // for the features this build honours, in iTerm2's table order.
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expect(std.mem.startsWith(u8, answered.items, prefix));
+    try testing.expect(std.mem.endsWith(u8, answered.items, "\x07"));
+    const bel_list = answered.items[prefix.len .. answered.items.len - 1];
+    try testing.expect(bel_list.len > 0);
+    for ([_][]const u8{
+        "T3", "Cw", "Lr", "M",  "Sc7", "U",  "Ts3", "B",
+        "F",  "Gs", "Go", "Sy", "H",   "No", "Sx",  "P",
+    }) |code| {
+        try testing.expect(std.mem.indexOf(u8, bel_list, code) != null);
+    }
+    // Ambiguous width and Unicode version are not advertised: this build
+    // renders ambiguous as one cell and has no version to state.
+    try testing.expect(std.mem.indexOf(u8, bel_list, "Aw") == null);
+    try testing.expect(std.mem.indexOf(u8, bel_list, "Uw") == null);
+
+    // ST-terminated query still ends with ST and carries the same list.
+    var st: std.ArrayList(u8) = .empty;
+    defer st.deinit(testing.allocator);
+    th.feed("\x1b]1337;Capabilities\x1b\\");
+    try th.ptyWrites(&st, testing.allocator);
+    try testing.expect(std.mem.startsWith(u8, st.items, prefix));
+    try testing.expect(std.mem.endsWith(u8, st.items, "\x1b\\"));
+    try testing.expectEqualStrings(bel_list, st.items[prefix.len .. st.items.len - 2]);
+
+    // Clipboard denied: Cw is withheld, everything else stays.
+    th.handler.clipboard_write = .deny;
+    var denied: std.ArrayList(u8) = .empty;
+    defer denied.deinit(testing.allocator);
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&denied, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3LrMSc7UTs3BFGsGoSyHNoSxP\x07",
+        denied.items,
+    );
 }
 
 test "OSC 1337: the reply ends with the terminator the query used" {
@@ -3795,7 +3860,10 @@ test "OSC 1337: the reply ends with the terminator the query used" {
     var answered: std.ArrayList(u8) = .empty;
     defer answered.deinit(testing.allocator);
     try th.ptyWrites(&answered, testing.allocator);
-    try testing.expectEqualStrings("\x1b]1337;Capabilities=\x1b\\", answered.items);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHNoSxP\x1b\\",
+        answered.items,
+    );
 }
 
 test "OSC 1337: a capabilities reply-shaped sequence is not answered" {
