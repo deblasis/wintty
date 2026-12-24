@@ -1306,6 +1306,13 @@ pub const StreamHandler = struct {
                 },
             }),
 
+            // Enabling the mode reports the scheme in use now. Unforced:
+            // the mode was just set above, and that is what lets the
+            // report through on the termio thread.
+            .report_color_scheme => if (enabled) self.messageWriter(.{
+                .color_scheme_report = .{ .force = false },
+            }),
+
             .focus_event => if (enabled) self.messageWriter(.{
                 .focused = self.terminal.flags.focused,
             }),
@@ -5405,6 +5412,33 @@ test "CSI > 4: the apprt sets modifyOtherKeys mode 3, and only mode 3, from CSI 
     th.feed("\x1b[>4;0m");
     try testing.expect(!th.term.flags.modify_other_keys_3);
     try testing.expect(!th.term.flags.modify_other_keys_2);
+}
+
+test "mode 2031: enabling it reports the color scheme once" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // Enabling the mode stores it and asks for the current scheme, the
+    // same way mode 2033 reports visibility when it is enabled. The
+    // report itself is written by the termio thread from the surface's
+    // theme, so what the handler queues is the request, unforced: it is
+    // the mode, which was just set, that lets it through.
+    th.feed("\x1b[?2031h");
+    try testing.expect(th.term.modes.get(.report_color_scheme));
+
+    const msg = th.termio_mailbox.spsc.queue.pop(global.io()) orelse
+        return error.TestUnexpectedResult;
+    defer msg.deinit();
+    try testing.expect(msg == .color_scheme_report);
+    try testing.expectEqual(false, msg.color_scheme_report.force);
+    try testing.expect(th.termio_mailbox.spsc.queue.pop(global.io()) == null);
+
+    // Disabling the mode stores that and says nothing.
+    th.feed("\x1b[?2031l");
+    try testing.expect(!th.term.modes.get(.report_color_scheme));
+    try testing.expect(th.termio_mailbox.spsc.queue.pop(global.io()) == null);
 }
 
 test "DECCOLM resizes the grid and asks the surface to follow" {
