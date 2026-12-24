@@ -259,6 +259,71 @@ public sealed class NotificationHostWiringTests
             .ToList();
 
     /// <summary>
+    /// Every window shows the same notice, so one can leave a window the
+    /// user is not in. Focus() activates the window it is called in, so a
+    /// hand-back there has to wait until the user is back, or a notice
+    /// timing out takes the keyboard from the window being typed in.
+    /// </summary>
+    [Fact]
+    public void ABackgroundWindow_WaitsForTheUserBeforeItTakesFocusBack()
+    {
+        var window = ShellSource.Load("MainWindow.xaml.cs");
+        var wired = window.Root.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+            .Where(a => a.Left.ToString() == "NotificationHost.FocusReturn")
+            .Select(a => a.Right.ToString())
+            .ToList();
+        Assert.True(
+            wired.SequenceEqual(new[] { "ReturnFocusFromNotice", "null" }),
+            "the notice host's hand-back must go through ReturnFocusFromNotice, and be dropped on "
+            + $"teardown; found [{string.Join(", ", wired)}]");
+
+        var handBack = window.Method("ReturnFocusFromNotice");
+        var onReturn = Assert.Single(
+            handBack.DescendantNodes().OfType<LocalFunctionStatementSyntax>(),
+            f => f.Identifier.ValueText == "OnReturn");
+        var calls = handBack.Calls("FocusActiveLeaf");
+        Assert.True(calls.Count == 2, $"expected one hand-back now and one later, found {calls.Count}");
+
+        // Now, behind the question whether this window is the active one.
+        var now = Assert.Single(calls, c => !c.Ancestors().Contains(onReturn));
+        var gate = now.Ancestors().OfType<IfStatementSyntax>().FirstOrDefault();
+        Assert.True(
+            gate?.Condition.ToString()
+                == "PInvoke.GetActiveWindow() == new HWND(WindowNative.GetWindowHandle(this))"
+            && gate.Statement.DescendantNodes().OfType<ReturnStatementSyntax>().Any(),
+            $"only the active window may take focus at once; found the gate '{gate?.Condition}'");
+
+        // Otherwise once, on the next activation. Going to the background is
+        // an Activated event too, and must not spend it.
+        static bool Is(AssignmentExpressionSyntax a, SyntaxKind kind) =>
+            a.IsKind(kind) && a.Left.ToString() == "Activated" && a.Right.ToString() == "OnReturn";
+        var subscribes = handBack.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+            .Count(a => Is(a, SyntaxKind.AddAssignmentExpression));
+        Assert.True(subscribes == 1, "a background window must wait for its next activation");
+        var body = onReturn.Body!.Statements;
+        Assert.True(
+            body[0] is IfStatementSyntax { Statement: ReturnStatementSyntax } guard
+            && guard.Condition.ToString()
+                == "args.WindowActivationState == WindowActivationState.Deactivated",
+            $"a Deactivated event must not count as the user coming back; found '{body[0]}'");
+        Assert.True(
+            onReturn.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+                .Count(a => Is(a, SyntaxKind.SubtractAssignmentExpression)) == 1,
+            "the wait must end with the first activation");
+
+        // And then only if nothing has moved focus since, asked a turn
+        // later so the click that brought the user back is counted.
+        var later = Assert.Single(calls, c => c.Ancestors().Contains(onReturn));
+        var unmoved = later.Ancestors().OfType<IfStatementSyntax>().FirstOrDefault();
+        Assert.True(
+            unmoved?.Condition.ToString() == "ReferenceEquals(FocusedElement(), left)"
+            && unmoved.Ancestors().OfType<InvocationExpressionSyntax>()
+                .Any(i => i.CalleeText() == "DispatcherQueue.TryEnqueue"),
+            "a returning user's own click must keep the focus it took; found the condition "
+            + $"'{unmoved?.Condition}'");
+    }
+
+    /// <summary>
     /// The hand-back is owed exactly when the bar holds focus as it leaves.
     /// An unconditional one steals focus on every dismissal, including a
     /// notice the user never focused or has since moved off. One that also
