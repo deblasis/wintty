@@ -1092,9 +1092,18 @@ pub const StreamHandler = struct {
     }
 
     pub fn setModifyKeyFormat(self: *StreamHandler, format: terminal.ModifyKeyFormat) !void {
+        // Mode 3 (CSI > 4;3 m) is mode 2's reports plus the keys with no
+        // modifier held. The encoder reads the two flags separately, so
+        // each mode sets its own and clears the other's, as the library
+        // handler does. Before this had an arm for mode 3 it fell to the
+        // default and the mode was lost: a plain key kept typing its
+        // character where a program that asked for mode 3 expects
+        // CSI 27 ; 1 ; <cp> ~.
         self.terminal.flags.modify_other_keys_2 = false;
+        self.terminal.flags.modify_other_keys_3 = false;
         switch (format) {
             .other_keys_numeric => self.terminal.flags.modify_other_keys_2 = true,
+            .other_keys_all => self.terminal.flags.modify_other_keys_3 = true,
             else => {},
         }
     }
@@ -5361,6 +5370,41 @@ test "tmux active_window notification is handled" {
     try handler.dcsCommand(&pane);
     try testing.expect(!handler.termio_messaged);
     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
+}
+
+test "CSI > 4: the apprt sets modifyOtherKeys mode 3, and only mode 3, from CSI > 4;3 m" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // The sequence the terminfo suite's modify-other-keys-3 row sends.
+    // The library handler sets the mode 3 flag for it; before the apprt
+    // did too, the encoder read mode 3 as off and a plain key kept typing
+    // its character where the row expects CSI 27 ; 1 ; <cp> ~.
+    th.feed("\x1b[>4;3m");
+    try testing.expect(th.term.flags.modify_other_keys_3);
+    try testing.expect(!th.term.flags.modify_other_keys_2);
+
+    // Mode 2 replaces mode 3, as it does in the library.
+    th.feed("\x1b[>4;2m");
+    try testing.expect(!th.term.flags.modify_other_keys_3);
+    try testing.expect(th.term.flags.modify_other_keys_2);
+
+    // Mode 3 replaces mode 2.
+    th.feed("\x1b[>4;3m");
+    try testing.expect(th.term.flags.modify_other_keys_3);
+    try testing.expect(!th.term.flags.modify_other_keys_2);
+
+    // The reset forms clear both, the way the library's handler does.
+    th.feed("\x1b[>4m");
+    try testing.expect(!th.term.flags.modify_other_keys_3);
+    try testing.expect(!th.term.flags.modify_other_keys_2);
+
+    th.feed("\x1b[>4;3m");
+    th.feed("\x1b[>4;0m");
+    try testing.expect(!th.term.flags.modify_other_keys_3);
+    try testing.expect(!th.term.flags.modify_other_keys_2);
 }
 
 test "DECCOLM resizes the grid and asks the surface to follow" {

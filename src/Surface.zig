@@ -1826,6 +1826,7 @@ fn restartChildInner(self: *Surface) !bool {
         t.flags.mouse_format = .x10;
         t.flags.mouse_shift_capture = .null;
         t.flags.modify_other_keys_2 = false;
+        t.flags.modify_other_keys_3 = false;
         t.flags.shell_redraws_prompt = .true;
 
         t.mouse_shape = .text;
