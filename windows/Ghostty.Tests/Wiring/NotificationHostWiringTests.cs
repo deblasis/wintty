@@ -211,9 +211,9 @@ public sealed class NotificationHostWiringTests
     /// leaves the tree still holding it, and the next keystrokes go nowhere
     /// (#1533). The tab rows' close button refuses focus the same way (see
     /// StripCloseFocusWiringTests) and also leaves the tab order. An action
-    /// must not: WinUI cannot focus a control that is not a tab stop, and
-    /// Enter or Space on the bar itself dismisses the notice, so Tab is the
-    /// keyboard's only way to an action.
+    /// must not: WinUI cannot focus a control that is not a tab stop, and on
+    /// a bar that takes the keyboard (FocusOnShow) Enter and Space dismiss
+    /// the notice, so only Tab leads to an action.
     /// </summary>
     [Fact]
     public void ActionButtons_RefuseFocusFromAClick_AndStayInTheTabOrder()
@@ -284,12 +284,22 @@ public sealed class NotificationHostWiringTests
         var calls = handBack.Calls("FocusActiveLeaf");
         Assert.True(calls.Count == 2, $"expected one hand-back now and one later, found {calls.Count}");
 
-        // Now, behind the question whether this window is the active one.
+        // Now, behind the question whether this window is the active one. A
+        // local standing for either side is read as the value it was given.
+        string Value(ExpressionSyntax side) =>
+            (handBack.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+                .FirstOrDefault(v => v.Identifier.ValueText == side.ToString())?.Initializer?.Value
+                ?? side).ToString();
         var now = Assert.Single(calls, c => !c.Ancestors().Contains(onReturn));
         var gate = now.Ancestors().OfType<IfStatementSyntax>().FirstOrDefault();
         Assert.True(
-            gate?.Condition.ToString()
-                == "PInvoke.GetActiveWindow() == new HWND(WindowNative.GetWindowHandle(this))"
+            gate?.Condition is BinaryExpressionSyntax same
+            && same.IsKind(SyntaxKind.EqualsExpression)
+            && new[] { Value(same.Left), Value(same.Right) }.Order(StringComparer.Ordinal).SequenceEqual(new[]
+            {
+                "PInvoke.GetActiveWindow()",
+                "new HWND(WindowNative.GetWindowHandle(this))",
+            })
             && gate.Statement.DescendantNodes().OfType<ReturnStatementSyntax>().Any(),
             $"only the active window may take focus at once; found the gate '{gate?.Condition}'");
 
@@ -312,11 +322,14 @@ public sealed class NotificationHostWiringTests
             "the wait must end with the first activation");
 
         // And then only if nothing has moved focus since, asked a turn
-        // later so the click that brought the user back is counted.
+        // later so the click that brought the user back is counted. A click
+        // on the very button focus was left on moves nothing, so that button
+        // must not be down either.
         var later = Assert.Single(calls, c => c.Ancestors().Contains(onReturn));
         var unmoved = later.Ancestors().OfType<IfStatementSyntax>().FirstOrDefault();
         Assert.True(
-            unmoved?.Condition.ToString() == "ReferenceEquals(FocusedElement(), left)"
+            unmoved?.Condition.ToString()
+                == "ReferenceEquals(FocusedElement(), left) && left is not ButtonBase { IsPressed: true }"
             && unmoved.Ancestors().OfType<InvocationExpressionSyntax>()
                 .Any(i => i.CalleeText() == "DispatcherQueue.TryEnqueue"),
             "a returning user's own click must keep the focus it took; found the condition "
@@ -393,5 +406,12 @@ public sealed class NotificationHostWiringTests
             "focus must return whenever the bar held it, whatever the notice's FocusOnShow: "
             + $"expected the condition '{decision[0].Identifier.ValueText}', found "
             + $"'{focusCall[0].Condition}'");
+
+        // And only once the bar is gone. A background window notes where
+        // focus went and hands it back when the user finds it still there;
+        // asked any earlier it would note a button that is about to go.
+        Assert.All(leaving, step => Assert.True(
+            focusCall[0].SpanStart > step.SpanStart,
+            $"FocusReturn must come after `{step}`, or a background window never hands focus back"));
     }
 }

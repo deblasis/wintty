@@ -329,8 +329,8 @@ public sealed partial class NotificationHost : UserControl
             // the tab row's close button (VerticalTabNavRow): most actions
             // dismiss the notice, and a button that took focus would leave
             // the tree still holding it. Unlike that button it stays a tab
-            // stop, because Tab is the keyboard's only way to an action:
-            // Enter or Space on the bar itself dismisses the notice.
+            // stop: on a bar that takes the keyboard (FocusOnShow), Enter and
+            // Space dismiss the notice, so only Tab leads to an action.
             AllowFocusOnInteraction = false,
         };
         if (action.IsPrimary && Application.Current.Resources.TryGetValue(
