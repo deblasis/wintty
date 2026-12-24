@@ -1272,15 +1272,6 @@ const test_header: Header = header: {
     };
 };
 
-const test_header_v2: Header = header: {
-    var value = test_header;
-    value.current_modes.win32_input = true;
-    value.saved_modes.win32_input = true;
-    value.default_modes.win32_input = true;
-    value.modify_other_keys_3 = false;
-    break :header value;
-};
-
 const test_header_fixture = test_fixture.parse(
     @embedFile("testdata/terminal-header-v1.hex"),
 );

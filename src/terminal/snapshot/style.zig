@@ -77,13 +77,13 @@ const ColorKind = enum(u8) {
 
 /// Semantic validation errors for one complete style entry buffer.
 const ParseError = error{
-    /// A color kind is not defined by snapshot versions 1 or 2.
+    /// A color kind is not defined by snapshot versions 1 through 3.
     InvalidColorKind,
 
     /// Bytes unused by the selected color kind are not zero.
     InvalidColor,
 
-    /// The encoded underline kind is not defined by snapshot versions 1 or 2.
+    /// The encoded underline kind is not defined by snapshot versions 1 through 3.
     InvalidUnderline,
 
     /// One or more reserved style flag bits are set.

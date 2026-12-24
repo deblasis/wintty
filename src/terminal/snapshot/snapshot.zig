@@ -1016,7 +1016,7 @@ test "snapshot versions preserve existing modes and add newer flags" {
     try testing.expect(!old.terminal.?.modes.default.win32_input);
     try testing.expect(!old.terminal.?.flags.modify_other_keys_3);
 
-    // Version 2 snapshots carry the Win32 input bit but no mode 3 byte.
+    // Version 2 snapshots have no mode 3 byte, so it restores as false.
     var v2_source: std.Io.Reader = .fixed(&test_complete_v2_fixture);
     var v2 = try decode(testing.allocator, testing.io, &v2_source, test_decode_options);
     defer v2.deinit(testing.allocator);
@@ -2347,6 +2347,47 @@ test "complete snapshot decode allocation failures are transactional" {
         .continuation = .{ .bytes = "\x1b[31" },
     });
     try S.exercise(encoded.written());
+}
+
+test "snapshot version 1 ignores the reserved Win32 input bit" {
+    const testing = std.testing;
+
+    // Bit 43 was reserved in version 1. A version 1 snapshot that sets it in
+    // every mode word must restore it cleared.
+    var fixture: [test_complete_v1_fixture.len]u8 = test_complete_v1_fixture;
+    const record_start = envelope.encoded_len;
+    const payload_start = record_start + record.Header.len;
+    for ([_]usize{ 39 + 5, 47 + 5, 55 + 5 }) |offset| {
+        fixture[payload_start + offset] |= 0x08;
+    }
+
+    // The TERMINAL record checksum covers tag, payload length and payload.
+    const payload_len = std.mem.readInt(
+        u32,
+        fixture[record_start + 2 ..][0..4],
+        .little,
+    );
+    var crc = record.Crc32c.init();
+    crc.update(fixture[record_start .. record_start + 6]);
+    crc.update(fixture[payload_start .. payload_start + payload_len]);
+    std.mem.writeInt(
+        u32,
+        fixture[record_start + 6 ..][0..4],
+        crc.final(),
+        .little,
+    );
+
+    var source: std.Io.Reader = .fixed(&fixture);
+    var decoded = try decode(
+        testing.allocator,
+        testing.io,
+        &source,
+        test_decode_options,
+    );
+    defer decoded.deinit(testing.allocator);
+    try testing.expect(!decoded.terminal.?.modes.values.win32_input);
+    try testing.expect(!decoded.terminal.?.modes.saved.win32_input);
+    try testing.expect(!decoded.terminal.?.modes.default.win32_input);
 }
 
 test "incremental decode restores a renderable terminal at READY" {

@@ -201,7 +201,7 @@ pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
         break :resolved .{
             .key = .ReportCellSize,
             // The arguments after the `;`, and none when there is none.
-            .value = raw_key[if (semi) |i| i + 1 else raw_key.len ..],
+            .value = raw_key[if (semi) |i| i + 1 else raw_key.len..],
         };
     };
 
@@ -1505,8 +1505,8 @@ test "OSC: 1337: test numeric key 6 emits iterm2_report_cell_size" {
     // any other argument is not one, a key that is neither is unknown, and
     // an `=` form has the response's shape rather than a query's.
     for ([_][]const u8{
-        "1337;7",     "1337;7;?",   "1337;6;x",   "1337;6;?;x",
-        "1337;6=foo", "1337;6=?",    "1337;6;?=x", "1337;6;?=foo",
+        "1337;7",     "1337;7;?", "1337;6;x",   "1337;6;?;x",
+        "1337;6=foo", "1337;6=?", "1337;6;?=x", "1337;6;?=foo",
     }) |input| {
         var p: Parser = .init(testing.allocator);
         defer p.deinit();

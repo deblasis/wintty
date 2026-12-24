@@ -168,17 +168,30 @@ pub const StreamHandler = struct {
     /// Whether programs may show desktop notifications
     /// (`desktop-notifications`). The surface drops notifications when
     /// false, so the capability reply withholds `No`.
-    desktop_notifications: bool = true,
+    desktop_notifications: bool,
 
     /// Whether mouse reporting is enabled (`mouse-reporting`). The surface
     /// sends no mouse reports when false, so the capability reply withholds
     /// `M`.
-    mouse_reporting: bool = true,
+    mouse_reporting: bool,
 
-    /// Whether OSC 9;4 progress reports are enabled (`progress-style`).
-    /// When false the report is ignored and the capability reply withholds
-    /// `P`.
-    progress_style: bool = true,
+    /// Whether OSC 9;4 progress reports are advertised (`progress-style`).
+    /// The capability reply withholds `P` when false.
+    progress_style: bool,
+
+    /// Per-screen image storage limit in bytes (`image-storage-limit`).
+    /// Zero disables every image protocol, so the capability reply withholds
+    /// `Sx` and DA1 omits sixel.
+    image_storage_limit: usize,
+
+    /// Whether OSC 8 hyperlinks are enabled (`link-osc8`); the capability
+    /// reply withholds `H` when false.
+    link_osc8: bool,
+
+    /// Whether a static window title (`title`) is configured. A static
+    /// title overrides program title changes, so the capability reply
+    /// withholds `Ts3`.
+    static_title: bool,
 
     /// Whether a program running in the terminal is allowed to put it
     /// into tmux control mode.
@@ -399,6 +412,9 @@ pub const StreamHandler = struct {
         self.desktop_notifications = config.desktop_notifications;
         self.mouse_reporting = config.mouse_reporting;
         self.progress_style = config.progress_style;
+        self.image_storage_limit = config.image_storage_limit;
+        self.link_osc8 = config.link_osc8;
+        self.static_title = config.static_title;
         self.tmux_control_mode = config.tmux_control_mode;
         self.vt_window_resize_allowed = config.vt_window_resize_allowed;
         self.enquiry_response = config.enquiry_response;
@@ -1399,13 +1415,18 @@ pub const StreamHandler = struct {
         switch (req) {
             .primary => self.messageWriter(.{
                 // 62 = Level 2 conformance
-                //  4 = Sixel graphics
+                //  4 = Sixel graphics, omitted while image storage is off
                 // 22 = Color text
                 // 52 = Clipboard access
-                .write_stable = if (self.clipboard_write != .deny)
-                    "\x1B[?62;4;22;52c"
+                .write_stable = if (self.image_storage_limit > 0)
+                    if (self.clipboard_write != .deny)
+                        "\x1B[?62;4;22;52c"
+                    else
+                        "\x1B[?62;4;22c"
+                else if (self.clipboard_write != .deny)
+                    "\x1B[?62;22;52c"
                 else
-                    "\x1B[?62;4;22c",
+                    "\x1B[?62;22c",
             }),
 
             .secondary => self.messageWriter(.{
@@ -2740,11 +2761,13 @@ pub const StreamHandler = struct {
     ///   - M: mouse reporting, only while `mouse-reporting` is enabled;
     ///   - Sc7: DECSCUSR, all seven cursor styles (shapes 1-6 and default);
     ///   - U: basic Unicode;
-    ///   - Ts3: title stacks and title setting;
-    ///   - B, F, Gs, Go, Sy, H: bracketed paste, focus reporting,
-    ///     strikethrough, overline, synchronized output, and hyperlinks;
+    ///   - Ts3: title stacks and title setting, only while no static `title`
+    ///     is configured;
+    ///   - B, F, Gs, Go, Sy: bracketed paste, focus reporting, strikethrough,
+    ///     overline, and synchronized output;
+    ///   - H: hyperlinks, only while `link-osc8` is enabled;
     ///   - No: notifications, only while `desktop-notifications` is enabled;
-    ///   - Sx: sixel;
+    ///   - Sx: sixel, only while `image-storage-limit` is above zero;
     ///   - P: progress (OSC 9;4), only while `progress-style` is enabled.
     ///
     /// iTerm2's table gives `F` two meanings at two positions: focus
@@ -2753,8 +2776,9 @@ pub const StreamHandler = struct {
     /// download-to-disk form has no analog, so the second `F` is omitted;
     /// the `F` above is focus reporting only.
     ///
-    /// `Aw` is omitted because ambiguous width renders as one cell and
-    /// `Uw` because there is no Unicode version to state. Cell-size
+    /// `Aw` is omitted because ambiguous width renders as one cell. `Uw` is
+    /// omitted from this reply even though `TERM_FEATURES` states `Uw18`;
+    /// the reply does not encode a Unicode version. Cell-size
     /// reporting is a separate iTerm2 escape (`OSC 1337 ; ReportCellSize`)
     /// and has no entry in the table.
     ///
@@ -2778,9 +2802,12 @@ pub const StreamHandler = struct {
         if (self.clipboard_write != .deny) append.bytes(&buf, &len, "Cw");
         append.bytes(&buf, &len, "Lr");
         if (self.mouse_reporting) append.bytes(&buf, &len, "M");
-        append.bytes(&buf, &len, "Sc7UTs3BFGsGoSyH");
+        append.bytes(&buf, &len, "Sc7U");
+        if (!self.static_title) append.bytes(&buf, &len, "Ts3");
+        append.bytes(&buf, &len, "BFGsGoSy");
+        if (self.link_osc8) append.bytes(&buf, &len, "H");
         if (self.desktop_notifications) append.bytes(&buf, &len, "No");
-        append.bytes(&buf, &len, "Sx");
+        if (self.image_storage_limit > 0) append.bytes(&buf, &len, "Sx");
         if (self.progress_style) append.bytes(&buf, &len, "P");
         append.bytes(&buf, &len, query.terminator.string());
 
@@ -3234,6 +3261,12 @@ const TestHandler = struct {
             .osc_color_report_format = .@"16-bit",
             .clipboard_write = .allow,
             .clipboard_write_limit = 64 * 1024 * 1024,
+            .desktop_notifications = true,
+            .mouse_reporting = true,
+            .progress_style = true,
+            .image_storage_limit = 320 * 1000 * 1000,
+            .link_osc8 = true,
+            .static_title = false,
             .tmux_control_mode = false,
             .xt_checksum_report = false,
             .apc = .{},
@@ -3938,6 +3971,39 @@ test "OSC 1337: the capabilities reply withholds features disabled by config" {
     try th.ptyWrites(&answered, testing.allocator);
     try testing.expectEqualStrings(
         "\x1b]1337;Capabilities=T3LrMSc7UTs3BFGsGoSyHSxP\x07",
+        answered.items,
+    );
+
+    // Zero image storage, a static title, and disabled OSC 8 links each
+    // remove their own code too.
+    th.handler.clipboard_write = .allow;
+    th.handler.desktop_notifications = true;
+    th.handler.image_storage_limit = 0;
+    answered.clearRetainingCapacity();
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHNoP\x07",
+        answered.items,
+    );
+    answered.clearRetainingCapacity();
+
+    th.handler.image_storage_limit = 320 * 1000 * 1000;
+    th.handler.static_title = true;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UBFGsGoSyHNoSxP\x07",
+        answered.items,
+    );
+    answered.clearRetainingCapacity();
+
+    th.handler.static_title = false;
+    th.handler.link_osc8 = false;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyNoSxP\x07",
         answered.items,
     );
 }
@@ -4885,6 +4951,20 @@ test "DA1: what the parser answers is what the pty reader sends" {
     th.feed("\x1b[c");
     try th.ptyWrites(&answered, testing.allocator);
     try testing.expectEqualStrings(conpty_handshake.DA1_REPLY, answered.items);
+
+    // Zero image storage omits the sixel capability from DA1 as well.
+    th.handler.clipboard_write = .allow;
+    th.handler.image_storage_limit = 0;
+    answered.clearRetainingCapacity();
+    th.feed("\x1b[c");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b[?62;22;52c", answered.items);
+
+    answered.clearRetainingCapacity();
+    th.handler.clipboard_write = .deny;
+    th.feed("\x1b[c");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b[?62;22c", answered.items);
 }
 
 test "DA3: the apprt answers with the library's framed tertiary reply" {

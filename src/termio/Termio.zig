@@ -265,6 +265,13 @@ pub const DerivedConfig = struct {
     /// Whether OSC 9;4 progress reports are enabled (`progress-style`);
     /// the capability reply withholds `P` when false.
     progress_style: bool,
+    /// Whether OSC 8 hyperlinks are enabled (`link-osc8`); the capability
+    /// reply withholds `H` when false.
+    link_osc8: bool,
+    /// Whether a static window title (`title`) is configured. A static
+    /// title overrides program title changes, so the capability reply
+    /// withholds `Ts3`.
+    static_title: bool,
     tmux_control_mode: bool,
     vt_window_resize_allowed: bool,
     enquiry_response: []const u8,
@@ -312,6 +319,8 @@ pub const DerivedConfig = struct {
             .desktop_notifications = config.@"desktop-notifications",
             .mouse_reporting = config.@"mouse-reporting",
             .progress_style = config.@"progress-style",
+            .link_osc8 = config.@"link-osc8",
+            .static_title = config.title != null,
             .tmux_control_mode = config.@"tmux-control-mode",
             .vt_window_resize_allowed = config.@"vt-window-resize-allowed",
             .enquiry_response = try alloc.dupe(u8, config.@"enquiry-response"),
@@ -449,6 +458,9 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .desktop_notifications = opts.config.desktop_notifications,
         .mouse_reporting = opts.config.mouse_reporting,
         .progress_style = opts.config.progress_style,
+        .image_storage_limit = opts.config.image_storage_limit,
+        .link_osc8 = opts.config.link_osc8,
+        .static_title = opts.config.static_title,
         .tmux_control_mode = opts.config.tmux_control_mode,
         .vt_window_resize_allowed = opts.config.vt_window_resize_allowed,
         .enquiry_response = opts.config.enquiry_response,
@@ -1468,6 +1480,8 @@ fn replyColorConfig(
         .desktop_notifications = undefined,
         .mouse_reporting = undefined,
         .progress_style = undefined,
+        .link_osc8 = undefined,
+        .static_title = undefined,
         .tmux_control_mode = undefined,
         .enquiry_response = undefined,
         .xt_checksum_report = undefined,

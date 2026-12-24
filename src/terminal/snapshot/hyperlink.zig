@@ -67,7 +67,7 @@ pub const EncodeError = std.Io.Writer.Error || error{
 
 /// Errors possible while decoding one allocator-owned hyperlink entry.
 pub const DecodeError = std.Io.Reader.Error || Allocator.Error || error{
-    /// The hyperlink kind is not defined by snapshot versions 1 or 2.
+    /// The hyperlink kind is not defined by snapshot versions 1 through 3.
     InvalidKind,
 
     /// A native hyperlink URI must contain at least one byte.
@@ -79,7 +79,7 @@ pub const DecodeError = std.Io.Reader.Error || Allocator.Error || error{
 
 /// Errors possible while decoding directly into a native page.
 pub const DecodePageError = std.Io.Reader.Error || error{
-    /// The hyperlink kind is not defined by snapshot versions 1 or 2.
+    /// The hyperlink kind is not defined by snapshot versions 1 through 3.
     InvalidKind,
 };
 

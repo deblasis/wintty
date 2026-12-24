@@ -5,7 +5,7 @@ meta:
   license: MIT
   endian: le
 doc: |
-  Ghostty terminal snapshot formats 1 and 2.
+  Ghostty terminal snapshot formats 1, 2 and 3.
 
   A complete snapshot contains an envelope, terminal-wide state, one or two
   renderable screen sequences, one raw standard-Stream CONTINUATION, a READY
