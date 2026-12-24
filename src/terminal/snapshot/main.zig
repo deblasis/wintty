@@ -18,10 +18,12 @@
 //!
 //! ## Snapshot Format
 //!
-//! Writers emit snapshot format 2 and readers also accept format 1.
+//! Writers emit snapshot format 3 and readers also accept formats 1 and 2.
 //! Version 2 adds Win32 input at mode bit 43 without moving older modes.
+//! Version 3 appends the modifyOtherKeys mode 3 flag to the TERMINAL header.
 //! Version 1 readers reject version 2; version 2 readers ignore bit 43 when
-//! reading a version 1 snapshot.
+//! reading a version 1 snapshot. Older readers reject versions they do not
+//! know; newer readers restore fields an older version did not carry as off.
 //!
 //! A snapshot is one envelope followed by a sequence of records. The envelope
 //! occurs once at byte zero. Every record is independently framed as a fixed

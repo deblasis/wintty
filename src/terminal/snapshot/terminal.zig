@@ -5,7 +5,7 @@
 //! it. Screen contents, cursors, and history are encoded by `screen.zig` and
 //! `history.zig`.
 //!
-//! Snapshot versions 1 and 2 support the primary screen and an optional alternate
+//! Snapshot versions 1 through 3 support the primary screen and an optional alternate
 //! screen. `screen_count` is therefore one or two. SCREEN records identify
 //! their destination by key and may appear in either order. Canonical encoders
 //! write primary first, then alternate when present. `active_screen_key` must
@@ -21,7 +21,7 @@
 //! ```text
 //!   0 +--------------------------+
 //!     | Header                   |
-//! 103 +--------------------------+
+//! 104 +--------------------------+
 //!     | Tab stops                |
 //!     | ceil(columns / 8) bytes  |
 //!     +--------------------------+
@@ -108,7 +108,12 @@
 //!  95 +-----------------------------------+
 //!     | Maximum scrollback rows (u64)     |
 //! 103 +-----------------------------------+
+//!     | Modify-other-keys level 3 (u8)    |
+//! 104 +-----------------------------------+
 //! ```
+//!
+//! The modify-other-keys mode 3 byte exists only in snapshot version 3;
+//! versions 1 and 2 restore it as false.
 //!
 //! The previous codepoint is a Unicode scalar value or `0xffffffff` when there
 //! is no previous character. Boolean fields are zero or one.
@@ -251,6 +256,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const test_fixture = @import("fixture.zig");
+const envelope = @import("envelope.zig");
 const io = @import("io.zig");
 const record = @import("record.zig");
 const terminal_ansi = @import("../ansi.zig");
@@ -316,7 +322,7 @@ pub const Header = struct {
     pub const len = computeLen();
 
     comptime {
-        std.debug.assert(len == 103);
+        std.debug.assert(len == 104);
     }
 
     // Terminal geometry and its current scrolling region.
@@ -344,6 +350,7 @@ pub const Header = struct {
     // Terminal input, semantic redraw, and pointer behavior.
     shell_redraw: terminal_osc.semantic_prompt.Redraw,
     modify_other_keys_2: bool,
+    modify_other_keys_3: bool,
     mouse_event: terminal_mouse.Event,
     mouse_format: terminal_mouse.Format,
     mouse_shift_capture: ?bool,
@@ -396,6 +403,7 @@ pub const Header = struct {
             // Terminal input, semantic redraw, and pointer behavior.
             .shell_redraw = terminal.flags.shell_redraws_prompt,
             .modify_other_keys_2 = terminal.flags.modify_other_keys_2,
+            .modify_other_keys_3 = terminal.flags.modify_other_keys_3,
             .mouse_event = terminal.flags.mouse_event,
             .mouse_format = terminal.flags.mouse_format,
             .mouse_shift_capture = switch (terminal.flags.mouse_shift_capture) {
@@ -504,10 +512,24 @@ pub const Header = struct {
             u64,
             self.max_scrollback_rows orelse std.math.maxInt(u64),
         );
+
+        // Version 3 appends modifyOtherKeys mode 3 after the scrollback
+        // limits; versions 1 and 2 stop before this byte.
+        try writer.writeByte(@intFromBool(self.modify_other_keys_3));
+    }
+
+    /// Decode the fixed TERMINAL payload header at the current wire version,
+    /// normalizing semantic values.
+    pub fn decode(reader: *std.Io.Reader) PayloadDecodeError!Header {
+        return decodeVersion(reader, envelope.version);
     }
 
     /// Decode the fixed TERMINAL payload header, normalizing semantic values.
-    pub fn decode(reader: *std.Io.Reader) PayloadDecodeError!Header {
+    /// `wire_version` selects the fields present at the end of the header.
+    pub fn decodeVersion(
+        reader: *std.Io.Reader,
+        wire_version: u16,
+    ) PayloadDecodeError!Header {
         // Terminal geometry and its current scrolling region.
         const columns = try io.readInt(reader, u16);
         const rows = try io.readInt(reader, u16);
@@ -613,6 +635,17 @@ pub const Header = struct {
             try io.readInt(reader, u64),
         );
 
+        // Version 3 appends modifyOtherKeys mode 3 to the header. Older
+        // snapshots have no such field, so they restore it disabled.
+        const modify_other_keys_3: bool = if (wire_version >= 3)
+            switch (try reader.takeByte()) {
+                0 => false,
+                1 => true,
+                else => false,
+            }
+        else
+            false;
+
         // Dimensions and sequence count are the only header fields that define
         // following allocation or record boundaries.
         if (columns == 0 or rows == 0) return error.InvalidDimensions;
@@ -671,6 +704,7 @@ pub const Header = struct {
 
             .shell_redraw = shell_redraw,
             .modify_other_keys_2 = modify_other_keys_2,
+            .modify_other_keys_3 = modify_other_keys_3,
             .mouse_event = mouse_event,
             .mouse_format = mouse_format,
             .mouse_shift_capture = mouse_shift_capture,
@@ -747,6 +781,7 @@ pub const Header = struct {
                 .cursor_default_blink = null,
                 .shell_redraw = .true,
                 .modify_other_keys_2 = false,
+                .modify_other_keys_3 = false,
                 .mouse_event = .none,
                 .mouse_format = .x10,
                 .mouse_shift_capture = null,
@@ -858,8 +893,9 @@ fn encodePayload(
 fn decodePayload(
     reader: *std.Io.Reader,
     alloc: Allocator,
+    wire_version: u16,
 ) PayloadDecodeError!DecodedPayload {
-    const header = try Header.decode(reader);
+    const header = try Header.decodeVersion(reader, wire_version);
 
     // Restore the native tab-stop representation from its packed wire bits.
     var tabstops = try TerminalTabstops.init(alloc, header.columns, 0);
@@ -963,6 +999,7 @@ pub fn decode(
     record_header: record.Header,
     io_: std.Io,
     alloc: Allocator,
+    wire_version: u16,
 ) DecodeError!Terminal {
     // Finish the complete record before constructing native terminal state.
     var payload: DecodedPayload = payload: {
@@ -972,7 +1009,11 @@ pub fn decode(
             return error.UnexpectedRecordTag;
         }
 
-        var payload = try decodePayload(record_reader.payloadReader(), alloc);
+        var payload = try decodePayload(
+            record_reader.payloadReader(),
+            alloc,
+            wire_version,
+        );
         errdefer payload.deinit(alloc);
         try record_reader.finish();
         break :payload payload;
@@ -1058,6 +1099,7 @@ pub fn decode(
     };
     result.flags.shell_redraws_prompt = header.shell_redraw;
     result.flags.modify_other_keys_2 = header.modify_other_keys_2;
+    result.flags.modify_other_keys_3 = header.modify_other_keys_3;
     result.flags.mouse_event = header.mouse_event;
     result.flags.mouse_format = header.mouse_format;
     result.flags.mouse_shift_capture = if (header.mouse_shift_capture) |value|
@@ -1201,6 +1243,7 @@ const test_header: Header = header: {
 
         .shell_redraw = .last,
         .modify_other_keys_2 = true,
+        .modify_other_keys_3 = true,
         .mouse_event = .any,
         .mouse_format = .sgr_pixels,
         .mouse_shift_capture = false,
@@ -1234,6 +1277,7 @@ const test_header_v2: Header = header: {
     value.current_modes.win32_input = true;
     value.saved_modes.win32_input = true;
     value.default_modes.win32_input = true;
+    value.modify_other_keys_3 = false;
     break :header value;
 };
 
@@ -1242,6 +1286,9 @@ const test_header_fixture = test_fixture.parse(
 );
 const test_header_v2_fixture = test_fixture.parse(
     @embedFile("testdata/terminal-header-v2.hex"),
+);
+const test_header_v3_fixture = test_fixture.parse(
+    @embedFile("testdata/terminal-header-v3.hex"),
 );
 
 test "TERMINAL mode bit layout" {
@@ -1296,29 +1343,28 @@ test "TERMINAL mode bit layout" {
     );
 }
 
+test "TERMINAL header v1 keeps legacy defaults" {
+    const testing = std.testing;
+
+    var source: std.Io.Reader = .fixed(&test_header_fixture);
+    const decoded = try Header.decodeVersion(&source, 1);
+    try testing.expect(decoded.modify_other_keys_2);
+    try testing.expect(!decoded.modify_other_keys_3);
+}
+
 test "TERMINAL header v2 carries win32 input" {
     const testing = std.testing;
 
-    var encoded: [Header.len]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&encoded);
-    try test_header_v2.encode(&writer);
-    try test_fixture.expectEqual(
-        .bytes,
-        "src/terminal/snapshot/testdata/terminal-header-v2.hex",
-        "snapshot_fixture-terminal-header-v2.hex",
-        &test_header_v2_fixture,
-        writer.buffered(),
-    );
-
     var source: std.Io.Reader = .fixed(&test_header_v2_fixture);
-    const decoded = try Header.decode(&source);
+    const decoded = try Header.decodeVersion(&source, 2);
     try testing.expect(decoded.current_modes.win32_input);
     try testing.expect(decoded.saved_modes.win32_input);
     try testing.expect(decoded.default_modes.win32_input);
+    try testing.expect(!decoded.modify_other_keys_3);
 }
 
 test "TERMINAL header rejects reserved mode bits" {
-    var bad = test_header_fixture;
+    var bad = test_header_v3_fixture;
     // Bit 44 is the first reserved bit above the 44-bit mode registry.
     bad[39 + 8 + 5] |= 0x10;
     var source: std.Io.Reader = .fixed(&bad);
@@ -1333,25 +1379,24 @@ test "TERMINAL header golden encoding and decoding" {
     try test_header.encode(&writer);
     try test_fixture.expectEqual(
         .bytes,
-        "src/terminal/snapshot/testdata/terminal-header-v1.hex",
-        "snapshot_fixture-terminal-header-v1.hex",
-        &test_header_fixture,
+        "src/terminal/snapshot/testdata/terminal-header-v3.hex",
+        "snapshot_fixture-terminal-header-v3.hex",
+        &test_header_v3_fixture,
         writer.buffered(),
     );
-    try testing.expectEqual(Header.len, test_header_fixture.len);
+    try testing.expectEqual(Header.len, test_header_v3_fixture.len);
 
     // Exercise the streaming path with less buffered data than every integer.
-    var source: std.Io.Reader = .fixed(&test_header_fixture);
+    var source: std.Io.Reader = .fixed(&test_header_v3_fixture);
     var buffer: [1]u8 = undefined;
     var limited = source.limited(.unlimited, &buffer);
-    try testing.expectEqualDeep(
-        test_header,
-        try Header.decode(&limited.interface),
-    );
+    const decoded = try Header.decode(&limited.interface);
+    try testing.expectEqualDeep(test_header, decoded);
+    try testing.expect(decoded.modify_other_keys_3);
 
     for (0..Header.len) |fixture_len| {
         var truncated: std.Io.Reader = .fixed(
-            test_header_fixture[0..fixture_len],
+            test_header_v3_fixture[0..fixture_len],
         );
         try testing.expectError(
             error.EndOfStream,
@@ -1387,7 +1432,7 @@ test "TERMINAL header encoding rejects noncanonical values" {
 test "TERMINAL header decoding rejects structural values" {
     const testing = std.testing;
 
-    var invalid_dimensions = test_header_fixture;
+    var invalid_dimensions = test_header_v3_fixture;
     invalid_dimensions[0] = 0;
     invalid_dimensions[1] = 0;
     var dimensions_reader: std.Io.Reader = .fixed(&invalid_dimensions);
@@ -1396,7 +1441,7 @@ test "TERMINAL header decoding rejects structural values" {
         Header.decode(&dimensions_reader),
     );
 
-    var invalid_screen_count = test_header_fixture;
+    var invalid_screen_count = test_header_v3_fixture;
     invalid_screen_count[23] = 3;
     var screen_count_reader: std.Io.Reader = .fixed(&invalid_screen_count);
     try testing.expectError(
@@ -1408,7 +1453,7 @@ test "TERMINAL header decoding rejects structural values" {
 test "TERMINAL header decoding normalizes semantic values" {
     const testing = std.testing;
 
-    var fixture = test_header_fixture;
+    var fixture = test_header_v3_fixture;
 
     // Unknown enum and boolean encodings use their neutral native defaults.
     fixture[20] = 2;
@@ -1432,6 +1477,9 @@ test "TERMINAL header decoding normalizes semantic values" {
     fixture[63] = 2;
     fixture[68] = 1;
     fixture[72] = 0xAA;
+
+    // Unknown mode 3 encodings use the neutral default too.
+    fixture[Header.len - 1] = 2;
 
     // An invalid scrolling region becomes the full terminal region.
     fixture[14] = 0x04;
@@ -1457,6 +1505,7 @@ test "TERMINAL header decoding normalizes semantic values" {
     try testing.expectEqual(null, decoded.cursor_default_blink);
     try testing.expectEqual(terminal_osc.semantic_prompt.Redraw.true, decoded.shell_redraw);
     try testing.expect(!decoded.modify_other_keys_2);
+    try testing.expect(!decoded.modify_other_keys_3);
     try testing.expectEqual(terminal_mouse.Event.none, decoded.mouse_event);
     try testing.expectEqual(terminal_mouse.Format.x10, decoded.mouse_format);
     try testing.expectEqual(null, decoded.mouse_shift_capture);
@@ -1471,7 +1520,7 @@ test "TERMINAL header decoding normalizes semantic values" {
     );
 
     // Each scrolling axis is normalized independently.
-    var invalid_horizontal = test_header_fixture;
+    var invalid_horizontal = test_header_v3_fixture;
     invalid_horizontal[18] = 0x02;
     invalid_horizontal[19] = 0x01;
     var horizontal_reader: std.Io.Reader = .fixed(&invalid_horizontal);
@@ -1491,7 +1540,7 @@ test "TERMINAL header decoding normalizes semantic values" {
     );
 
     // Alternate cannot be active when only the primary screen is declared.
-    var missing_active_screen = test_header_fixture;
+    var missing_active_screen = test_header_v3_fixture;
     missing_active_screen[23] = 1;
     var active_screen_reader: std.Io.Reader = .fixed(&missing_active_screen);
     try testing.expectEqual(
@@ -1565,6 +1614,7 @@ test "TERMINAL payload round trip" {
     var decoded = try decodePayload(
         &limited.interface,
         testing.allocator,
+        envelope.version,
     );
     defer decoded.deinit(testing.allocator);
 
@@ -1660,6 +1710,7 @@ test "TERMINAL payload ignores tab-stop padding" {
     var decoded = try decodePayload(
         &padding_reader,
         testing.allocator,
+        envelope.version,
     );
     defer decoded.deinit(testing.allocator);
     for (0..test_header.columns) |column| {
@@ -1699,6 +1750,7 @@ test "TERMINAL record encodes native terminal state" {
     };
     terminal.flags.shell_redraws_prompt = .last;
     terminal.flags.modify_other_keys_2 = true;
+    terminal.flags.modify_other_keys_3 = true;
     terminal.flags.mouse_event = .button;
     terminal.flags.mouse_format = .sgr;
     terminal.flags.mouse_shift_capture = .true;
@@ -1734,6 +1786,7 @@ test "TERMINAL record encodes native terminal state" {
         try record.nextHeader(&source),
         testing.io,
         testing.allocator,
+        envelope.version,
     );
     defer restored.deinit(testing.allocator);
 
@@ -1754,6 +1807,10 @@ test "TERMINAL record encodes native terminal state" {
     try testing.expectEqual(
         terminal.flags.modify_other_keys_2,
         restored.flags.modify_other_keys_2,
+    );
+    try testing.expectEqual(
+        terminal.flags.modify_other_keys_3,
+        restored.flags.modify_other_keys_3,
     );
     try testing.expectEqual(
         terminal.flags.mouse_event,
@@ -1816,6 +1873,7 @@ test "TERMINAL record declares an initialized alternate screen" {
         try record.nextHeader(&source),
         testing.io,
         testing.allocator,
+        envelope.version,
     );
     defer restored.deinit(testing.allocator);
 
@@ -1884,6 +1942,7 @@ test "TERMINAL record decoding rejects malformed input transactionally" {
             try record.nextHeader(&wrong_tag_source),
             testing.io,
             testing.allocator,
+            envelope.version,
         ),
     );
 
@@ -1916,6 +1975,7 @@ test "TERMINAL record decoding rejects malformed input transactionally" {
             header,
             testing.io,
             testing.allocator,
+            envelope.version,
         ) catch continue;
         restored.deinit(testing.allocator);
         try testing.expect(false);
@@ -1933,6 +1993,7 @@ test "TERMINAL record decoding rejects malformed input transactionally" {
             try record.nextHeader(&failing_source),
             testing.io,
             failing.allocator(),
+            envelope.version,
         ),
     );
 }

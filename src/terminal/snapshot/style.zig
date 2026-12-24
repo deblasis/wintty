@@ -43,7 +43,7 @@
 //! |         4 | Dotted  |
 //! |         5 | Dashed  |
 //!
-//! Underline values 6 and 7 are invalid in snapshot versions 1 and 2.
+//! Underline values 6 and 7 are invalid in snapshot versions 1 through 3.
 
 const std = @import("std");
 const test_fixture = @import("fixture.zig");

@@ -183,7 +183,7 @@ types:
       - id: version
         type: u2
         valid:
-          any-of: [1, 2]
+          any-of: [1, 2, 3]
 
   record_header:
     doc: |
@@ -436,6 +436,11 @@ types:
         type: u8
       - id: max_scrollback_rows
         type: u8
+      - id: modify_other_keys_3
+        if: version >= 3
+        type: u1
+        valid:
+          max: 1
 
   mode_set:
     params:
