@@ -174,17 +174,17 @@ pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
         break :kv .{ data[0..index :0], data[index + 1 .. data.len - 1 :0] };
     };
 
-    // A subcommand can be named by its number instead of by its key, with
-    // the arguments after a second `;`: `OSC 1337;6;?` is `ReportCellSize`.
-    // Such a form is resolved to the key it names, with the rest as that
-    // key's value, so it takes the same arm and the same action as the key
-    // written out. A number naming nothing this parser answers is unknown
-    // below, exactly like a key it does not know.
+    // `OSC 1337;6` (optionally followed by `;` and a `?` query marker) is
+    // accepted as a shorthand for the `ReportCellSize` query: the number
+    // is resolved to the key it names before the map lookup, so it takes
+    // the same arm and the same action as the key written out. A number
+    // naming nothing this parser answers stays unknown below.
     //
     // `numbered` says the key arrived as a number. That is the only form in
     // which `ReportCellSize` carries a value: there `?` is the query
     // marker, whereas after the key itself a value has the response's
-    // shape and is refused.
+    // shape and is refused. An `=` form is refused for the number too,
+    // for the same reason: what follows `=` has the response's shape.
     var numbered = false;
     const resolved: struct { key: ?Key, value: ?[:0]u8 } = resolved: {
         // What names the subcommand: the key, or a number before any `;`.
@@ -193,6 +193,9 @@ pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
         if (!std.mem.eql(u8, name, "6")) {
             break :resolved .{ .key = map.get(raw_key), .value = raw_value };
         }
+
+        // A value after the number is not a query.
+        if (raw_value != null) break :resolved .{ .key = null, .value = null };
 
         numbered = true;
         break :resolved .{
@@ -1484,8 +1487,7 @@ test "OSC: 1337: test reportcellsize lowercase emits iterm2_report_cell_size" {
 test "OSC: 1337: test numeric key 6 emits iterm2_report_cell_size" {
     const testing = std.testing;
 
-    // The number-keyed form of ReportCellSize, `OSC 1337;6;?`, which is how
-    // a probe that addresses the subcommand by number asks for it. It names
+    // The number-keyed shorthand for ReportCellSize, `OSC 1337;6;?`. It names
     // the same query as the bare key, so it takes the same action and the
     // same reply. The number alone and an empty argument list are the same
     // query.
@@ -1500,8 +1502,12 @@ test "OSC: 1337: test numeric key 6 emits iterm2_report_cell_size" {
     }
 
     // Only `6` is a number this parser answers, and only `?` is a query:
-    // any other argument is not one, and a key that is neither is unknown.
-    for ([_][]const u8{ "1337;7", "1337;7;?", "1337;6;x", "1337;6;?;x" }) |input| {
+    // any other argument is not one, a key that is neither is unknown, and
+    // an `=` form has the response's shape rather than a query's.
+    for ([_][]const u8{
+        "1337;7",     "1337;7;?",   "1337;6;x",   "1337;6;?;x",
+        "1337;6=foo", "1337;6=?",    "1337;6;?=x", "1337;6;?=foo",
+    }) |input| {
         var p: Parser = .init(testing.allocator);
         defer p.deinit();
 
