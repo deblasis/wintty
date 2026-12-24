@@ -1203,9 +1203,9 @@ public sealed partial class MainWindow : Window
         // visible, such as two bars becoming one.
         NotificationHost.DockOccupancyChanged = NoteLayoutSwitchToSurfaces;
         NotificationHost.SizeChanged += OnNotificationDockSizeChanged;
-        // A focused notice (FocusOnShow) takes keyboard focus while it is up;
-        // when it leaves, hand focus back to the active terminal the same way
-        // the command palette does on close.
+        // A notice can hold keyboard focus while it is up (FocusOnShow, or a
+        // click or Tab into its bar); when it leaves, hand focus back to the
+        // active terminal the same way the command palette does on close.
         NotificationHost.FocusReturn = FocusActiveLeaf;
 
         // Same shape for the tab strips: a close requested from one of them

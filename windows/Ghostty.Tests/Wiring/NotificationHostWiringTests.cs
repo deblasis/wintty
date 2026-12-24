@@ -206,13 +206,65 @@ public sealed class NotificationHostWiringTests
     }
 
     /// <summary>
-    /// Tightened from a substring census (fix round 1, finding 7): the old
-    /// version accepted "Stop()" and "FocusReturn" appearing anywhere in
-    /// RemoveBar's text, which an unconditional FocusReturn?.Invoke() --
-    /// stealing focus away on every dismissal, including a notice that was
-    /// never focused or one the user has since focused elsewhere -- would
-    /// still satisfy. This pins that the call sits behind an `if` whose
-    /// condition is exactly the local that reads notice.FocusOnShow.
+    /// A click on an action must leave the keyboard where it was. Most
+    /// actions dismiss the notice, so a button that took focus on the press
+    /// leaves the tree still holding it, and the next keystrokes go nowhere
+    /// (#1533). The tab rows' close button refuses focus the same way (see
+    /// StripCloseFocusWiringTests) and also leaves the tab order. An action
+    /// must not: WinUI cannot focus a control that is not a tab stop, and
+    /// Enter or Space on the bar itself dismisses the notice, so Tab is the
+    /// keyboard's only way to an action.
+    /// </summary>
+    [Fact]
+    public void ActionButtons_RefuseFocusFromAClick_AndStayInTheTabOrder()
+    {
+        var host = Host();
+
+        // Every button this host builds, not only MakeButton's: a second
+        // construction site would be a button without the switch.
+        var built = host.Root.DescendantNodes().OfType<ObjectCreationExpressionSyntax>()
+            .Where(o => o.Type.ToString() == "Button")
+            .Select(o => o.FirstAncestorOrSelf<MethodDeclarationSyntax>()?.Identifier.ValueText)
+            .ToList();
+        Assert.True(
+            built.Count == 1 && built[0] == "MakeButton",
+            "MakeButton must be the one place this host builds a Button; found "
+            + $"[{string.Join(", ", built)}]");
+
+        var make = host.Method("MakeButton");
+        var onClick = SetTo(make, "AllowFocusOnInteraction");
+        Assert.True(
+            onClick.Count == 1 && onClick[0] == "false",
+            "an action button must set AllowFocusOnInteraction = false, or a click moves the "
+            + "keyboard onto a button its own action is about to remove; found "
+            + $"[{string.Join(", ", onClick)}]");
+
+        var tabStop = SetTo(make, "IsTabStop");
+        Assert.True(
+            tabStop.All(value => value == "true"),
+            "an action button must stay a tab stop, or the keyboard cannot reach the action at "
+            + $"all; found [{string.Join(", ", tabStop)}]");
+    }
+
+    /// <summary>
+    /// Every value <paramref name="method"/> assigns to
+    /// <paramref name="property"/>, in an object initializer or by a
+    /// statement.
+    /// </summary>
+    private static List<string> SetTo(MethodDeclarationSyntax method, string property) =>
+        method.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+            .Where(a => a.Left.ToString() == property
+                || a.Left.ToString().EndsWith("." + property, StringComparison.Ordinal))
+            .Select(a => a.Right.ToString())
+            .ToList();
+
+    /// <summary>
+    /// The hand-back is owed exactly when the bar holds focus as it leaves.
+    /// An unconditional one steals focus on every dismissal, including a
+    /// notice the user never focused or has since moved off. One that also
+    /// asks for notice.FocusOnShow leaves the keyboard outside every pane
+    /// when a notice that arrived on its own was focused later, by a click
+    /// on its close button or by Tab (#1533).
     /// </summary>
     [Fact]
     public void RemoveBar_StopsTheTimer_AndReturnsFocusOnlyWhenTheBarStillHasIt()
@@ -230,17 +282,28 @@ public sealed class NotificationHostWiringTests
             .Any(i => i.Expression.ToString().EndsWith(".Stop"));
         Assert.True(stopped, "RemoveBar must stop the notice's timer, if it had one");
 
-        // The decision that gates FocusReturn, wherever it is declared and
-        // whatever it is named: it has to actually read notice.FocusOnShow,
-        // not merely exist as a bool that happens to be true whenever a bar
-        // had one.
+        // The decision that gates FocusReturn, whatever it is named. The
+        // whole initializer is the question, so a second condition cannot
+        // ride along with it.
         var decision = block.Statements.OfType<LocalDeclarationStatementSyntax>()
             .SelectMany(d => d.Declaration.Variables)
-            .FirstOrDefault(v => v.Initializer is not null
-                && v.Initializer.Value.ToString().Contains("FocusOnShow"));
+            .Where(v => v.Initializer?.Value.ToString() == "BarHasFocus(bar)")
+            .ToList();
         Assert.True(
-            decision is not null,
-            "expected a local in RemoveBar that reads notice.FocusOnShow to decide whether focus returns");
+            decision.Count == 1,
+            $"expected exactly one local in RemoveBar holding BarHasFocus(bar), found {decision.Count}");
+
+        // Asked while the bar is still in the tree: once its element is
+        // gone, FocusManager no longer reports focus inside it.
+        var removal = block.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Where(i => i.Expression.ToString() == "Stack.Children.Remove")
+            .ToList();
+        Assert.True(
+            removal.Count == 1,
+            $"expected exactly one Stack.Children.Remove in RemoveBar, found {removal.Count}");
+        Assert.True(
+            decision[0].SpanStart < removal[0].SpanStart,
+            "BarHasFocus must be read before the bar leaves the tree");
 
         // FocusReturn?.Invoke() is a conditional-access expression: the
         // receiver ("FocusReturn") belongs to the ConditionalAccessExpression,
@@ -256,8 +319,10 @@ public sealed class NotificationHostWiringTests
         Assert.True(
             focusCall.Count == 1,
             "expected exactly one `if (...) FocusReturn?.Invoke();` in RemoveBar");
-        Assert.Equal(
-            decision!.Identifier.ValueText,
-            focusCall[0].Condition.ToString());
+        Assert.True(
+            focusCall[0].Condition.ToString() == decision[0].Identifier.ValueText,
+            "focus must return whenever the bar held it, whatever the notice's FocusOnShow: "
+            + $"expected the condition '{decision[0].Identifier.ValueText}', found "
+            + $"'{focusCall[0].Condition}'");
     }
 }
