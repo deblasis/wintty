@@ -2223,8 +2223,8 @@ fn testGolden(
     defer testing.allocator.free(encoded);
     try test_fixture.expectEqual(
         .snapshot,
-        "src/terminal/snapshot/testdata/" ++ name ++ "-v2.hex",
-        "snapshot_fixture-" ++ name ++ "-v2.hex",
+        "src/terminal/snapshot/testdata/" ++ name ++ "-v3.hex",
+        "snapshot_fixture-" ++ name ++ "-v3.hex",
         fixture,
         encoded,
     );
@@ -2241,7 +2241,7 @@ fn testGolden(
     try testing.expectEqualSlices(u8, fixture, reencoded);
 }
 
-const test_placed_fixture = test_fixture.parse(@embedFile("testdata/kitty-placed-v2.hex"));
+const test_placed_fixture = test_fixture.parse(@embedFile("testdata/kitty-placed-v3.hex"));
 
 /// The terminal of the "placed" golden fixture.
 fn testPlacedTerminal() !Terminal {
@@ -2262,7 +2262,7 @@ test "golden snapshot with one placed RGBA image" {
     try testGolden(&t, "kitty-placed", &test_placed_fixture);
 }
 
-const test_source_rect_fixture = test_fixture.parse(@embedFile("testdata/kitty-source-rect-v2.hex"));
+const test_source_rect_fixture = test_fixture.parse(@embedFile("testdata/kitty-source-rect-v3.hex"));
 
 test "golden snapshot with a source rectangle and offsets" {
     if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
@@ -2278,7 +2278,7 @@ test "golden snapshot with a source rectangle and offsets" {
     try testGolden(&t, "kitty-source-rect", &test_source_rect_fixture);
 }
 
-const test_virtual_fixture = test_fixture.parse(@embedFile("testdata/kitty-virtual-v2.hex"));
+const test_virtual_fixture = test_fixture.parse(@embedFile("testdata/kitty-virtual-v3.hex"));
 
 /// The terminal of the "virtual" golden fixture: a 2x1 virtual placement
 /// drawn by two placeholder cells.
@@ -2300,7 +2300,7 @@ test "golden snapshot with a virtual placement" {
     try testGolden(&t, "kitty-virtual", &test_virtual_fixture);
 }
 
-const test_relative_fixture = test_fixture.parse(@embedFile("testdata/kitty-relative-v2.hex"));
+const test_relative_fixture = test_fixture.parse(@embedFile("testdata/kitty-relative-v3.hex"));
 
 test "golden snapshot with a relative chain rooted at a pinned placement" {
     if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
@@ -2382,7 +2382,7 @@ fn testPlace(
     );
 }
 
-const test_history_fixture = test_fixture.parse(@embedFile("testdata/kitty-history-v2.hex"));
+const test_history_fixture = test_fixture.parse(@embedFile("testdata/kitty-history-v3.hex"));
 
 /// The terminal of the "history" golden fixture: placements on both history
 /// pages and on the active page, plus a relative child of a history
@@ -2410,7 +2410,7 @@ test "golden snapshot with placements in history" {
     try testGolden(&t, "kitty-history", &test_history_fixture);
 }
 
-const test_animation_fixture = test_fixture.parse(@embedFile("testdata/kitty-animation-v2.hex"));
+const test_animation_fixture = test_fixture.parse(@embedFile("testdata/kitty-animation-v3.hex"));
 
 /// The terminal of the "animation" golden fixture.
 fn testAnimationTerminal() !Terminal {
@@ -2437,7 +2437,7 @@ test "golden snapshot with a running three-frame animation" {
     try testGolden(&t, "kitty-animation", &test_animation_fixture);
 }
 
-const test_loading_fixture = test_fixture.parse(@embedFile("testdata/kitty-loading-v2.hex"));
+const test_loading_fixture = test_fixture.parse(@embedFile("testdata/kitty-loading-v3.hex"));
 
 /// The pixels of the "loading" fixture's chunked transmission, of which
 /// the first `test_loading_cut` bytes were sent.
@@ -2458,7 +2458,7 @@ test "golden snapshot with an in-progress chunked load" {
     try testGolden(&t, "kitty-loading", &test_loading_fixture);
 }
 
-const test_alternate_fixture = test_fixture.parse(@embedFile("testdata/kitty-alternate-v2.hex"));
+const test_alternate_fixture = test_fixture.parse(@embedFile("testdata/kitty-alternate-v3.hex"));
 
 test "golden snapshot with an image on the alternate screen" {
     if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
@@ -2600,7 +2600,7 @@ test "Kitty graphics records are skipped without Kitty graphics support" {
     }
 }
 
-const test_unknown_fixture = test_fixture.parse(@embedFile("testdata/unknown-records-v2.hex"));
+const test_unknown_fixture = test_fixture.parse(@embedFile("testdata/unknown-records-v3.hex"));
 
 test "golden snapshot with an unknown record in every position" {
     // The fixture is the history golden, which has Kitty graphics records
@@ -2609,8 +2609,8 @@ test "golden snapshot with an unknown record in every position" {
     defer testing.allocator.free(expected);
     try test_fixture.expectEqual(
         .snapshot,
-        "src/terminal/snapshot/testdata/unknown-records-v2.hex",
-        "snapshot_fixture-unknown-records-v2.hex",
+        "src/terminal/snapshot/testdata/unknown-records-v3.hex",
+        "snapshot_fixture-unknown-records-v3.hex",
         &test_unknown_fixture,
         expected,
     );
@@ -3032,7 +3032,7 @@ fn testMovePayload(bytes: []const u8, position: usize) ![]u8 {
     return result.toOwnedSlice();
 }
 
-const test_payload_in_history_fixture = test_fixture.parse(@embedFile("testdata/kitty-payload-in-history-v2.hex"));
+const test_payload_in_history_fixture = test_fixture.parse(@embedFile("testdata/kitty-payload-in-history-v3.hex"));
 
 test "a payload may come anywhere after READY" {
     if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
@@ -3085,8 +3085,8 @@ test "a payload may come anywhere after READY" {
     defer testing.allocator.free(expected);
     try test_fixture.expectEqual(
         .snapshot,
-        "src/terminal/snapshot/testdata/kitty-payload-in-history-v2.hex",
-        "snapshot_fixture-kitty-payload-in-history-v2.hex",
+        "src/terminal/snapshot/testdata/kitty-payload-in-history-v3.hex",
+        "snapshot_fixture-kitty-payload-in-history-v3.hex",
         &test_payload_in_history_fixture,
         expected,
     );

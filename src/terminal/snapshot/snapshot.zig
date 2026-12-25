@@ -449,6 +449,7 @@ pub const Decoder = struct {
             try record.nextHeader(reader),
             io_,
             alloc,
+            wire_version,
         );
         errdefer result.deinit(alloc);
         if (wire_version == 1 or builtin.target.os.tag != .windows) {
@@ -998,28 +999,38 @@ pub fn decodeExact(
 
 const test_encode_options: EncodeOptions = .{ .continuation = .ground };
 const test_decode_options: DecodeOptions = .{ .max_continuation_bytes = 1024 };
-const test_complete_fixture = test_fixture.parse(@embedFile("testdata/complete-v2.hex"));
+const test_complete_fixture = test_fixture.parse(@embedFile("testdata/complete-v3.hex"));
+const test_complete_v2_fixture = test_fixture.parse(@embedFile("testdata/complete-v2.hex"));
 const test_complete_v1_fixture = test_fixture.parse(@embedFile("testdata/complete-v1.hex"));
 
-test "snapshot versions preserve existing modes and add Win32 input" {
+test "snapshot versions preserve existing modes and add newer flags" {
     const testing = std.testing;
 
-    // A version 1 snapshot has no Win32 input bit; loading it must not
-    // invent one.
+    // Version 1 snapshots predate both the Win32 input bit and the mode 3
+    // field; loading one must not invent either.
     var old_source: std.Io.Reader = .fixed(&test_complete_v1_fixture);
     var old = try decode(testing.allocator, testing.io, &old_source, test_decode_options);
     defer old.deinit(testing.allocator);
     try testing.expect(!old.terminal.?.modes.values.win32_input);
     try testing.expect(!old.terminal.?.modes.saved.win32_input);
     try testing.expect(!old.terminal.?.modes.default.win32_input);
+    try testing.expect(!old.terminal.?.flags.modify_other_keys_3);
 
-    // Version 2 round-trips the new bit in all three mode sets.
+    // Version 2 snapshots have no mode 3 byte, so it restores as false.
+    var v2_source: std.Io.Reader = .fixed(&test_complete_v2_fixture);
+    var v2 = try decode(testing.allocator, testing.io, &v2_source, test_decode_options);
+    defer v2.deinit(testing.allocator);
+    try testing.expect(!v2.terminal.?.flags.modify_other_keys_3);
+
+    // Version 3 round-trips the Win32 input bit and modifyOtherKeys mode 3.
     var t = try Terminal.init(testing.io, testing.allocator, .{ .cols = 2, .rows = 2 });
     defer t.deinit(testing.allocator);
     t.modes.values.kitty_paste_events = true;
     t.modes.values.win32_input = true;
     t.modes.saved.win32_input = true;
     t.modes.default.win32_input = true;
+    t.flags.modify_other_keys_2 = true;
+    t.flags.modify_other_keys_3 = true;
     var bytes: std.Io.Writer.Allocating = .init(testing.allocator);
     defer bytes.deinit();
     try encode(testing.allocator, &bytes.writer, &t, test_encode_options);
@@ -1036,17 +1047,8 @@ test "snapshot versions preserve existing modes and add Win32 input" {
         expected_modes.default.win32_input = false;
     }
     try testing.expectEqualDeep(expected_modes, restored.terminal.?.modes);
-
-    // The same otherwise-valid bytes carrying the version 2 bit are a
-    // version 1 snapshot: bit 43 was reserved and must be ignored.
-    bytes.written()[8] = 1;
-    var legacy_source: std.Io.Reader = .fixed(bytes.written());
-    var legacy = try decode(testing.allocator, testing.io, &legacy_source, test_decode_options);
-    defer legacy.deinit(testing.allocator);
-    try testing.expect(legacy.terminal.?.modes.values.kitty_paste_events);
-    try testing.expect(!legacy.terminal.?.modes.values.win32_input);
-    try testing.expect(!legacy.terminal.?.modes.saved.win32_input);
-    try testing.expect(!legacy.terminal.?.modes.default.win32_input);
+    try testing.expect(restored.terminal.?.flags.modify_other_keys_2);
+    try testing.expect(restored.terminal.?.flags.modify_other_keys_3);
 }
 
 /// Build a 2x3 test terminal whose primary screen carries `history_pages`
@@ -1207,8 +1209,8 @@ test "complete snapshot round trip with history and alternate screen" {
     try testing.expectEqualDeep(source_memory, primary.pages.memoryStats());
     try test_fixture.expectEqual(
         .snapshot,
-        "src/terminal/snapshot/testdata/complete-v2.hex",
-        "snapshot_fixture-complete-v2.hex",
+        "src/terminal/snapshot/testdata/complete-v3.hex",
+        "snapshot_fixture-complete-v3.hex",
         &test_complete_fixture,
         encoded.written(),
     );
@@ -2345,6 +2347,47 @@ test "complete snapshot decode allocation failures are transactional" {
         .continuation = .{ .bytes = "\x1b[31" },
     });
     try S.exercise(encoded.written());
+}
+
+test "snapshot version 1 ignores the reserved Win32 input bit" {
+    const testing = std.testing;
+
+    // Bit 43 was reserved in version 1. A version 1 snapshot that sets it in
+    // every mode word must restore it cleared.
+    var fixture: [test_complete_v1_fixture.len]u8 = test_complete_v1_fixture;
+    const record_start = envelope.encoded_len;
+    const payload_start = record_start + record.Header.len;
+    for ([_]usize{ 39 + 5, 47 + 5, 55 + 5 }) |offset| {
+        fixture[payload_start + offset] |= 0x08;
+    }
+
+    // The TERMINAL record checksum covers tag, payload length and payload.
+    const payload_len = std.mem.readInt(
+        u32,
+        fixture[record_start + 2 ..][0..4],
+        .little,
+    );
+    var crc = record.Crc32c.init();
+    crc.update(fixture[record_start .. record_start + 6]);
+    crc.update(fixture[payload_start .. payload_start + payload_len]);
+    std.mem.writeInt(
+        u32,
+        fixture[record_start + 6 ..][0..4],
+        crc.final(),
+        .little,
+    );
+
+    var source: std.Io.Reader = .fixed(&fixture);
+    var decoded = try decode(
+        testing.allocator,
+        testing.io,
+        &source,
+        test_decode_options,
+    );
+    defer decoded.deinit(testing.allocator);
+    try testing.expect(!decoded.terminal.?.modes.values.win32_input);
+    try testing.expect(!decoded.terminal.?.modes.saved.win32_input);
+    try testing.expect(!decoded.terminal.?.modes.default.win32_input);
 }
 
 test "incremental decode restores a renderable terminal at READY" {

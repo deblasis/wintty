@@ -25,8 +25,8 @@ const io = @import("io.zig");
 pub const magic = "GHOSTSNP";
 
 /// The complete compatibility boundary for snapshot layout and behavior.
-/// Writers emit version 2; readers also accept version 1.
-pub const version: u16 = 2;
+/// Writers emit version 3; readers also accept versions 1 and 2.
+pub const version: u16 = 3;
 
 /// Oldest wire version this reader still understands.
 pub const min_reader_version: u16 = 1;
@@ -77,7 +77,7 @@ fn computeLen() usize {
     }
 }
 
-const test_golden_fixture = test_fixture.parse(@embedFile("testdata/envelope-v2.hex"));
+const test_golden_fixture = test_fixture.parse(@embedFile("testdata/envelope-v3.hex"));
 
 test "golden encoding" {
     var buf: [encoded_len]u8 = undefined;
@@ -86,8 +86,8 @@ test "golden encoding" {
 
     try test_fixture.expectEqual(
         .bytes,
-        "src/terminal/snapshot/testdata/envelope-v2.hex",
-        "snapshot_fixture-envelope-v2.hex",
+        "src/terminal/snapshot/testdata/envelope-v3.hex",
+        "snapshot_fixture-envelope-v3.hex",
         &test_golden_fixture,
         writer.buffered(),
     );
@@ -106,16 +106,19 @@ test "reject invalid magic and version" {
         decode(&invalid_version),
     );
 
-    var future_version: std.Io.Reader = .fixed("GHOSTSNP\x03\x00");
+    var future_version: std.Io.Reader = .fixed("GHOSTSNP\x04\x00");
     try std.testing.expectError(
         error.UnsupportedVersion,
         decode(&future_version),
     );
 }
 
-test "accept version 1 envelope" {
-    var reader: std.Io.Reader = .fixed("GHOSTSNP\x01\x00");
-    try std.testing.expectEqual(@as(u16, 1), try decodeVersion(&reader));
+test "accept version 1 and 2 envelopes" {
+    var one: std.Io.Reader = .fixed("GHOSTSNP\x01\x00");
+    try std.testing.expectEqual(@as(u16, 1), try decodeVersion(&one));
+
+    var two: std.Io.Reader = .fixed("GHOSTSNP\x02\x00");
+    try std.testing.expectEqual(@as(u16, 2), try decodeVersion(&two));
 }
 
 test "reject every truncation" {

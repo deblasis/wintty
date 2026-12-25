@@ -165,6 +165,34 @@ pub const StreamHandler = struct {
     /// (OSC 5522) write transaction; exceeding it aborts with EFBIG.
     clipboard_write_limit: usize,
 
+    /// Whether programs may show desktop notifications
+    /// (`desktop-notifications`). The surface drops notifications when
+    /// false, so the capability reply withholds `No`.
+    desktop_notifications: bool,
+
+    /// Whether mouse reporting is enabled (`mouse-reporting`). The surface
+    /// sends no mouse reports when false, so the capability reply withholds
+    /// `M`.
+    mouse_reporting: bool,
+
+    /// Whether OSC 9;4 progress reports are advertised (`progress-style`).
+    /// The capability reply withholds `P` when false.
+    progress_style: bool,
+
+    /// Per-screen image storage limit in bytes (`image-storage-limit`).
+    /// Zero disables every image protocol, so the capability reply withholds
+    /// `Sx` and DA1 omits sixel.
+    image_storage_limit: usize,
+
+    /// Whether OSC 8 hyperlinks are enabled (`link-osc8`); the capability
+    /// reply withholds `H` when false.
+    link_osc8: bool,
+
+    /// Whether a static window title (`title`) is configured. A static
+    /// title overrides program title changes, so the capability reply
+    /// withholds `Ts3`.
+    static_title: bool,
+
     /// Whether a program running in the terminal is allowed to put it
     /// into tmux control mode.
     tmux_control_mode: bool,
@@ -381,6 +409,12 @@ pub const StreamHandler = struct {
         self.bold_color = config.bold_color;
         self.clipboard_write = config.clipboard_write;
         self.clipboard_write_limit = config.clipboard_write_limit;
+        self.desktop_notifications = config.desktop_notifications;
+        self.mouse_reporting = config.mouse_reporting;
+        self.progress_style = config.progress_style;
+        self.image_storage_limit = config.image_storage_limit;
+        self.link_osc8 = config.link_osc8;
+        self.static_title = config.static_title;
         self.tmux_control_mode = config.tmux_control_mode;
         self.vt_window_resize_allowed = config.vt_window_resize_allowed;
         self.enquiry_response = config.enquiry_response;
@@ -1092,9 +1126,18 @@ pub const StreamHandler = struct {
     }
 
     pub fn setModifyKeyFormat(self: *StreamHandler, format: terminal.ModifyKeyFormat) !void {
+        // Mode 3 (CSI > 4;3 m) is mode 2's reports plus the keys with no
+        // modifier held. The encoder reads the two flags separately, so
+        // each mode sets its own and clears the other's, as the library
+        // handler does. Before this had an arm for mode 3 it fell to the
+        // default and the mode was lost: a plain key kept typing its
+        // character where a program that asked for mode 3 expects
+        // CSI 27 ; 1 ; <cp> ~.
         self.terminal.flags.modify_other_keys_2 = false;
+        self.terminal.flags.modify_other_keys_3 = false;
         switch (format) {
             .other_keys_numeric => self.terminal.flags.modify_other_keys_2 = true,
+            .other_keys_all => self.terminal.flags.modify_other_keys_3 = true,
             else => {},
         }
     }
@@ -1297,6 +1340,14 @@ pub const StreamHandler = struct {
                 },
             }),
 
+            // Enabling the mode reports the scheme in use now. The report is
+            // forced: a program can reset the mode before the termio thread
+            // drains the mailbox, and what was asked for is a report for the
+            // enable, not a check of the mode's value when it is written.
+            .report_color_scheme => if (enabled) self.messageWriter(.{
+                .color_scheme_report = .{ .force = true },
+            }),
+
             .focus_event => if (enabled) self.messageWriter(.{
                 .focused = self.terminal.flags.focused,
             }),
@@ -1364,13 +1415,18 @@ pub const StreamHandler = struct {
         switch (req) {
             .primary => self.messageWriter(.{
                 // 62 = Level 2 conformance
-                //  4 = Sixel graphics
+                //  4 = Sixel graphics, omitted while image storage is off
                 // 22 = Color text
                 // 52 = Clipboard access
-                .write_stable = if (self.clipboard_write != .deny)
-                    "\x1B[?62;4;22;52c"
+                .write_stable = if (self.image_storage_limit > 0)
+                    if (self.clipboard_write != .deny)
+                        "\x1B[?62;4;22;52c"
+                    else
+                        "\x1B[?62;4;22c"
+                else if (self.clipboard_write != .deny)
+                    "\x1B[?62;22;52c"
                 else
-                    "\x1B[?62;4;22c",
+                    "\x1B[?62;22c",
             }),
 
             .secondary => self.messageWriter(.{
@@ -2695,19 +2751,36 @@ pub const StreamHandler = struct {
 
     /// iTerm2 OSC 1337 Capabilities query.
     ///
-    /// The reply is an EMPTY list: this build advertises none of iTerm2's
-    /// capability codes, a product choice recorded in the batch ledger.
     /// iTerm2 defines the list as concatenated codes from a fixed table
     /// (T, Cw, Lr, M, Sc, U, Aw, Uw, Ts, B, F, Gs, Go, Sy, H, No, Sx, P),
-    /// and a code may be present only for a feature the build honours.
-    /// Several of those features exist here (mouse, bracketed paste,
-    /// focus, OSC 8, DECSCUSR), so the empty list under-advertises rather
-    /// than claiming they are absent. Cell-size reporting is a separate
-    /// iTerm2 escape (`OSC 1337 ; ReportCellSize`) and has no entry in the
-    /// table; `ReportCellSize` was sent here before, and by the table's
-    /// grammar it reads as three unknown features, so it advertised
-    /// nothing a client could use. Its absence implies the feature is not
-    /// advertised.
+    /// and a code is present only for a feature the build honours. This
+    /// build emits them in that order:
+    ///   - T3: direct colour, both `38;2;r;g;b` and the colon form;
+    ///   - Cw: clipboard writes, only while `clipboard-write` is not deny;
+    ///   - Lr: DECSLRM;
+    ///   - M: mouse reporting, only while `mouse-reporting` is enabled;
+    ///   - Sc7: DECSCUSR, all seven cursor styles (shapes 1-6 and default);
+    ///   - U: basic Unicode;
+    ///   - Ts3: title stacks and title setting, only while no static `title`
+    ///     is configured;
+    ///   - B, F, Gs, Go, Sy: bracketed paste, focus reporting, strikethrough,
+    ///     overline, and synchronized output;
+    ///   - H: hyperlinks, only while `link-osc8` is enabled;
+    ///   - No: notifications, only while `desktop-notifications` is enabled;
+    ///   - Sx: sixel, only while `image-storage-limit` is above zero;
+    ///   - P: progress (OSC 9;4), only while `progress-style` is enabled.
+    ///
+    /// iTerm2's table gives `F` two meanings at two positions: focus
+    /// reporting after B, and File after Sx. Only inline
+    /// `OSC 1337;File=inline=1` transmissions are honoured and the
+    /// download-to-disk form has no analog, so the second `F` is omitted;
+    /// the `F` above is focus reporting only.
+    ///
+    /// `Aw` is omitted because ambiguous width renders as one cell. `Uw` is
+    /// omitted from this reply even though `TERM_FEATURES` states `Uw18`;
+    /// the reply does not encode a Unicode version. Cell-size
+    /// reporting is a separate iTerm2 escape (`OSC 1337 ; ReportCellSize`)
+    /// and has no entry in the table.
     ///
     /// The reply ends the way the request did: a program that ends with ST
     /// may be reading for ST and never consume a BEL.
@@ -2715,13 +2788,30 @@ pub const StreamHandler = struct {
         self: *StreamHandler,
         query: terminal.osc.Iterm2ReportCapabilities,
     ) !void {
-        var buf: [64]u8 = undefined;
-        const reply = try std.mem.print(
-            &buf,
-            "\x1b]1337;Capabilities={s}",
-            .{query.terminator.string()},
-        );
-        const msg = try termio.Message.writeReq(self.alloc, reply);
+        var buf: [128]u8 = undefined;
+        var len: usize = 0;
+        const append = struct {
+            fn bytes(dst: []u8, at: *usize, text: []const u8) void {
+                @memcpy(dst[at.*..][0..text.len], text);
+                at.* += text.len;
+            }
+        };
+
+        append.bytes(&buf, &len, "\x1b]1337;Capabilities=");
+        append.bytes(&buf, &len, "T3");
+        if (self.clipboard_write != .deny) append.bytes(&buf, &len, "Cw");
+        append.bytes(&buf, &len, "Lr");
+        if (self.mouse_reporting) append.bytes(&buf, &len, "M");
+        append.bytes(&buf, &len, "Sc7U");
+        if (!self.static_title) append.bytes(&buf, &len, "Ts3");
+        append.bytes(&buf, &len, "BFGsGoSy");
+        if (self.link_osc8) append.bytes(&buf, &len, "H");
+        if (self.desktop_notifications) append.bytes(&buf, &len, "No");
+        if (self.image_storage_limit > 0) append.bytes(&buf, &len, "Sx");
+        if (self.progress_style) append.bytes(&buf, &len, "P");
+        append.bytes(&buf, &len, query.terminator.string());
+
+        const msg = try termio.Message.writeReq(self.alloc, buf[0..len]);
         self.messageWriter(msg);
     }
 
@@ -3171,6 +3261,12 @@ const TestHandler = struct {
             .osc_color_report_format = .@"16-bit",
             .clipboard_write = .allow,
             .clipboard_write_limit = 64 * 1024 * 1024,
+            .desktop_notifications = true,
+            .mouse_reporting = true,
+            .progress_style = true,
+            .image_storage_limit = 320 * 1000 * 1000,
+            .link_osc8 = true,
+            .static_title = false,
             .tmux_control_mode = false,
             .xt_checksum_report = false,
             .apc = .{},
@@ -3746,22 +3842,170 @@ test "OSC 99: the o= occasion decides whether a notification is shown" {
     }
 }
 
-test "OSC 1337: the capabilities query is answered with an empty list" {
+test "OSC 1337: the capabilities query is answered with the supported list" {
     const testing = std.testing;
 
     var th: TestHandler = undefined;
     try th.init(testing.allocator);
     defer th.deinit(testing.allocator);
 
-    // The form terminfo.dev's osc1337-capabilities sends. The list is
-    // empty because this build honours none of iTerm2's capability codes:
-    // cell-size reporting is a separate escape and has no code.
+    // The form terminfo.dev's osc1337-capabilities sends. Clipboard
+    // writes are allowed by default in this harness, so Cw is present.
+    // Cell-size reporting is a separate escape and has no code.
     th.feed("\x1b]1337;Capabilities\x07");
 
     var answered: std.ArrayList(u8) = .empty;
     defer answered.deinit(testing.allocator);
     try th.ptyWrites(&answered, testing.allocator);
-    try testing.expectEqualStrings("\x1b]1337;Capabilities=\x07", answered.items);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHNoSxP\x07",
+        answered.items,
+    );
+}
+
+test "OSC 1337: the capabilities reply advertises the supported codes" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    const prefix = "\x1b]1337;Capabilities=";
+
+    // BEL-terminated query: the list is non-empty and carries the codes
+    // for the features this build honours, in iTerm2's table order.
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expect(std.mem.startsWith(u8, answered.items, prefix));
+    try testing.expect(std.mem.endsWith(u8, answered.items, "\x07"));
+    const bel_list = answered.items[prefix.len .. answered.items.len - 1];
+    try testing.expect(bel_list.len > 0);
+    for ([_][]const u8{
+        "T3", "Cw", "Lr", "M",  "Sc7", "U",  "Ts3", "B",
+        "F",  "Gs", "Go", "Sy", "H",   "No", "Sx",  "P",
+    }) |code| {
+        try testing.expect(std.mem.indexOf(u8, bel_list, code) != null);
+    }
+    // Ambiguous width and Unicode version are not advertised: this build
+    // renders ambiguous as one cell and has no version to state.
+    try testing.expect(std.mem.indexOf(u8, bel_list, "Aw") == null);
+    try testing.expect(std.mem.indexOf(u8, bel_list, "Uw") == null);
+
+    // ST-terminated query still ends with ST and carries the same list.
+    var st: std.ArrayList(u8) = .empty;
+    defer st.deinit(testing.allocator);
+    th.feed("\x1b]1337;Capabilities\x1b\\");
+    try th.ptyWrites(&st, testing.allocator);
+    try testing.expect(std.mem.startsWith(u8, st.items, prefix));
+    try testing.expect(std.mem.endsWith(u8, st.items, "\x1b\\"));
+    try testing.expectEqualStrings(bel_list, st.items[prefix.len .. st.items.len - 2]);
+
+    // Clipboard denied: Cw is withheld, everything else stays.
+    th.handler.clipboard_write = .deny;
+    var denied: std.ArrayList(u8) = .empty;
+    defer denied.deinit(testing.allocator);
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&denied, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3LrMSc7UTs3BFGsGoSyHNoSxP\x07",
+        denied.items,
+    );
+}
+
+test "OSC 1337: the capabilities reply withholds features disabled by config" {
+    const testing = std.testing;
+
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    var answered: std.ArrayList(u8) = .empty;
+    defer answered.deinit(testing.allocator);
+
+    // Each setting removes only the code for the feature it disables.
+    th.handler.mouse_reporting = false;
+    th.handler.desktop_notifications = false;
+    th.handler.progress_style = false;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrSc7UTs3BFGsGoSyHSx\x07",
+        answered.items,
+    );
+    answered.clearRetainingCapacity();
+
+    th.handler.mouse_reporting = true;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHSx\x07",
+        answered.items,
+    );
+    answered.clearRetainingCapacity();
+
+    th.handler.desktop_notifications = true;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHNoSx\x07",
+        answered.items,
+    );
+    answered.clearRetainingCapacity();
+
+    th.handler.progress_style = true;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHNoSxP\x07",
+        answered.items,
+    );
+
+    // Clipboard deny still withholds Cw beside the disabled settings.
+    th.handler.clipboard_write = .deny;
+    th.handler.desktop_notifications = false;
+    answered.clearRetainingCapacity();
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3LrMSc7UTs3BFGsGoSyHSxP\x07",
+        answered.items,
+    );
+
+    // Zero image storage, a static title, and disabled OSC 8 links each
+    // remove their own code too.
+    th.handler.clipboard_write = .allow;
+    th.handler.desktop_notifications = true;
+    th.handler.image_storage_limit = 0;
+    answered.clearRetainingCapacity();
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHNoP\x07",
+        answered.items,
+    );
+    answered.clearRetainingCapacity();
+
+    th.handler.image_storage_limit = 320 * 1000 * 1000;
+    th.handler.static_title = true;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UBFGsGoSyHNoSxP\x07",
+        answered.items,
+    );
+    answered.clearRetainingCapacity();
+
+    th.handler.static_title = false;
+    th.handler.link_osc8 = false;
+    th.feed("\x1b]1337;Capabilities\x07");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyNoSxP\x07",
+        answered.items,
+    );
 }
 
 test "OSC 1337: the reply ends with the terminator the query used" {
@@ -3779,7 +4023,10 @@ test "OSC 1337: the reply ends with the terminator the query used" {
     var answered: std.ArrayList(u8) = .empty;
     defer answered.deinit(testing.allocator);
     try th.ptyWrites(&answered, testing.allocator);
-    try testing.expectEqualStrings("\x1b]1337;Capabilities=\x1b\\", answered.items);
+    try testing.expectEqualStrings(
+        "\x1b]1337;Capabilities=T3CwLrMSc7UTs3BFGsGoSyHNoSxP\x1b\\",
+        answered.items,
+    );
 }
 
 test "OSC 1337: a capabilities reply-shaped sequence is not answered" {
@@ -4704,6 +4951,20 @@ test "DA1: what the parser answers is what the pty reader sends" {
     th.feed("\x1b[c");
     try th.ptyWrites(&answered, testing.allocator);
     try testing.expectEqualStrings(conpty_handshake.DA1_REPLY, answered.items);
+
+    // Zero image storage omits the sixel capability from DA1 as well.
+    th.handler.clipboard_write = .allow;
+    th.handler.image_storage_limit = 0;
+    answered.clearRetainingCapacity();
+    th.feed("\x1b[c");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b[?62;22;52c", answered.items);
+
+    answered.clearRetainingCapacity();
+    th.handler.clipboard_write = .deny;
+    th.feed("\x1b[c");
+    try th.ptyWrites(&answered, testing.allocator);
+    try testing.expectEqualStrings("\x1b[?62;22c", answered.items);
 }
 
 test "DA3: the apprt answers with the library's framed tertiary reply" {
@@ -5361,6 +5622,79 @@ test "tmux active_window notification is handled" {
     try handler.dcsCommand(&pane);
     try testing.expect(!handler.termio_messaged);
     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
+}
+
+test "CSI > 4: the apprt sets modifyOtherKeys mode 3, and only mode 3, from CSI > 4;3 m" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // The sequence the terminfo suite's modify-other-keys-3 row sends.
+    // The library handler sets the mode 3 flag for it; before the apprt
+    // did too, the encoder read mode 3 as off and a plain key kept typing
+    // its character where the row expects CSI 27 ; 1 ; <cp> ~.
+    th.feed("\x1b[>4;3m");
+    try testing.expect(th.term.flags.modify_other_keys_3);
+    try testing.expect(!th.term.flags.modify_other_keys_2);
+
+    // Mode 2 replaces mode 3, as it does in the library.
+    th.feed("\x1b[>4;2m");
+    try testing.expect(!th.term.flags.modify_other_keys_3);
+    try testing.expect(th.term.flags.modify_other_keys_2);
+
+    // Mode 3 replaces mode 2.
+    th.feed("\x1b[>4;3m");
+    try testing.expect(th.term.flags.modify_other_keys_3);
+    try testing.expect(!th.term.flags.modify_other_keys_2);
+
+    // The reset forms clear both, the way the library's handler does.
+    th.feed("\x1b[>4m");
+    try testing.expect(!th.term.flags.modify_other_keys_3);
+    try testing.expect(!th.term.flags.modify_other_keys_2);
+
+    th.feed("\x1b[>4;3m");
+    th.feed("\x1b[>4;0m");
+    try testing.expect(!th.term.flags.modify_other_keys_3);
+    try testing.expect(!th.term.flags.modify_other_keys_2);
+}
+
+test "mode 2031: enabling it reports the color scheme once" {
+    const testing = std.testing;
+    var th: TestHandler = undefined;
+    try th.init(testing.allocator);
+    defer th.deinit(testing.allocator);
+
+    // Enabling the mode stores it and asks for the current scheme, the
+    // same way mode 2033 reports visibility when it is enabled. The
+    // report itself is written by the termio thread from the surface's
+    // theme, so what the handler queues is the request, forced: the mode
+    // may be reset before the termio thread drains the mailbox.
+    th.feed("\x1b[?2031h");
+    try testing.expect(th.term.modes.get(.report_color_scheme));
+
+    const msg = th.termio_mailbox.spsc.queue.pop(global.io()) orelse
+        return error.TestUnexpectedResult;
+    defer msg.deinit();
+    try testing.expect(msg == .color_scheme_report);
+    try testing.expectEqual(true, msg.color_scheme_report.force);
+    try testing.expect(th.termio_mailbox.spsc.queue.pop(global.io()) == null);
+
+    // Disabling the mode stores that and says nothing.
+    th.feed("\x1b[?2031l");
+    try testing.expect(!th.term.modes.get(.report_color_scheme));
+    try testing.expect(th.termio_mailbox.spsc.queue.pop(global.io()) == null);
+
+    // Enable and reset in one write still reports the enable: the queued
+    // request carries force, so the reset cannot suppress it later.
+    th.feed("\x1b[?2031h\x1b[?2031l");
+    try testing.expect(!th.term.modes.get(.report_color_scheme));
+    const reset_msg = th.termio_mailbox.spsc.queue.pop(global.io()) orelse
+        return error.TestUnexpectedResult;
+    defer reset_msg.deinit();
+    try testing.expect(reset_msg == .color_scheme_report);
+    try testing.expectEqual(true, reset_msg.color_scheme_report.force);
+    try testing.expect(th.termio_mailbox.spsc.queue.pop(global.io()) == null);
 }
 
 test "DECCOLM resizes the grid and asks the surface to follow" {

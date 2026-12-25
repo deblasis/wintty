@@ -166,7 +166,7 @@ pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
     };
     const data = cap.trailing();
 
-    const key_str: [:0]u8, const value_: ?[:0]u8 = kv: {
+    const raw_key: [:0]u8, const raw_value: ?[:0]u8 = kv: {
         const index = std.mem.indexOfScalar(u8, data, '=') orelse {
             break :kv .{ data[0 .. data.len - 1 :0], null };
         };
@@ -174,10 +174,42 @@ pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
         break :kv .{ data[0..index :0], data[index + 1 .. data.len - 1 :0] };
     };
 
-    const key = map.get(key_str) orelse {
+    // `OSC 1337;6` (optionally followed by `;` and a `?` query marker) is
+    // accepted as a shorthand for the `ReportCellSize` query: the number
+    // is resolved to the key it names before the map lookup, so it takes
+    // the same arm and the same action as the key written out. A number
+    // naming nothing this parser answers stays unknown below.
+    //
+    // `numbered` says the key arrived as a number. That is the only form in
+    // which `ReportCellSize` carries a value: there `?` is the query
+    // marker, whereas after the key itself a value has the response's
+    // shape and is refused. An `=` form is refused for the number too,
+    // for the same reason: what follows `=` has the response's shape.
+    var numbered = false;
+    const resolved: struct { key: ?Key, value: ?[:0]u8 } = resolved: {
+        // What names the subcommand: the key, or a number before any `;`.
+        const semi = std.mem.indexOfScalar(u8, raw_key, ';');
+        const name = raw_key[0 .. semi orelse raw_key.len];
+        if (!std.mem.eql(u8, name, "6")) {
+            break :resolved .{ .key = map.get(raw_key), .value = raw_value };
+        }
+
+        // A value after the number is not a query.
+        if (raw_value != null) break :resolved .{ .key = null, .value = null };
+
+        numbered = true;
+        break :resolved .{
+            .key = .ReportCellSize,
+            // The arguments after the `;`, and none when there is none.
+            .value = raw_key[if (semi) |i| i + 1 else raw_key.len..],
+        };
+    };
+
+    const key = resolved.key orelse {
         parser.command = .invalid;
         return null;
     };
+    const value_ = resolved.value;
 
     switch (key) {
         .File => {
@@ -346,7 +378,11 @@ pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
             // the response shape `ReportCellSize=H;W;scale`, so we
             // reject it.
             if (value_) |v| {
-                if (v.len > 0) {
+                // The numbered form's `?` is the query marker, as it is for
+                // the other queries that take one. After the key itself a
+                // `?` has no such meaning and stays refused with the rest.
+                const asks = numbered and std.mem.eql(u8, v, "?");
+                if (v.len > 0 and !asks) {
                     parser.command = .invalid;
                     return null;
                 }
@@ -357,10 +393,9 @@ pub fn parse(parser: *Parser, terminator_ch: ?u8) ?*Command {
 
         .Capabilities => {
             // Bare-key query only. ANY value after `=` is the response
-            // shape `Capabilities=<list>`, empty list included: this
-            // build's reply is an empty list, and answering a sequence
-            // shaped like a reply would let a terminal's own reply, or
-            // another terminal's, be answered again.
+            // shape `Capabilities=<list>`: answering a sequence shaped
+            // like a reply would let a terminal's own reply, or another
+            // terminal's, be answered again.
             if (value_ != null) {
                 parser.command = .invalid;
                 return null;
@@ -1447,6 +1482,53 @@ test "OSC: 1337: test reportcellsize lowercase emits iterm2_report_cell_size" {
 
     const cmd = p.end('\x1b').?.*;
     try testing.expect(cmd == .iterm2_report_cell_size);
+}
+
+test "OSC: 1337: test numeric key 6 emits iterm2_report_cell_size" {
+    const testing = std.testing;
+
+    // The number-keyed shorthand for ReportCellSize, `OSC 1337;6;?`. It names
+    // the same query as the bare key, so it takes the same action and the
+    // same reply. The number alone and an empty argument list are the same
+    // query.
+    for ([_][]const u8{ "1337;6", "1337;6;", "1337;6;?" }) |input| {
+        var p: Parser = .init(testing.allocator);
+        defer p.deinit();
+
+        for (input) |ch| p.next(ch);
+
+        const cmd = p.end('\x1b').?.*;
+        try testing.expect(cmd == .iterm2_report_cell_size);
+    }
+
+    // Only `6` is a number this parser answers, and only `?` is a query:
+    // any other argument is not one, a key that is neither is unknown, and
+    // an `=` form has the response's shape rather than a query's.
+    for ([_][]const u8{
+        "1337;7",     "1337;7;?", "1337;6;x",   "1337;6;?;x",
+        "1337;6=foo", "1337;6=?", "1337;6;?=x", "1337;6;?=foo",
+    }) |input| {
+        var p: Parser = .init(testing.allocator);
+        defer p.deinit();
+
+        for (input) |ch| p.next(ch);
+
+        try testing.expect(p.end('\x1b') == null);
+    }
+}
+
+test "OSC: 1337: test ReportCellSize by name still refuses a question mark" {
+    const testing = std.testing;
+
+    var p: Parser = .init(testing.allocator);
+    defer p.deinit();
+
+    // `?` asks only after the number. After the key itself it is a value,
+    // and a value has the response's shape, which is refused as before.
+    const input = "1337;ReportCellSize=?";
+    for (input) |ch| p.next(ch);
+
+    try testing.expect(p.end('\x1b') == null);
 }
 
 test "OSC: 1337: test ReportCellSize with stray value is rejected" {

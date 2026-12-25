@@ -124,12 +124,13 @@ extern "C" {
  * GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION changes, so a renderer that
  * watches that value picks up the new pixels on its next frame.
  *
- * Writers emit snapshot format version 2. Readers accept versions 1 and 2.
+ * Writers emit snapshot format version 3. Readers accept versions 1, 2 and 3.
  * Version 2 adds the Win32 input mode at mode bit 43 without moving older
- * modes. A version this library does not support is reported as
- * GHOSTTY_INVALID_VALUE; version 1 snapshots remain readable. A mode word
- * with a bit above the mode registry is invalid. A mode the local platform
- * cannot represent restores reset.
+ * modes. Version 3 appends the modifyOtherKeys mode 3 flag to the TERMINAL
+ * header. A version this library does not support is reported as
+ * GHOSTTY_INVALID_VALUE; versions 1 and 2 snapshots remain readable. A mode
+ * word with a bit above the mode registry is invalid. A mode the local
+ * platform cannot represent restores reset.
  *
  * @see <a href="https://github.com/ghostty-org/ghostty/blob/main/src/terminal/snapshot/main.zig">Snapshot format and Zig codec documentation</a>
  * The @ref guide-snapshots "Snapshots guide" covers encoding, restoring in one
