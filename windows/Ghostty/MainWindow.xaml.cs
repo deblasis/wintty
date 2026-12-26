@@ -1203,10 +1203,10 @@ public sealed partial class MainWindow : Window
         // visible, such as two bars becoming one.
         NotificationHost.DockOccupancyChanged = NoteLayoutSwitchToSurfaces;
         NotificationHost.SizeChanged += OnNotificationDockSizeChanged;
-        // A focused notice (FocusOnShow) takes keyboard focus while it is up;
-        // when it leaves, hand focus back to the active terminal the same way
-        // the command palette does on close.
-        NotificationHost.FocusReturn = FocusActiveLeaf;
+        // A notice can hold keyboard focus while it is up (FocusOnShow, or a
+        // click or Tab into its bar); when it leaves, this window puts focus
+        // back on the active terminal.
+        NotificationHost.FocusReturn = ReturnFocusFromNotice;
 
         // Same shape for the tab strips: a close requested from one of them
         // can leave keyboard focus on a row (or on nothing), and only this
@@ -5278,6 +5278,45 @@ public sealed partial class MainWindow : Window
             return;
 
         FocusActiveLeaf();
+    }
+
+    /// <summary>
+    /// Put keyboard focus back on the active terminal after a notice's bar
+    /// held it: at once in the active window, in any other when the user
+    /// comes back to it. Every window shows the same notice, so one leaving
+    /// a background window is ordinary, and Focus() there activates that
+    /// window: the keyboard would leave the one the user is typing in.
+    /// </summary>
+    private void ReturnFocusFromNotice()
+    {
+        if (PInvoke.GetActiveWindow() == new HWND(WindowNative.GetWindowHandle(this)))
+        {
+            FocusActiveLeaf();
+            return;
+        }
+
+        var left = FocusedElement();
+        Activated += OnReturn;
+
+        void OnReturn(object sender, WindowActivatedEventArgs args)
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated) return;
+            Activated -= OnReturn;
+            // A turn later, and only while focus is still where the bar left
+            // it: the click that brought the user back may have put it on a
+            // button, and a button that loses focus drops its click. WinUI
+            // leaves focus on a button too (the app icon, or the toggle of
+            // the vertical tab strip), and a click on that one moves
+            // nothing: it shows only as the button being down.
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (ReferenceEquals(FocusedElement(), left) && left is not ButtonBase { IsPressed: true })
+                    FocusActiveLeaf();
+            });
+        }
+
+        object? FocusedElement() =>
+            Content?.XamlRoot is { } root ? FocusManager.GetFocusedElement(root) : null;
     }
 
     private void FocusActiveLeaf()

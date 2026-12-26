@@ -57,9 +57,10 @@ public sealed class Notice
 
     /// <summary>
     /// When true, the host focuses the bar as it appears so Enter or Space
-    /// dismisses it, and hands focus back to the terminal when it leaves.
-    /// For notices raised from a command the user just ran (the palette
-    /// already held focus); leave false for notices that arrive on their own.
+    /// dismisses it. For notices raised from a command the user just ran
+    /// (the palette already held focus); leave false for notices that arrive
+    /// on their own. Either way, a bar that holds focus when it leaves hands
+    /// it back to the terminal.
     /// </summary>
     public bool FocusOnShow { get; init; }
 }

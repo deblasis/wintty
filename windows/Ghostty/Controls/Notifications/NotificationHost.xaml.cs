@@ -254,26 +254,28 @@ public sealed partial class NotificationHost : UserControl
     {
         if (_bars.Remove(notice, out var bar))
         {
+            // Asked before anything else touches the bar. IsOpen = false
+            // collapses its content, and WinUI moves focus off a button in
+            // there at once, so a later read misses a bar whose action or
+            // close button held the keyboard (#1533). The bar (or something
+            // inside it) holding focus right now is the whole condition, so
+            // an auto-dismiss timer -- or any other removal path -- firing
+            // after the user has since clicked into a pane, opened Settings,
+            // or started renaming a tab does not yank focus back out from
+            // under them. FocusOnShow is no part of it: a notice that
+            // arrived on its own holds focus too once the user clicks its
+            // close button.
+            var hadFocus = BarHasFocus(bar);
+            // A focused bar leaving hands focus to a pane. When a key made it
+            // leave (Enter or Space on an action button or the close button,
+            // inside that keystroke) the key's character is already queued
+            // behind it.
+            if (hadFocus) ConsumedCloseKey.RaiseForHeldKeys();
             bar.IsOpen = false;
             if (_timers.Remove(notice, out var timer)) timer.Stop();
-            // Read before the bar leaves the tree: FocusManager answers a
-            // different question once its element is gone. Gated on the bar
-            // (or something inside it) actually holding focus right now, not
-            // merely on FocusOnShow, so an auto-dismiss timer -- or any other
-            // removal path -- firing after the user has since clicked into a
-            // pane, opened Settings, or started renaming a tab does not yank
-            // focus back out from under them.
-            var hadFocus = BarHasFocus(bar);
-            var returnFocus = notice.FocusOnShow && hadFocus;
-            // A focused bar leaving hands focus to a pane, either through
-            // FocusReturn or through the framework's own pick when its
-            // element goes. When a key made it leave (Enter or Space on an
-            // action button or the close button, inside that keystroke)
-            // the key's character is already queued behind it.
-            if (hadFocus) ConsumedCloseKey.RaiseForHeldKeys();
             Stack.Children.Remove(bar);
             UpdateVisibility();
-            if (returnFocus) FocusReturn?.Invoke();
+            if (hadFocus) FocusReturn?.Invoke();
         }
     }
 
@@ -320,7 +322,17 @@ public sealed partial class NotificationHost : UserControl
 
     private Button MakeButton(Notice notice, NoticeAction action)
     {
-        var button = new Button { Content = action.Label };
+        var button = new Button
+        {
+            Content = action.Label,
+            // A click on an action leaves the keyboard where it was, as on
+            // the tab row's close button (VerticalTabNavRow): most actions
+            // dismiss the notice, and a button that took focus would leave
+            // the tree still holding it. Unlike that button it stays a tab
+            // stop: on a bar that takes the keyboard (FocusOnShow), Enter and
+            // Space dismiss the notice, so only Tab leads to an action.
+            AllowFocusOnInteraction = false,
+        };
         if (action.IsPrimary && Application.Current.Resources.TryGetValue(
                 "AccentButtonStyle", out var style) && style is Style s)
         {

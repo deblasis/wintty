@@ -13,6 +13,7 @@ DestroyCursor
 FlashWindowEx
 FLASHWINFO
 FLASHWINFO_FLAGS
+GetActiveWindow
 GetCursorPos
 GetDpiForWindow
 GetDpiForMonitor
