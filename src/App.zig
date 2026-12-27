@@ -1336,41 +1336,103 @@ test "app mailbox: a producer that is not the consumer keeps the whole backgroun
     const non_drainer_spent_ns = non_drainer_start.untilNow(io, .awake).toNanoseconds();
 
     try testing.expectEqual(@as(Mailbox.Queue.Size, 0), non_drainer_size);
+
+    // The push left because it was TOLD to, not because its budget ran
+    // out: the abort flag is set at 6 s, so it is still clear when a
+    // push gives up on its own. This is the ceiling a duration cannot
+    // give: the floor below is met by any background pair of 4 s or more
+    // (a minute cut to 12 s, 6 s or 5 s all passed on the floor alone),
+    // while the flag is raised by the armer and by nothing else. A cut
+    // pair of 5 s returns at 5 s with the flag clear, and this is red.
+    try testing.expect(abort.load(.acquire));
+
     // Still waiting when the abort came at 6 s. A producer handed the UI
-    // pair returned at about 2 s; this is red on a push that came back
-    // before 4 s. Load can only make the push wait LONGER, so the bound
-    // holds in the direction that matters.
+    // pair returned at about 2 s with the flag clear (caught above); the
+    // floor keeps the armer honest. Load can only make the push wait
+    // LONGER, so the bound holds in the direction that matters.
     const ui_total_ns = Mailbox.Queue.wake_retry_timeout_ns_ui * Mailbox.Queue.wake_retry_attempts_ui;
     try testing.expect(non_drainer_spent_ns >= abort_after_ns - ui_total_ns);
+}
+
+test "app mailbox: pushAbortable from a producer that is not the consumer keeps the whole background budget" {
+    const testing = std.testing;
+    const build_config = @import("build_config.zig");
+    if (build_config.app_runtime != .none) return error.SkipZigTest;
+
+    // The abortable push, from the pty reader's side of the queue. The
+    // `pushRequired` test above covers the search thread's and the OSC
+    // replies'; this one covers the reader's, because the two pushes
+    // select their pair separately and a fix that hard-wires ONE of them
+    // to the UI pair leaves the other test green while cutting the
+    // reader's wait from a minute to two seconds (plant b7 did exactly
+    // that and passed 91/91). Same shape: a full queue nobody drains, a
+    // non-drainer pushing, an abort that rises at 6 s, well past the UI
+    // pair's two seconds and inside the background pair's minute.
+    const alloc = testing.allocator;
+    const io = global.io();
+
+    const queue = try Mailbox.Queue.create(alloc);
+    defer queue.destroy(alloc);
+
+    var rt_app: apprt.App = undefined;
+    const mailbox: Mailbox = .{ .rt_app = &rt_app, .mailbox = queue };
+    while (queue.push(io, .{ .quit = {} }, .{ .instant = {} }) > 0) {}
+    // The owner has said who drains, and it is not this thread.
+    queue.setConsumerThread(std.Thread.getCurrentId() +% 1);
+    try testing.expectEqual(Mailbox.Budget.background, mailbox.budget());
+
+    const abort_after_ns: u64 = 6 * std.time.ns_per_s;
+    var abort = std.atomic.Value(bool).init(false);
+    const Armer = struct {
+        flag: *std.atomic.Value(bool),
+        after_ns: u64,
+
+        fn run(self: *@This(), thread_io: std.Io) void {
+            std.Io.sleep(thread_io, .fromNanoseconds(self.after_ns), .awake) catch {};
+            self.flag.store(true, .release);
+        }
+    };
+    var armer: Armer = .{ .flag = &abort, .after_ns = abort_after_ns };
+    const abort_thread = try std.Thread.spawn(.{}, Armer.run, .{ &armer, io });
+    defer abort_thread.join();
+
+    const size = mailbox.pushAbortable(.{ .surface_message = .{
+        .surface = undefined,
+        .message = .{ .child_exited = .{ .exit_code = 0, .runtime_ms = 0 } },
+    } }, &abort);
+
+    try testing.expectEqual(@as(Mailbox.Queue.Size, 0), size);
+    // Left because it was told to, not because a cut budget ran out: a
+    // push handed the UI pair gives up at about 2 s with the flag clear.
+    try testing.expect(abort.load(.acquire));
 }
 
 test "app mailbox: init tells the mailbox which thread drains it" {
     const build_config = @import("build_config.zig");
     if (build_config.app_runtime != .none) return error.SkipZigTest;
 
-    // A source pin, and deliberately so: no test in this tree builds a
-    // real `App` (its `init` needs a config and a runtime), so the one
-    // line that makes the whole budget choice real cannot be driven
-    // behaviourally from here. Every other mailbox test calls
-    // `setConsumerThread` itself on a queue it made, which is exactly why
-    // deleting this line keeps them all green while the app hangs for the
-    // minute again. Read this file as the compiler sees it and require the
-    // call to sit inside `init`'s own body.
-    const source = @embedFile("App.zig");
-    const init_start = std.mem.indexOf(u8, source, "\npub fn init(") orelse
-        return error.TestUnexpectedResult;
-    const init_end = std.mem.indexOfPos(u8, source, init_start + 1, "\npub fn ") orelse
-        return error.TestUnexpectedResult;
-    const init_body = source[init_start..init_end];
+    // Behavioural, on the real `App`: `init` takes one allocator and needs
+    // no config and no runtime, so this drives it exactly as an embedder
+    // does and reads back what it recorded. A source pin sat here before
+    // and was blind to a commented-out line; this goes red when the
+    // wire-up is deleted, because the queue then stays at "not set".
+    var app: App = undefined;
+    try app.init(std.testing.allocator);
 
-    const wiring = "self.mailbox.setConsumerThread(std.Thread.getCurrentId());";
-    if (std.mem.indexOf(u8, init_body, wiring) == null) {
-        std.debug.print(
-            "App.init does not record its thread as the drainer: `{s}` is missing\n",
-            .{wiring},
-        );
-        return error.TestUnexpectedResult;
-    }
+    const consumer = app.mailbox.consumerThread() orelse {
+        @panic("App.init left the mailbox with no consumer thread");
+    };
+    try std.testing.expectEqual(std.Thread.getCurrentId(), consumer);
+    // ...and the selector, reading the queue the wire-up wrote, hands
+    // this thread the UI pair. `budget()` is the wrapper's, so wrap the
+    // app's OWN queue; the rt_app is never touched by a budget read.
+    var rt_app: apprt.App = undefined;
+    const mailbox: Mailbox = .{ .rt_app = &rt_app, .mailbox = &app.mailbox };
+    try std.testing.expectEqual(Mailbox.Budget.ui, mailbox.budget());
+
+    // `App.deinit` needs the apprt, so release what `init` allocated the
+    // way its own errdefer does.
+    app.font_grid_set.deinit();
 }
 
 // Wasm API.

@@ -88,11 +88,14 @@ pub fn BlockingQueue(
         /// read only picks the other budget for one push.
         ///
         /// Zero until the owner sets it, not an optional: an atomic cannot
-        /// hold a non-pointer optional. Every platform this builds for
-        /// numbers its threads from 1 (Windows `GetCurrentThreadId`, Linux
-        /// `gettid`, macOS `pthread_threadid_np`), so 0 is free to mean
-        /// "not set"; a single-threaded runtime whose main thread reads 0
-        /// has no second thread to record and never calls the setter.
+        /// hold a non-pointer optional. The three desktop platforms start
+        /// their thread ids at 1 (Windows `GetCurrentThreadId`, Linux
+        /// `gettid`, macOS `pthread_threadid_np`), so there 0 is free to
+        /// mean "not set". `App.init` sets it on every runtime, single-
+        /// threaded ones included; on a runtime whose main thread id
+        /// reads 0 (WASI's does) the store records 0, `consumerThread`
+        /// reads that back as null, and every push takes the background
+        /// pair: the safe default, and on one thread nothing waits on it.
         /// `consumerThread` is the typed read.
         consumer_thread: std.atomic.Value(std.Thread.Id) = .init(0),
 
@@ -476,9 +479,11 @@ test "BlockingQueue consumerThread is null until set and reads back the drainer"
     // Nobody has said who drains: no thread, not thread 0.
     try testing.expect(q.consumerThread() == null);
 
-    // The owner says: read back exactly that thread.
-    q.setConsumerThread(42);
-    try testing.expectEqual(@as(?std.Thread.Id, 42), q.consumerThread());
+    // The owner says: read back exactly that thread. Its own id, not a
+    // magic number: a Thread.Id is platform-typed and 0 is the sentinel.
+    const me = std.Thread.getCurrentId();
+    q.setConsumerThread(me);
+    try testing.expectEqual(@as(?std.Thread.Id, me), q.consumerThread());
 
     // 0 is the sentinel for "not set", not a thread: a queue told 0 is a
     // queue with no drainer, and every producer on it is a background one.
