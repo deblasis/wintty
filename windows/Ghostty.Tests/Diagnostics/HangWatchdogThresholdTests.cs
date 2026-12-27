@@ -101,12 +101,19 @@ public class HangWatchdogThresholdTests
         // its own); the shell's half -- that every throwing call on that
         // path is wrapped -- is pinned where those calls live, in
         // DiagnosticsWiringTests.
-        var parked = new ManualResetEventSlim();
-        var uiStandIn = new Thread(() => parked.Wait()) { IsBackground = true, Name = "ui-stand-in" };
+        // A KERNEL event, not ManualResetEventSlim: the slim one spins
+        // before it parks, and the spin phase reports WaitSleepJoin for a
+        // moment and then plain Background again, so a wait on that state
+        // can return before the thread has actually parked (measured: 589
+        // flaky reads in 3000 with the slim event, 0 with this one).
+        using var parked = new ManualResetEvent(false);
+        var uiStandIn = new Thread(() => parked.WaitOne()) { IsBackground = true, Name = "ui-stand-in" };
         uiStandIn.Start();
         // The stand-in must be IN its wait before the watchdog looks, or
         // its state legitimately reads as still starting up. Thread.Start
-        // returns before the thread has reached the park.
+        // returns before the thread has reached the park. WaitOne on a
+        // kernel handle goes straight to the park, so the state is stable
+        // once it reads WaitSleepJoin.
         Assert.True(
             SpinWait.SpinUntil(
                 () => (uiStandIn.ThreadState & ThreadState.WaitSleepJoin) != 0,

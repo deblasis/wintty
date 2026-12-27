@@ -180,11 +180,34 @@ public class DiagnosticsWiringTests
         // observe the next stall. The one exit from this loop is the
         // thread's: a return inside it ends the watch for the process.
         var loop = ShellSource.Load("Ghostty.Diagnostics.HangWatchdog.cs").Method("WatchLoop");
-        var statements = loop.DescendantNodes().OfType<ReturnStatementSyntax>().ToList();
-        Assert.True(
-            statements.All(r => r.Expression != null),
-            "WatchLoop returns early: a later stall in the same process would record and surface nothing");
-        Assert.Empty(loop.DescendantNodes().OfType<BreakStatementSyntax>());
+        var body = loop.Body!;
+
+        // The loop is `while (true)`: any other condition is a way out that
+        // needs no return (a flag, a tracker property, a cancellation token).
+        var while_ = body.DescendantNodes().OfType<WhileStatementSyntax>().Single();
+        Assert.True(while_.Condition is LiteralExpressionSyntax { Token.Value: true },
+            $"WatchLoop's while condition is `{while_.Condition}`, not the literal `true`: the watch can end on it");
+
+        // Nothing in the loop body can leave it or end the process, and
+        // nothing can hide one of those inside a lambda or a local function.
+        var nodes = body.DescendantNodes().ToList();
+        Assert.Empty(nodes.OfType<ReturnStatementSyntax>());
+        Assert.Empty(nodes.OfType<BreakStatementSyntax>());
+        Assert.Empty(nodes.OfType<ThrowStatementSyntax>());
+        Assert.Empty(nodes.OfType<GotoStatementSyntax>());
+        Assert.Empty(nodes.OfType<YieldStatementSyntax>());
+        Assert.Empty(nodes.OfType<AnonymousFunctionExpressionSyntax>());
+        Assert.Empty(nodes.OfType<LocalFunctionStatementSyntax>());
+        // `throw` as an expression, and the process-ending calls.
+        var lethal = nodes.OfType<InvocationExpressionSyntax>()
+            .Where(c => c.CalleeText() is "Environment.Exit" or "Environment.FailFast"
+                or "Environment.FailFast" or "Thread.CurrentThread.Abort" or "Process.GetCurrentProcess().Kill")
+            .Select(c => c.CalleeText()).ToList();
+        Assert.Empty(lethal);
+        Assert.Empty(nodes.OfType<ThrowExpressionSyntax>());
+        Assert.Empty(nodes.OfType<ConditionalAccessExpressionSyntax>()
+            .SelectMany(c => c.DescendantNodes().OfType<InvocationExpressionSyntax>())
+            .Where(c => c.CalleeText().EndsWith(".Abort", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -204,8 +227,26 @@ public class DiagnosticsWiringTests
             .Where(t => t.Catches.Count > 0)
             .ToList();
 
-        static bool InTry(TryStatementSyntax t, InvocationExpressionSyntax call) =>
-            t.Block.DescendantNodes().OfType<InvocationExpressionSyntax>().Contains(call);
+        // The call's NEAREST enclosing try must catch, with a filter-less
+        // bare or Exception catch whose block is EMPTY (no rethrow, no
+        // work that can throw again), and no lambda or local function may
+        // sit between the call and that try (a try around a lambda's
+        // DEFINITION guards nothing the lambda does when invoked later).
+        static bool Guarded(TryStatementSyntax t, InvocationExpressionSyntax call)
+        {
+            if (!t.Block.DescendantNodes().OfType<InvocationExpressionSyntax>().Contains(call)) return false;
+            foreach (var a in call.Ancestors())
+            {
+                if (a == t) break;
+                if (a is AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax) return false;
+            }
+            if (t.Finally is not null && t.Catches.Count == 0) return false;
+            // Bare `catch { }` (no declaration) or `catch (Exception) { }`.
+            static bool CatchesEverything(CatchClauseSyntax c) =>
+                c.Declaration is null ||
+                c.Declaration.Type is IdentifierNameSyntax { Identifier.Value: "Exception" };
+            return t.Catches.Any(c => c.Filter is null && CatchesEverything(c) && c.Block is { Statements.Count: 0 });
+        }
 
         // The guarded call is named by the method it invokes, whatever
         // the qualification in front of it: the toast is
@@ -238,8 +279,28 @@ public class DiagnosticsWiringTests
                 $"{method}: expected {count} `{call}(...)` call(s) to guard, found {found.Count}");
 
             Assert.All(found, c =>
-                Assert.True(tries.Any(t => InTry(t, c)),
-                    $"{method}: `{c.CalleeText()}` is not inside a catching try; a throw here ends the process"));
+                Assert.True(tries.Any(t => Guarded(t, c)),
+                    $"{method}: `{c.CalleeText()}` is not inside a catching, empty, filter-less try with no lambda in between; a throw here ends the process"));
+        }
+
+        // And nothing that can throw is left UNLISTED. Any call on the
+        // filesystem, the process, the toast platform or a path, in either
+        // method, must be in the table above: a new one added without a
+        // row is red here, not a silent hole.
+        var deny = new[] { "File.", "Directory.", "Path.", "Process.", ".Show(" };
+        foreach (var method in new[] { "RecordStall", "Surface" })
+        {
+            var body = src.Method(method).Body!;
+            var throwing = body.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                .Where(c => { var s = c.CalleeText(); return deny.Any(d => s.StartsWith(d, StringComparison.Ordinal) || s.Contains(d, StringComparison.Ordinal)); })
+                .ToList();
+            // Calls inside a catch block are the handler's own business
+            // only if they cannot throw; here none do (the catches are empty).
+            foreach (var c in throwing)
+            {
+                Assert.True(tries.Any(t => Guarded(t, c)),
+                    $"{method}: `{c.CalleeText()}` can throw and is not inside a catching, empty, filter-less try; a throw here ends the process");
+            }
         }
     }
 
