@@ -855,15 +855,26 @@ pub const Mailbox = struct {
     ///
     /// It is bounded either way: past the budget the message is still
     /// given up and freed.
+    ///
+    /// The budget is `budgetFor`'s, for the same reason it is in
+    /// `pushAbortable`: `.persist` says the message is never given up
+    /// EARLY, not that a minute is the right length for the wait. Every
+    /// caller today is a pty-side thread, so each gets the background
+    /// pair as before; a caller on the consumer's own thread -- which an
+    /// embedder reaching for "this must arrive" from its app thread
+    /// would be -- gets the UI pair, because no wait of any length can
+    /// deliver into a queue only that thread drains.
     pub fn pushRequired(
         self: Mailbox,
         msg: Message,
         abort: ?*const std.atomic.Value(bool),
     ) Queue.Size {
+        const pair = self.budget();
+
         return self.pushRequiredBounded(
             msg,
-            Queue.wake_retry_timeout_ns,
-            Queue.wake_retry_attempts,
+            pair.timeout_ns,
+            pair.attempts,
             abort,
         );
     }
@@ -1175,6 +1186,59 @@ test "app mailbox: the consumer's own thread gets the UI budget, anyone else the
     // not just on this push, because every later streaming push from this
     // thread now fails fast until a drain lands.
     try testing.expect(queue.wedged.load(.acquire));
+}
+
+test "app mailbox: pushRequired from the consumer's own thread spends the UI budget, not the background one" {
+    const testing = std.testing;
+    const build_config = @import("build_config.zig");
+    if (build_config.app_runtime != .none) return error.SkipZigTest;
+
+    // `pushRequired` is the "this message must not be lost" producer, and
+    // the one an embedder reaches for from its own app thread for exactly
+    // that reason. Its callers today are all pty-side threads, so picking
+    // the budget the way `pushAbortable` used to -- the background pair,
+    // because every caller was a background thread -- is correct for each
+    // of them and wrong as soon as one is not. A full queue is only ever
+    // drained by the consumer's thread, so when THAT thread is the caller
+    // no wait of any length can deliver the message: a minute of frozen
+    // window, and the message is lost at the end of it either way.
+    //
+    // The budget must come from the same choice `pushAbortable` makes. On
+    // a `pushRequired` that hard-codes the background pair this is red on
+    // the time assertion, after the whole minute.
+
+    const alloc = testing.allocator;
+    const io = global.io();
+
+    const queue = try Mailbox.Queue.create(alloc);
+    defer queue.destroy(alloc);
+
+    var rt_app: apprt.App = undefined;
+    const mailbox: Mailbox = .{ .rt_app = &rt_app, .mailbox = queue };
+
+    // This thread is the drainer, and the queue is full and stays full.
+    queue.setConsumerThread(std.Thread.getCurrentId());
+    while (queue.push(io, .{ .quit = {} }, .{ .instant = {} }) > 0) {}
+
+    const start = std.Io.Timestamp.now(io, .awake);
+    const size = mailbox.pushRequired(.{ .surface_message = .{
+        .surface = undefined,
+        .message = .{ .child_exited = .{ .exit_code = 0, .runtime_ms = 0 } },
+    } }, null);
+    const spent_ns = start.untilNow(io, .awake).toNanoseconds();
+
+    // `.persist` is untouched: it spent its whole budget against the
+    // latch and gave the message up only at the end, never early.
+    try testing.expectEqual(@as(Mailbox.Queue.Size, 0), size);
+    try testing.expect(queue.wedged.load(.acquire));
+
+    // ...and that budget was the UI pair's. Between the two totals, with
+    // room on both sides: above the UI pair so a load spike is not a
+    // failure, far below the background pair so the minute is.
+    const ui_total_ns = Mailbox.Queue.wake_retry_timeout_ns_ui * Mailbox.Queue.wake_retry_attempts_ui;
+    const bg_total_ns = Mailbox.Queue.wake_retry_timeout_ns * Mailbox.Queue.wake_retry_attempts;
+    try testing.expect(spent_ns < bg_total_ns / 4);
+    try testing.expect(spent_ns >= ui_total_ns / 2);
 }
 
 test "app mailbox: a producer that is not the consumer keeps the whole background budget" {
