@@ -131,6 +131,13 @@ pub fn init(
         .device = null,
         .config_conditional_state = .{},
     };
+
+    // `init` runs on the embedder's app thread, the only thread that
+    // calls `tick` and so the only one that drains the mailbox. Record it
+    // HERE, before any producer can reach the queue: a surface restored
+    // at startup writes into a queue no tick has drained yet, and a push
+    // from this thread must already know it is the drainer's own.
+    self.mailbox.setConsumerThread(std.Thread.getCurrentId());
 }
 
 pub fn deinit(self: *App) void {
@@ -632,6 +639,42 @@ pub const Mailbox = struct {
     /// The type used for sending messages to the app thread.
     pub const Queue = BlockingQueue(Message, 64);
 
+    /// How long one push may wait for a slot, and how many windows of that
+    /// wait it may spend, before it gives the message up and latches
+    /// `wedged`. The two pairs are `BlockingQueue`'s; see there for why
+    /// they differ.
+    pub const Budget = struct {
+        timeout_ns: u64,
+        attempts: usize,
+
+        /// For a producer that is never the thread that drains the queue.
+        /// The cost of the wait is a stalled background job.
+        pub const background: Budget = .{
+            .timeout_ns = Queue.wake_retry_timeout_ns,
+            .attempts = Queue.wake_retry_attempts,
+        };
+
+        /// For a producer that IS the thread that drains the queue. The
+        /// cost of the wait is a frozen window, and the queue cannot drain
+        /// until this call returns.
+        pub const ui: Budget = .{
+            .timeout_ns = Queue.wake_retry_timeout_ns_ui,
+            .attempts = Queue.wake_retry_attempts_ui,
+        };
+    };
+
+    /// The budget a push gets: `ui` when the caller is the thread that
+    /// drains this queue, `background` for every other caller. Pure, so
+    /// the choice is read directly by its test rather than inferred from
+    /// how long a push happened to take.
+    pub fn budgetFor(
+        caller: std.Thread.Id,
+        consumer: ?std.Thread.Id,
+    ) Budget {
+        if (consumer) |c| if (c == caller) return .ui;
+        return .background;
+    }
+
     rt_app: *apprt.App,
     mailbox: *Queue,
 
@@ -645,10 +688,16 @@ pub const Mailbox = struct {
     /// wake has to start. It waits in windows instead and re-issues the
     /// wake after each one.
     ///
-    /// The budget is the background pair, roughly a minute, because every
-    /// producer that reaches this path is a background thread: the search
-    /// thread, the termio writer and the pty reader. The cost of the wait
-    /// is a stalled search or a stalled child, not a frozen window.
+    /// The budget is `budgetFor`'s: the background pair, roughly a minute,
+    /// for the search thread, the termio writer and the pty reader, where
+    /// the cost of the wait is a stalled search or a stalled child; the UI
+    /// pair when the CALLER is the thread that drains this queue. It can
+    /// be: `Surface.writeVt` runs the VT parser on the embedder's calling
+    /// thread, and the app thread is the one that calls it to restore a
+    /// pane. That used to spend the whole background pair here, waiting
+    /// on a queue only it could drain, and a window frozen for a minute
+    /// per over-full feed was the result. The comment that every producer
+    /// is a background thread was true of every caller but one.
     ///
     /// It is a budget and not an unbounded wait because a wedged consumer
     /// is not the same thing as a dead one. The app thread can be alive
@@ -693,15 +742,48 @@ pub const Mailbox = struct {
     /// parks the window with it for the whole budget. A fresh shell's
     /// startup burst (titles, pwd, prompt marks) is enough to fill the
     /// queue while the UI thread is busy opening the next tab.
+    /// The budget `pushAbortable` gives a push made from the calling
+    /// thread, right now. The pair is chosen for the caller, never by it:
+    /// no caller has to know whether it is the app thread, and none can
+    /// get it wrong. A method, reading this mailbox's own queue, so the
+    /// choice the push makes is what the test reads -- not a copy of it.
+    pub fn budget(self: Mailbox) Budget {
+        return budgetFor(
+            std.Thread.getCurrentId(),
+            self.mailbox.consumerThread(),
+        );
+    }
+
     pub fn pushAbortable(
         self: Mailbox,
         msg: Message,
         abort: ?*const std.atomic.Value(bool),
     ) Queue.Size {
+        const pair = self.budget();
+
+        return self.pushAbortableBounded(
+            msg,
+            pair.timeout_ns,
+            pair.attempts,
+            abort,
+        );
+    }
+
+    /// `pushAbortable` with the budget as a parameter, so a test can make
+    /// the wait short enough to observe. The selection above is the whole
+    /// point of the function and is what a mutation should revert; this
+    /// is the same push with that one decision taken out.
+    fn pushAbortableBounded(
+        self: Mailbox,
+        msg: Message,
+        timeout_ns: u64,
+        max_attempts: usize,
+        abort: ?*const std.atomic.Value(bool),
+    ) Queue.Size {
         const result = self.pushBounded(
             msg,
-            Queue.wake_retry_timeout_ns,
-            Queue.wake_retry_attempts,
+            timeout_ns,
+            max_attempts,
             // The search thread emits match batches per tick and the
             // pty reader emits per OSC, so this queue's producers do
             // arrive in streams. Spending the budget once per stall
@@ -995,6 +1077,152 @@ test "app mailbox pushRequired gives up the moment teardown latches" {
         .fail_fast,
         &teardown,
     ));
+}
+
+test "app mailbox: the consumer's own thread gets the UI budget, anyone else the background one" {
+    const testing = std.testing;
+    const build_config = @import("build_config.zig");
+    if (build_config.app_runtime != .none) return error.SkipZigTest;
+
+    // The startup-hang shape (wintty hang-96376). `Surface.writeVt` runs
+    // the VT parser on the EMBEDDER's calling thread, and every escape
+    // sequence it meets posts here. The only thread that drains this queue
+    // is the embedder's app thread, which is that same thread. So a full
+    // queue is waited on by the one thread that could empty it, and it
+    // empties only once that call returns.
+    //
+    // The budget used to be chosen by a comment -- "every producer that
+    // reaches this path is a background thread" -- and nothing checked
+    // it. The drainer's own thread therefore spent the background pair, a
+    // minute per over-full feed, which is the hang. The choice is a
+    // function of ONE fact, so it is a pure function and this reads it.
+
+    // WHICH PAIR, as a table. The caller is the consumer: the UI pair. Any
+    // other thread, or a consumer not yet known: the background pair, so a
+    // producer that is never the drainer is never cut short.
+    const me = std.Thread.getCurrentId();
+    const someone_else: std.Thread.Id = me +% 1;
+    try testing.expectEqual(Mailbox.Budget.ui, Mailbox.budgetFor(me, me));
+    try testing.expectEqual(Mailbox.Budget.background, Mailbox.budgetFor(someone_else, me));
+    try testing.expectEqual(Mailbox.Budget.background, Mailbox.budgetFor(me, null));
+
+    // The pairs ARE the queue's, not copies that can drift from them: the
+    // UI pair is the one `pushWake` was written and tested with for a
+    // producer that can be the UI thread.
+    try testing.expectEqual(
+        @as(u64, Mailbox.Queue.wake_retry_timeout_ns_ui),
+        Mailbox.Budget.ui.timeout_ns,
+    );
+    try testing.expectEqual(
+        @as(usize, Mailbox.Queue.wake_retry_attempts_ui),
+        Mailbox.Budget.ui.attempts,
+    );
+    try testing.expectEqual(
+        @as(u64, Mailbox.Queue.wake_retry_timeout_ns),
+        Mailbox.Budget.background.timeout_ns,
+    );
+    try testing.expectEqual(
+        @as(usize, Mailbox.Queue.wake_retry_attempts),
+        Mailbox.Budget.background.attempts,
+    );
+
+    // AND IT IS USED. The streaming push, called by the drainer's own
+    // thread against a queue nobody drains, spends the UI pair and not
+    // the background one. The two totals are far apart: the UI pair is
+    // 40 x 50 ms = 2 s, the background pair 240 x 250 ms = a minute. The
+    // bound sits between them, derived from the constants so it follows
+    // a retune of either pair, with room on both sides: a wait longer
+    // than the background pair's first quarter cannot be the UI pair,
+    // and the whole UI pair fits under it four times over.
+    //
+    // Measured against the real pairs, with no test-only scale factor,
+    // so the constants are what is under test. One-directional: load
+    // lengthens a wait and never shortens one, so a busy host can only
+    // make this red.
+    const alloc = testing.allocator;
+    const io = global.io();
+
+    const queue = try Mailbox.Queue.create(alloc);
+    defer queue.destroy(alloc);
+
+    var rt_app: apprt.App = undefined;
+    const mailbox: Mailbox = .{ .rt_app = &rt_app, .mailbox = queue };
+    queue.setConsumerThread(me);
+
+    // Full, and this thread is the one that would have to drain it.
+    while (queue.push(io, .{ .quit = {} }, .{ .instant = {} }) > 0) {}
+
+    const start = std.Io.Timestamp.now(io, .awake);
+    try testing.expectEqual(@as(Mailbox.Queue.Size, 0), mailbox.pushAbortable(
+        .{ .surface_message = .{
+            .surface = undefined,
+            .message = .{ .child_exited = .{ .exit_code = 0, .runtime_ms = 0 } },
+        } },
+        null,
+    ));
+    const spent_ns = start.untilNow(io, .awake).toNanoseconds();
+    const ui_total_ns = Mailbox.Queue.wake_retry_timeout_ns_ui *
+        Mailbox.Queue.wake_retry_attempts_ui;
+    const background_total_ns = Mailbox.Queue.wake_retry_timeout_ns *
+        Mailbox.Queue.wake_retry_attempts;
+    const bound_ns = background_total_ns / 4;
+    // The bound is where this test says it is, or the arithmetic above
+    // is measuring nothing.
+    try testing.expect(ui_total_ns * 4 <= bound_ns);
+    try testing.expect(spent_ns < bound_ns);
+
+    // It gave up, which latches the wedge: that is the bound on the STALL,
+    // not just on this push, because every later streaming push from this
+    // thread now fails fast until a drain lands.
+    try testing.expect(queue.wedged.load(.acquire));
+}
+
+test "app mailbox: a producer that is not the consumer keeps the whole background budget" {
+    const testing = std.testing;
+    const build_config = @import("build_config.zig");
+    if (build_config.app_runtime != .none) return error.SkipZigTest;
+
+    // The other direction, and the one a fix for the hang can break: the
+    // pty reader and the search thread are NOT the drainer. Cut their
+    // wait short and they drop output they would have landed. The
+    // background pair is a minute on purpose, so it cannot be observed by
+    // waiting; what IS observed is the pair the push is handed, read off
+    // the mailbox the push reads it from.
+    const alloc = testing.allocator;
+
+    const queue = try Mailbox.Queue.create(alloc);
+    defer queue.destroy(alloc);
+
+    var rt_app: apprt.App = undefined;
+    const mailbox: Mailbox = .{ .rt_app = &rt_app, .mailbox = queue };
+
+    // The consumer is some OTHER thread: this one never drains.
+    queue.setConsumerThread(std.Thread.getCurrentId() +% 1);
+    try testing.expectEqual(Mailbox.Budget.background, mailbox.budget());
+
+    // And until the owner says who drains, every producer is a background
+    // one. Nothing is cut short on a guess.
+    const fresh = try Mailbox.Queue.create(alloc);
+    defer fresh.destroy(alloc);
+    const fresh_mailbox: Mailbox = .{ .rt_app = &rt_app, .mailbox = fresh };
+    try testing.expectEqual(Mailbox.Budget.background, fresh_mailbox.budget());
+
+    // The consumer's own thread, read the same way, for contrast: the
+    // one case that picks the UI pair, and the one the first test times.
+    queue.setConsumerThread(std.Thread.getCurrentId());
+    try testing.expectEqual(Mailbox.Budget.ui, mailbox.budget());
+
+    // What a non-drainer is owed: the pair is SPENT, every attempt, not
+    // merely selected. The queue's `pushWake` is tested for that; this
+    // pins that the mailbox hands it the whole pair and trims nothing.
+    try testing.expectEqual(
+        @as(usize, Mailbox.Queue.wake_retry_attempts),
+        Mailbox.Budget.background.attempts,
+    );
+    try testing.expectEqual(
+        @as(u64, Mailbox.Queue.wake_retry_timeout_ns),
+        Mailbox.Budget.background.timeout_ns,
+    );
 }
 
 // Wasm API.

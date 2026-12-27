@@ -77,6 +77,34 @@ pub fn BlockingQueue(
         /// correctness, so it is deliberately not under the mutex.
         wedged: std.atomic.Value(bool) = .init(false),
 
+        /// The thread that drains this queue, once its owner has said so.
+        /// A producer pushing from this thread is waiting on itself: the
+        /// queue drains only after the call returns. Null until the owner
+        /// sets it, which is `App.init` for the app mailbox: BEFORE any
+        /// producer can reach the queue, not on the first pop, because a
+        /// surface restored at startup writes into a queue no tick has
+        /// drained yet, and that is exactly the push this exists for.
+        /// Advisory like `wedged`: read without the mutex, and a stale
+        /// read only picks the other budget for one push.
+        ///
+        /// Zero until the owner sets it, not an optional: an atomic cannot
+        /// hold a non-pointer optional, and no platform hands a thread the
+        /// id 0. `consumerThread` is the typed read.
+        consumer_thread: std.atomic.Value(std.Thread.Id) = .init(0),
+
+        /// Record the thread that drains this queue. Called once by its
+        /// owner, before producers reach it.
+        pub fn setConsumerThread(self: *Self, id: std.Thread.Id) void {
+            self.consumer_thread.store(id, .release);
+        }
+
+        /// The thread that drains this queue, or null until its owner has
+        /// said which one.
+        pub fn consumerThread(self: *const Self) ?std.Thread.Id {
+            const id = self.consumer_thread.load(.acquire);
+            return if (id == 0) null else id;
+        }
+
         /// Allocate the blocking queue on the heap.
         pub fn create(alloc: Allocator) Allocator.Error!*Self {
             const ptr = try alloc.create(Self);
@@ -91,6 +119,7 @@ pub fn BlockingQueue(
                 .cond_not_full = .init,
                 .not_full_waiters = 0,
                 .wedged = .init(false),
+                .consumer_thread = .init(0),
             };
 
             return ptr;
