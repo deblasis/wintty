@@ -1307,13 +1307,16 @@ test "app mailbox: a producer that is not the consumer keeps the whole backgroun
     // The owner has said who drains, and it is not this thread.
     consumer.setConsumerThread(std.Thread.getCurrentId() +% 1);
 
-    // The abort lands inside the background pair's minute and well past
-    // the UI pair's two seconds, so where the push returns says which
-    // pair it was handed: a UI-pair push has given up on its own by 2 s;
-    // a background-pair push is still waiting at 6 s and leaves only when
-    // told to. The bound is a full UI total above the UI total, so the
-    // margin is the whole pair.
-    const abort_after_ns: u64 = 6 * std.time.ns_per_s;
+    // The abort lands at three quarters of the background pair. An
+    // earlier 6 s armer could not tell a pair cut to 6 s, 7.5 s or 12 s
+    // from the full minute: the push left on the abort in every case,
+    // with the same flag and the same clear latch (a 6 s cut exhausted
+    // right at the armer, so even that one raced). With the armer here,
+    // a pair cut short of it exhausts its budget first, stores the wedge
+    // latch, and is red at `!wedged` below; a UI-pair push (2 s total)
+    // has returned at ~2 s with the flag clear.
+    const abort_after_ns: u64 = (Mailbox.Queue.wake_retry_timeout_ns *
+        @as(u64, Mailbox.Queue.wake_retry_attempts)) * 3 / 4;
     var abort = std.atomic.Value(bool).init(false);
     const Armer = struct {
         flag: *std.atomic.Value(bool),
@@ -1345,11 +1348,21 @@ test "app mailbox: a producer that is not the consumer keeps the whole backgroun
     // while the flag is raised by the armer and by nothing else. A cut
     // pair of 5 s returns at 5 s with the flag clear, and this is red.
     try testing.expect(abort.load(.acquire));
+    // ...and the latch proves the same thing without a clock: it is
+    // stored ONLY on the budget-exhausted path, never on the abort path.
+    // So a pair cut to anything below the armer (three quarters of the
+    // pair) runs out first, stores the latch, and is red here; a push
+    // that ignores the abort and spends its whole pair is red too. What
+    // is NOT caught: a cut in the last quarter of the pair (a 50 s pair
+    // aborts at 45 s like the 60 s one). The one flake direction is the
+    // armer's own clock: a stall of it past the pair lets the push run
+    // out first, and `abort.load` above turns red for it.
+    try testing.expect(!consumer.wedged.load(.acquire));
 
-    // Still waiting when the abort came at 6 s. A producer handed the UI
-    // pair returned at about 2 s with the flag clear (caught above); the
-    // floor keeps the armer honest. Load can only make the push wait
-    // LONGER, so the bound holds in the direction that matters.
+    // Still waiting when the abort came. A producer handed the UI pair
+    // returned at about 2 s with the flag clear (caught above); the floor
+    // keeps the armer honest. Load can only make the push wait LONGER,
+    // so the bound holds in the direction that matters.
     const ui_total_ns = Mailbox.Queue.wake_retry_timeout_ns_ui * Mailbox.Queue.wake_retry_attempts_ui;
     try testing.expect(non_drainer_spent_ns >= abort_after_ns - ui_total_ns);
 }
@@ -1381,7 +1394,11 @@ test "app mailbox: pushAbortable from a producer that is not the consumer keeps 
     queue.setConsumerThread(std.Thread.getCurrentId() +% 1);
     try testing.expectEqual(Mailbox.Budget.background, mailbox.budget());
 
-    const abort_after_ns: u64 = 6 * std.time.ns_per_s;
+    // Three quarters of the background pair, as the pushRequired test
+    // above: a 6 s armer could not tell a cut pair (6 s, 7.5 s, 12 s)
+    // from the full minute.
+    const abort_after_ns: u64 = (Mailbox.Queue.wake_retry_timeout_ns *
+        @as(u64, Mailbox.Queue.wake_retry_attempts)) * 3 / 4;
     var abort = std.atomic.Value(bool).init(false);
     const Armer = struct {
         flag: *std.atomic.Value(bool),
@@ -1405,6 +1422,11 @@ test "app mailbox: pushAbortable from a producer that is not the consumer keeps 
     // Left because it was told to, not because a cut budget ran out: a
     // push handed the UI pair gives up at about 2 s with the flag clear.
     try testing.expect(abort.load(.acquire));
+    // And the budget-exhausted latch is clear: a cut pair below the
+    // armer runs out first, stores it, and is red here; a push that
+    // ignores the abort is red here too. A cut in the last quarter of the
+    // pair is not caught (it aborts at the armer like the full pair).
+    try testing.expect(!queue.wedged.load(.acquire));
 }
 
 test "app mailbox: init tells the mailbox which thread drains it" {
