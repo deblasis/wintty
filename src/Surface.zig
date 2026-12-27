@@ -997,6 +997,14 @@ pub fn deinit(self: *Surface) void {
     // push still in flight from the IO machinery gives up instead of
     // spending its whole delivery budget against a surface going away.
     self.restart_abort.store(true, .release);
+    // The producer-side latch too. `restart_abort` is read by the IO
+    // thread's required-push paths; the parser's own push (a VT write
+    // from an embedder's thread, `surfaceMessageWriter`) consults the
+    // handler's `teardown` instead, and until now only the pty reader's
+    // exit set it. Without this a write parked on a full app mailbox
+    // spends its whole background budget against a surface that is being
+    // freed. The flag is a one-way abort token for exactly this moment.
+    self.io.terminal_stream.handler.teardown.store(true, .release);
 
     // Stop search thread
     if (self.search) |*s| s.deinit();
@@ -1065,6 +1073,12 @@ pub fn deinit(self: *Surface) void {
 pub fn close(self: *Surface) void {
     // A hint for any required push still in flight; `deinit` latches the
     // same token and is the authoritative one.
+    //
+    // Only the hint: the producer-side `handler.teardown` is NOT latched
+    // here. A close request can be declined by the user (needsConfirmQuit),
+    // and the surface then keeps running; a one-way stop on the parser's
+    // pushes would silently silence it. `deinit` is the moment the surface
+    // is really going away.
     self.restart_abort.store(true, .release);
     self.rt_surface.close(self.needsConfirmQuit());
 }
