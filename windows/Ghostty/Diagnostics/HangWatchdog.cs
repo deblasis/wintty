@@ -141,7 +141,23 @@ internal static class HangWatchdog
         // Read at capture time: the seed can land while the watch thread
         // is already running.
         var mode = _dumpMode;
-        var (logPath, dumpPath) = Paths(pid);
+        // The paths get a guard of their own: `Paths` calls Path.Combine
+        // on state-directory strings, and this method's whole contract is
+        // that it never throws (round 3: it was the one unguarded thrower
+        // on the watch thread's reach). A guard of its own, so the three
+        // guards below stay what they were -- a catch with NOTHING in it,
+        // which is the shape the wiring pin holds them to. Without the
+        // paths there is nothing this method can write.
+        (string Log, string Dump) paths;
+        try
+        {
+            paths = Paths(pid);
+        }
+        catch
+        {
+            return;
+        }
+        var (logPath, dumpPath) = paths;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);

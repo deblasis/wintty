@@ -120,20 +120,31 @@ public class HangWatchdogThresholdTests
                 TimeSpan.FromSeconds(5)),
             $"the stand-in never parked; state was {uiStandIn.ThreadState}");
 
-        var tracker = new HangStallTracker();
-        var raised = 0;
-        tracker.Surfaced += _ => Interlocked.Increment(ref raised);
-        tracker.Observe(TimeSpan.FromSeconds(60));
-        tracker.Observe(TimeSpan.FromSeconds(120));
+        // Released on EVERY exit, a failed assertion included: left
+        // parked, the stand-in thread outlives the test for the host's
+        // life (round 3, WD-SEC-3-3: `Join(500)` timed out after Dispose).
+        try
+        {
+            var tracker = new HangStallTracker();
+            var raised = 0;
+            tracker.Surfaced += _ => Interlocked.Increment(ref raised);
+            tracker.Observe(TimeSpan.FromSeconds(60));
+            tracker.Observe(TimeSpan.FromSeconds(120));
 
-        Assert.Equal(1, Volatile.Read(ref raised));
-        Assert.True(uiStandIn.IsAlive);
-        // Still parked in its wait: an Interrupt would have raised on it
-        // and ended it, a Suspend would read Suspended, a stop Aborted.
-        Assert.Equal(ThreadState.WaitSleepJoin | ThreadState.Background, uiStandIn.ThreadState);
-        // The process is this test's; reaching this line is the proof.
-        Assert.False(Environment.HasShutdownStarted);
-        parked.Set();
+            Assert.Equal(1, Volatile.Read(ref raised));
+            Assert.True(uiStandIn.IsAlive);
+            // Still parked in its wait: an Interrupt would have raised on
+            // it and ended it, a Suspend would read Suspended, a stop
+            // Aborted.
+            Assert.Equal(ThreadState.WaitSleepJoin | ThreadState.Background, uiStandIn.ThreadState);
+            // The process is this test's; reaching this line is the proof.
+            Assert.False(Environment.HasShutdownStarted);
+        }
+        finally
+        {
+            parked.Set();
+            Assert.True(uiStandIn.Join(TimeSpan.FromSeconds(5)), "the stand-in did not leave its wait");
+        }
     }
 
     [Fact]
