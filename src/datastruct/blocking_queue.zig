@@ -77,6 +77,41 @@ pub fn BlockingQueue(
         /// correctness, so it is deliberately not under the mutex.
         wedged: std.atomic.Value(bool) = .init(false),
 
+        /// The thread that drains this queue, once its owner has said so.
+        /// A producer pushing from this thread is waiting on itself: the
+        /// queue drains only after the call returns. Null until the owner
+        /// sets it, which is `App.init` for the app mailbox: BEFORE any
+        /// producer can reach the queue, not on the first pop, because a
+        /// surface restored at startup writes into a queue no tick has
+        /// drained yet, and that is exactly the push this exists for.
+        /// Advisory like `wedged`: read without the mutex, and a stale
+        /// read only picks the other budget for one push.
+        ///
+        /// Zero until the owner sets it, not an optional: an atomic cannot
+        /// hold a non-pointer optional. The three desktop platforms start
+        /// their thread ids at 1 (Windows `GetCurrentThreadId`, Linux
+        /// `gettid`, macOS `pthread_threadid_np`), so there 0 is free to
+        /// mean "not set". `App.init` sets it on every runtime, single-
+        /// threaded ones included; on a runtime whose main thread id
+        /// reads 0 (WASI's does) the store records 0, `consumerThread`
+        /// reads that back as null, and every push takes the background
+        /// pair: the safe default, and on one thread nothing waits on it.
+        /// `consumerThread` is the typed read.
+        consumer_thread: std.atomic.Value(std.Thread.Id) = .init(0),
+
+        /// Record the thread that drains this queue. Called once by its
+        /// owner, before producers reach it.
+        pub fn setConsumerThread(self: *Self, id: std.Thread.Id) void {
+            self.consumer_thread.store(id, .release);
+        }
+
+        /// The thread that drains this queue, or null until its owner has
+        /// said which one.
+        pub fn consumerThread(self: *const Self) ?std.Thread.Id {
+            const id = self.consumer_thread.load(.acquire);
+            return if (id == 0) null else id;
+        }
+
         /// Allocate the blocking queue on the heap.
         pub fn create(alloc: Allocator) Allocator.Error!*Self {
             const ptr = try alloc.create(Self);
@@ -91,6 +126,7 @@ pub fn BlockingQueue(
                 .cond_not_full = .init,
                 .not_full_waiters = 0,
                 .wedged = .init(false),
+                .consumer_thread = .init(0),
             };
 
             return ptr;
@@ -141,8 +177,9 @@ pub fn BlockingQueue(
             fail_fast,
 
             /// Spend the full budget anyway. For the rare message whose
-            /// loss costs more than the wait, and only from a producer
-            /// that is never the UI thread.
+            /// loss costs more than the wait. The budget itself is still
+            /// the caller's: a producer on the drainer's own thread spends
+            /// the UI pair here, not the background one.
             persist,
         };
 
@@ -429,6 +466,29 @@ test "basic push and pop" {
 
     // Verify we can still push
     try testing.expectEqual(@as(Q.Size, 1), q.push(io, 1, .{ .instant = {} }));
+}
+
+test "BlockingQueue consumerThread is null until set and reads back the drainer" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const Q = BlockingQueue(u64, 4);
+    const q = try Q.create(alloc);
+    defer q.destroy(alloc);
+
+    // Nobody has said who drains: no thread, not thread 0.
+    try testing.expect(q.consumerThread() == null);
+
+    // The owner says: read back exactly that thread. Its own id, not a
+    // magic number: a Thread.Id is platform-typed and 0 is the sentinel.
+    const me = std.Thread.getCurrentId();
+    q.setConsumerThread(me);
+    try testing.expectEqual(@as(?std.Thread.Id, me), q.consumerThread());
+
+    // 0 is the sentinel for "not set", not a thread: a queue told 0 is a
+    // queue with no drainer, and every producer on it is a background one.
+    q.setConsumerThread(0);
+    try testing.expect(q.consumerThread() == null);
 }
 
 test "timed push" {
