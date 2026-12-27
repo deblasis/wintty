@@ -647,7 +647,7 @@ pub const Mailbox = struct {
         timeout_ns: u64,
         attempts: usize,
 
-        /// For a producer that is never the thread that drains the queue.
+        /// For a producer that is NOT the thread that drains the queue.
         /// The cost of the wait is a stalled background job.
         pub const background: Budget = .{
             .timeout_ns = Queue.wake_retry_timeout_ns,
@@ -666,7 +666,9 @@ pub const Mailbox = struct {
     /// The budget a push gets: `ui` when the caller is the thread that
     /// drains this queue, `background` for every other caller. Pure, so
     /// the choice is read directly by its test rather than inferred from
-    /// how long a push happened to take.
+    /// how long a push happened to take. It is chosen for the caller,
+    /// by the caller's THREAD, never by the message: no caller has to
+    /// know whether it is the app thread, and none can get it wrong.
     pub fn budgetFor(
         caller: std.Thread.Id,
         consumer: ?std.Thread.Id,
@@ -728,25 +730,11 @@ pub const Mailbox = struct {
         };
     }
 
-    /// `push(msg, .forever)` for a streaming producer that a teardown
-    /// joins back.
-    ///
-    /// `abort` is that producer's teardown flag, with the same contract
-    /// as `pushRequired`'s: checked before every attempt window, so a
-    /// raised flag ends the wait within one window instead of the
-    /// background budget. The pty reader is the producer this exists
-    /// for (#1189, #1266): on a close the UI thread's `Surface.deinit`
-    /// joins the io thread, whose exit runs `Exec.threadExit`, which
-    /// joins the reader; the UI thread is the only thing that drains
-    /// this queue, so a reader parked here at close
-    /// parks the window with it for the whole budget. A fresh shell's
-    /// startup burst (titles, pwd, prompt marks) is enough to fill the
-    /// queue while the UI thread is busy opening the next tab.
-    /// The budget `pushAbortable` gives a push made from the calling
-    /// thread, right now. The pair is chosen for the caller, never by it:
-    /// no caller has to know whether it is the app thread, and none can
-    /// get it wrong. A method, reading this mailbox's own queue, so the
-    /// choice the push makes is what the test reads -- not a copy of it.
+    /// The budget `pushAbortable` and `pushRequired` give a push made
+    /// from the calling thread, right now: the pair `budgetFor` picks for
+    /// that thread and this queue's drainer. A method reading this
+    /// mailbox's own queue, so the choice the push makes is what the test
+    /// reads, not a copy of it.
     pub fn budget(self: Mailbox) Budget {
         return budgetFor(
             std.Thread.getCurrentId(),
@@ -754,6 +742,20 @@ pub const Mailbox = struct {
         );
     }
 
+    /// `push(msg, .forever)` for a streaming producer that a teardown
+    /// joins back.
+    ///
+    /// `abort` is that producer's teardown flag, with the same contract
+    /// as `pushRequired`'s: checked before every attempt window, so a
+    /// raised flag ends the wait within one window instead of the whole
+    /// budget. The pty reader is the producer this exists for (#1189,
+    /// #1266): on a close the UI thread's `Surface.deinit` joins the io
+    /// thread, whose exit runs `Exec.threadExit`, which joins the reader;
+    /// the UI thread is the only thing that drains this queue, so a
+    /// reader parked here at close parks the window with it for the whole
+    /// budget. A fresh shell's startup burst (titles, pwd, prompt marks)
+    /// is enough to fill the queue while the UI thread is busy opening the
+    /// next tab.
     pub fn pushAbortable(
         self: Mailbox,
         msg: Message,
@@ -1095,7 +1097,7 @@ test "app mailbox: the consumer's own thread gets the UI budget, anyone else the
     const build_config = @import("build_config.zig");
     if (build_config.app_runtime != .none) return error.SkipZigTest;
 
-    // The startup-hang shape (wintty hang-96376). `Surface.writeVt` runs
+    // The startup-hang shape: `Surface.writeVt` runs
     // the VT parser on the EMBEDDER's calling thread, and every escape
     // sequence it meets posts here. The only thread that drains this queue
     // is the embedder's app thread, which is that same thread. So a full
@@ -1287,6 +1289,88 @@ test "app mailbox: a producer that is not the consumer keeps the whole backgroun
         @as(u64, Mailbox.Queue.wake_retry_timeout_ns),
         Mailbox.Budget.background.timeout_ns,
     );
+
+    // ...and it is spent by the PRODUCER, not merely chosen by `budget()`.
+    // Everything above reads the selector; a `pushRequired` that hard-codes
+    // the UI pair for every caller leaves all of it green while cutting
+    // the pty reader's and the search thread's wait from a minute to two
+    // seconds. So watch what a push from THIS thread (the non-drainer)
+    // spends: into a full queue nobody drains, with an abort that rises
+    // well past the UI pair's total. A producer handed the UI pair has
+    // given up by then; one handed the background pair is still trying,
+    // and leaves only when told to.
+    const io = global.io();
+    const consumer = try Mailbox.Queue.create(alloc);
+    defer consumer.destroy(alloc);
+    const consumer_mailbox: Mailbox = .{ .rt_app = &rt_app, .mailbox = consumer };
+    while (consumer.push(io, .{ .quit = {} }, .{ .instant = {} }) > 0) {}
+    // The owner has said who drains, and it is not this thread.
+    consumer.setConsumerThread(std.Thread.getCurrentId() +% 1);
+
+    // The abort lands inside the background pair's minute and well past
+    // the UI pair's two seconds, so where the push returns says which
+    // pair it was handed: a UI-pair push has given up on its own by 2 s;
+    // a background-pair push is still waiting at 6 s and leaves only when
+    // told to. The bound is a full UI total above the UI total, so the
+    // margin is the whole pair.
+    const abort_after_ns: u64 = 6 * std.time.ns_per_s;
+    var abort = std.atomic.Value(bool).init(false);
+    const Armer = struct {
+        flag: *std.atomic.Value(bool),
+        after_ns: u64,
+
+        fn run(self: *@This(), thread_io: std.Io) void {
+            std.Io.sleep(thread_io, .fromNanoseconds(self.after_ns), .awake) catch {};
+            self.flag.store(true, .release);
+        }
+    };
+    var armer: Armer = .{ .flag = &abort, .after_ns = abort_after_ns };
+    const abort_thread = try std.Thread.spawn(.{}, Armer.run, .{ &armer, io });
+    defer abort_thread.join();
+
+    const non_drainer_start = std.Io.Timestamp.now(io, .awake);
+    const non_drainer_size = consumer_mailbox.pushRequired(.{ .surface_message = .{
+        .surface = undefined,
+        .message = .{ .child_exited = .{ .exit_code = 0, .runtime_ms = 0 } },
+    } }, &abort);
+    const non_drainer_spent_ns = non_drainer_start.untilNow(io, .awake).toNanoseconds();
+
+    try testing.expectEqual(@as(Mailbox.Queue.Size, 0), non_drainer_size);
+    // Still waiting when the abort came at 6 s. A producer handed the UI
+    // pair returned at about 2 s; this is red on a push that came back
+    // before 4 s. Load can only make the push wait LONGER, so the bound
+    // holds in the direction that matters.
+    const ui_total_ns = Mailbox.Queue.wake_retry_timeout_ns_ui * Mailbox.Queue.wake_retry_attempts_ui;
+    try testing.expect(non_drainer_spent_ns >= abort_after_ns - ui_total_ns);
+}
+
+test "app mailbox: init tells the mailbox which thread drains it" {
+    const build_config = @import("build_config.zig");
+    if (build_config.app_runtime != .none) return error.SkipZigTest;
+
+    // A source pin, and deliberately so: no test in this tree builds a
+    // real `App` (its `init` needs a config and a runtime), so the one
+    // line that makes the whole budget choice real cannot be driven
+    // behaviourally from here. Every other mailbox test calls
+    // `setConsumerThread` itself on a queue it made, which is exactly why
+    // deleting this line keeps them all green while the app hangs for the
+    // minute again. Read this file as the compiler sees it and require the
+    // call to sit inside `init`'s own body.
+    const source = @embedFile("App.zig");
+    const init_start = std.mem.indexOf(u8, source, "\npub fn init(") orelse
+        return error.TestUnexpectedResult;
+    const init_end = std.mem.indexOfPos(u8, source, init_start + 1, "\npub fn ") orelse
+        return error.TestUnexpectedResult;
+    const init_body = source[init_start..init_end];
+
+    const wiring = "self.mailbox.setConsumerThread(std.Thread.getCurrentId());";
+    if (std.mem.indexOf(u8, init_body, wiring) == null) {
+        std.debug.print(
+            "App.init does not record its thread as the drainer: `{s}` is missing\n",
+            .{wiring},
+        );
+        return error.TestUnexpectedResult;
+    }
 }
 
 // Wasm API.

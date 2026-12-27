@@ -88,8 +88,12 @@ pub fn BlockingQueue(
         /// read only picks the other budget for one push.
         ///
         /// Zero until the owner sets it, not an optional: an atomic cannot
-        /// hold a non-pointer optional, and no platform hands a thread the
-        /// id 0. `consumerThread` is the typed read.
+        /// hold a non-pointer optional. Every platform this builds for
+        /// numbers its threads from 1 (Windows `GetCurrentThreadId`, Linux
+        /// `gettid`, macOS `pthread_threadid_np`), so 0 is free to mean
+        /// "not set"; a single-threaded runtime whose main thread reads 0
+        /// has no second thread to record and never calls the setter.
+        /// `consumerThread` is the typed read.
         consumer_thread: std.atomic.Value(std.Thread.Id) = .init(0),
 
         /// Record the thread that drains this queue. Called once by its
@@ -170,8 +174,9 @@ pub fn BlockingQueue(
             fail_fast,
 
             /// Spend the full budget anyway. For the rare message whose
-            /// loss costs more than the wait, and only from a producer
-            /// that is never the UI thread.
+            /// loss costs more than the wait. The budget itself is still
+            /// the caller's: a producer on the drainer's own thread spends
+            /// the UI pair here, not the background one.
             persist,
         };
 
@@ -458,6 +463,27 @@ test "basic push and pop" {
 
     // Verify we can still push
     try testing.expectEqual(@as(Q.Size, 1), q.push(io, 1, .{ .instant = {} }));
+}
+
+test "BlockingQueue consumerThread is null until set and reads back the drainer" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const Q = BlockingQueue(u64, 4);
+    const q = try Q.create(alloc);
+    defer q.destroy(alloc);
+
+    // Nobody has said who drains: no thread, not thread 0.
+    try testing.expect(q.consumerThread() == null);
+
+    // The owner says: read back exactly that thread.
+    q.setConsumerThread(42);
+    try testing.expectEqual(@as(?std.Thread.Id, 42), q.consumerThread());
+
+    // 0 is the sentinel for "not set", not a thread: a queue told 0 is a
+    // queue with no drainer, and every producer on it is a background one.
+    q.setConsumerThread(0);
+    try testing.expect(q.consumerThread() == null);
 }
 
 test "timed push" {
