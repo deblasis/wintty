@@ -49,8 +49,9 @@ public enum HangStallAction
     /// <summary>Append the stall entry and capture the minidump.</summary>
     Record = 1,
 
-    /// <summary>Tell the user without the UI thread: exactly once per
-    /// process.</summary>
+    /// <summary>Tell the user without the UI thread: once per stall, so
+    /// a window that froze, recovered and froze again is announced
+    /// again.</summary>
     Surface = 2,
 }
 
@@ -69,9 +70,9 @@ public sealed class HangStallTracker
 
     /// <summary>
     /// Raised on the thread that observes the threshold -- the watchdog
-    /// thread, never the UI thread, which is frozen by definition.
-    /// Exactly once per tracker: the handler must not need the UI
-    /// thread. Carries how long the UI thread has been silent.
+    /// thread, never the UI thread, which is frozen by definition. Once
+    /// per stall: the handler must not need the UI thread. Carries how
+    /// long the UI thread has been silent.
     /// </summary>
     public event Action<TimeSpan>? Surfaced;
 
@@ -87,14 +88,17 @@ public sealed class HangStallTracker
     /// threshold returns <see cref="HangStallAction.None"/> and a dump
     /// is never taken twice. A heartbeat that moved again is the
     /// caller's to detect and to report as a small <paramref name="elapsed"/>,
-    /// which re-arms the record half; the surfaced flag stays, because
-    /// a second toast about the same window is noise.
+    /// which re-arms BOTH halves: the next stall is a new stall, and
+    /// gets its own dump and its own toast. A user who waited out one
+    /// freeze, saw the window recover and hit another is owed the
+    /// announcement again.
     /// </summary>
     public HangStallAction Observe(TimeSpan elapsed)
     {
         if (elapsed < HangWatchdogCore.StallThreshold)
         {
             _recorded = false;
+            _surfaced = false;
             return HangStallAction.None;
         }
 
@@ -185,10 +189,38 @@ public static class HangStallEntry
         b.Append('\n');
         return b.ToString();
     }
+
+    /// <summary>The label on the line that says the user was told, so a
+    /// reader and a test can find it without parsing sentences.</summary>
+    public const string VisibleMarker = "visible:";
+
+    /// <summary>
+    /// The crash.log line that says the user was told about a stall:
+    /// the marker the next launch reads, then the UI thread's row and
+    /// how long it had been silent. One row, one line: the full
+    /// per-thread list already went to the log with the record. The UI
+    /// row is <paramref name="threads"/>[0] by the snapshot's contract
+    /// (the caller's thread sorts first); an empty snapshot, which a
+    /// process with no thread access can produce, still gets its line.
+    /// Composed here, in Core, so the shell that writes it and the test
+    /// that reads it cannot drift apart in spelling.
+    /// </summary>
+    public static string BuildVisible(
+        DateTimeOffset at,
+        TimeSpan stalledFor,
+        IReadOnlyList<HangThreadState> threads)
+    {
+        var uiRow = threads.Count > 0 ? threads[0].ToString() : "os=? state=? wait=?";
+        return at.ToString("O", CultureInfo.InvariantCulture) + ' '
+             + HangEvidenceStartup.StallMarker + ' ' + VisibleMarker + ' '
+             + "UI thread " + uiRow
+             + " after " + ((int)stalledFor.TotalSeconds).ToString(CultureInfo.InvariantCulture)
+             + "s; telling the user\n";
+    }
 }
 
 /// <summary>
-/// Reads every thread of this process as the kernel reports it. One
+/// Reads every thread of this process as the kernel reports it.  One
 /// <see cref="Process.Threads"/> snapshot is a system-wide thread walk
 /// (measured at ~29 ms for 48 threads on this machine), so it is taken
 /// once per stall and never on the heartbeat path.

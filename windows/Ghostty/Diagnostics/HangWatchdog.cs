@@ -26,12 +26,14 @@ namespace Ghostty.Diagnostics;
 /// hang-dump). Past the visible window it raises a toast from the
 /// watchdog thread, because the UI thread cannot render its own state.
 ///
-/// One capture per stall, and one toast per process: after recording,
-/// a second dump of the same stacks helps nobody. The watch thread keeps
-/// sampling only for the visible threshold, then disarms. The crash.log
-/// entries it wrote are what the next launch's hang notice reads
-/// (#1046). It never kills, interrupts or exits the process: a
-/// terminal's children die with it.
+/// One capture per stall, and one toast per stall: a second dump of
+/// the same stacks helps nobody, but a window that recovered and froze
+/// again is a new stall, and gets its own dump and its own toast. The
+/// watch thread samples for the life of the process, and re-arms both
+/// halves whenever the heartbeat moves again. The crash.log entries it
+/// wrote are what the next launch's hang notice reads (#1046). It never
+/// kills, interrupts or exits the process: a terminal's children die
+/// with it.
 /// </summary>
 internal static class HangWatchdog
 {
@@ -126,10 +128,10 @@ internal static class HangWatchdog
                 // The UI thread has not pumped for the threshold. Record.
                 RecordStall(lastChange.Elapsed, beat);
             }
-            if ((action & HangStallAction.Surface) != 0)
-            {
-                return; // one toast per process; the record is already on disk.
-            }
+            // A surfaced stall does not end the watch: the tracker
+            // raises Surfaced inside Observe (already returned by here),
+            // and re-arms both halves when the heartbeat moves. A later
+            // stall in the same process records and surfaces again.
         }
     }
 
@@ -186,20 +188,17 @@ internal static class HangWatchdog
         // Durable first: a line in crash.log survives everything a toast
         // does not (focus assist, a revoked permission, a notification
         // platform that is itself hung). The marker is on it so the next
-        // launch.s notice resolves this stall even if the first entry
-        // never landed. The second snapshot is the point: the UI thread
-        // in the SAME kernel wait 25 s later is the log-only proof that
-        // nothing moved, which the first snapshot alone cannot say.
+        // launch's notice resolves this stall even if the first entry
+        // never landed. The line is composed in Core, so the test that
+        // reads it and this writer share one spelling.
         try
         {
             var (logPath, _) = Paths(Environment.ProcessId);
             var threads = HangThreadSnapshot.Capture((int)_uiOsThreadId);
-            var uiRow = threads.Count > 0 ? threads[0].ToString() : "os=? state=? wait=?";
             Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
             File.AppendAllText(
                 logPath,
-                $"{DateTimeOffset.UtcNow:O} {HangEvidenceStartup.StallMarker} visible: " +
-                $"UI thread {uiRow} after {stalledFor.TotalSeconds:N0}s; telling the user\n" +
+                HangStallEntry.BuildVisible(DateTimeOffset.UtcNow, stalledFor, threads) +
                 string.Join('\n', threads.Select(t => HangStallEntry.ThreadLinePrefix + " " + t)) + "\n\n");
         }
         catch { /* the toast still gets its chance */ }
@@ -208,9 +207,12 @@ internal static class HangWatchdog
         {
             var builder = new Microsoft.Windows.AppNotifications.Builder.AppNotificationBuilder();
             builder.AddText("Wintty is not responding");
+            // Only what the watchdog knows: that the UI thread has been
+            // silent this long. Not that evidence is being saved (the
+            // dump may have failed) and not that the sessions are alive
+            // (the watchdog's one fact is a motionless heartbeat).
             builder.AddText(
                 $"The UI thread has been frozen for {(int)stalledFor.TotalSeconds}s. " +
-                "Evidence is being saved; the terminal's sessions are still alive. " +
                 "You can wait, or close Wintty from the taskbar.");
             var notification = builder.BuildNotification();
             notification.Tag = StalledToastTag;

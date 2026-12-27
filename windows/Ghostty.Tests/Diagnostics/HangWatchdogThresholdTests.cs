@@ -7,7 +7,7 @@ namespace Ghostty.Tests.Diagnostics;
 
 /// <summary>
 /// The second threshold: past it the watchdog tells the user without
-/// the UI thread, exactly once, and kills nothing. The incident's
+/// the UI thread, once per stall, and kills nothing. The incident's
 /// watchdog fired at 20 s exactly as designed and could do nothing
 /// beyond a log line; a terminal's children die with the process, so
 /// the guard's whole contract is "visible, never lethal".
@@ -54,8 +54,7 @@ public class HangWatchdogThresholdTests
     public void ARecoveredUIThreadRearmsTheRecordHalf()
     {
         // The heartbeat moved: the next stall is a new stall and must be
-        // recorded again. The surfaced flag stays -- one window per
-        // process is the contract, and a second toast is noise.
+        // recorded again.
         var tracker = new HangStallTracker();
         tracker.Observe(TimeSpan.FromSeconds(21));
         Assert.Equal(HangStallAction.None, tracker.Observe(TimeSpan.FromSeconds(1)));
@@ -63,14 +62,56 @@ public class HangWatchdogThresholdTests
     }
 
     [Fact]
-    public void SurfacingNeverKillsInterruptsOrExitsTheProcess()
+    public void ASecondStallAfterASurfacedOneSurfacesAgain()
+    {
+        // The incident's shape: the UI thread froze past the visible
+        // threshold, recovered, then froze again. The second freeze is a
+        // new stall and the user is told again -- a watchdog that went
+        // quiet after its first announcement left that window frozen
+        // with nothing on screen.
+        var tracker = new HangStallTracker();
+        var raised = new System.Collections.Generic.List<TimeSpan>();
+        tracker.Surfaced += raised.Add;
+
+        // First stall: record at the stall threshold, surface at the
+        // visible one, nothing more while the heartbeat stays still.
+        Assert.Equal(HangStallAction.Record, tracker.Observe(TimeSpan.FromSeconds(21)));
+        Assert.Equal(HangStallAction.None, tracker.Observe(TimeSpan.FromSeconds(25)));
+        Assert.Equal(HangStallAction.Surface, tracker.Observe(TimeSpan.FromSeconds(46)));
+        Assert.Equal(HangStallAction.None, tracker.Observe(TimeSpan.FromSeconds(95)));
+
+        // The heartbeat moved: both halves re-arm...
+        Assert.Equal(HangStallAction.None, tracker.Observe(TimeSpan.FromSeconds(1)));
+
+        // ...so the second stall records AND surfaces again, each once.
+        Assert.Equal(HangStallAction.Record, tracker.Observe(TimeSpan.FromSeconds(21)));
+        Assert.Equal(HangStallAction.None, tracker.Observe(TimeSpan.FromSeconds(25)));
+        Assert.Equal(HangStallAction.Surface, tracker.Observe(TimeSpan.FromSeconds(46)));
+        Assert.Equal(HangStallAction.None, tracker.Observe(TimeSpan.FromSeconds(95)));
+        Assert.Equal(new[] { TimeSpan.FromSeconds(46), TimeSpan.FromSeconds(46) }, raised);
+    }
+
+    [Fact]
+    public void SurfacedLeavesAParkedUIThreadAlone()
     {
         // A stand-in for the UI thread, parked in a wait the watchdog
         // must leave alone. Interrupt would raise on it; a kill would
-        // take this test process down with it.
+        // take this test process down with it. This pins the TRACKER's
+        // half of "never lethal" (what the type does to a live thread on
+        // its own); the shell's half -- that every throwing call on that
+        // path is wrapped -- is pinned where those calls live, in
+        // DiagnosticsWiringTests.
         var parked = new ManualResetEventSlim();
         var uiStandIn = new Thread(() => parked.Wait()) { IsBackground = true, Name = "ui-stand-in" };
         uiStandIn.Start();
+        // The stand-in must be IN its wait before the watchdog looks, or
+        // its state legitimately reads as still starting up. Thread.Start
+        // returns before the thread has reached the park.
+        Assert.True(
+            SpinWait.SpinUntil(
+                () => (uiStandIn.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                TimeSpan.FromSeconds(5)),
+            $"the stand-in never parked; state was {uiStandIn.ThreadState}");
 
         var tracker = new HangStallTracker();
         var raised = 0;
@@ -86,6 +127,23 @@ public class HangWatchdogThresholdTests
         // The process is this test's; reaching this line is the proof.
         Assert.False(Environment.HasShutdownStarted);
         parked.Set();
+    }
+
+    [Fact]
+    public void TheSameStallRecordsAndSurfacesOnceHoweverLongItLasts()
+    {
+        // One stall, long past the visible threshold: the same stacks
+        // dumped twice help nobody, so neither half repeats while the
+        // heartbeat stays still. (A moved heartbeat is the other test.)
+        var tracker = new HangStallTracker();
+        var raised = 0;
+        tracker.Surfaced += _ => Interlocked.Increment(ref raised);
+        Assert.Equal(HangStallAction.Record | HangStallAction.Surface, tracker.Observe(TimeSpan.FromSeconds(50)));
+        for (var s = 60; s <= 600; s += 10)
+        {
+            Assert.Equal(HangStallAction.None, tracker.Observe(TimeSpan.FromSeconds(s)));
+        }
+        Assert.Equal(1, Volatile.Read(ref raised));
     }
 
     [Fact]

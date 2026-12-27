@@ -1,6 +1,8 @@
 using System;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
 using Ghostty.Core.Diagnostics;
 using Xunit;
 
@@ -112,10 +114,104 @@ public class HangWatchdogEntryTests
             record, lastLaunch: At.AddMinutes(-1), currentLaunch: At.AddHours(1)).NewestStall);
     }
     [Fact]
+    public void SnapshotPutsTheCallingThreadFirstAndNamesTheUiRow()
+    {
+        // The entry's first thread row is read as the UI thread's, so the
+        // snapshot's order is part of the entry's meaning. This is the
+        // real Process.Threads walk on this test process, not a fixture.
+        var ui = (int)GetCurrentThreadId();
+        var threads = HangThreadSnapshot.Capture(ui);
+
+        Assert.NotEmpty(threads);
+        Assert.Equal(ui, threads[0].OsId);
+        Assert.Equal("Running", threads[0].State);
+        Assert.Equal("-", threads[0].WaitReason);
+        // Every other thread sorted by id, none before the caller.
+        for (var i = 2; i < threads.Count; i++)
+        {
+            Assert.True(threads[i - 1].OsId < threads[i].OsId, "rows past the first are ascending by os id");
+            Assert.NotEqual(ui, threads[i].OsId);
+        }
+    }
+
+    [Fact]
+    public void SnapshotOfTheIdleThreadSortsItFirst()
+    {
+        // The sentinel 0 means "no thread to put first": every row is a
+        // real thread, ascending, and no row carries the id 0.
+        var threads = HangThreadSnapshot.Capture(0);
+
+        Assert.NotEmpty(threads);
+        Assert.All(threads, t => Assert.NotEqual(0, t.OsId));
+        for (var i = 1; i < threads.Count; i++)
+        {
+            Assert.True(threads[i - 1].OsId < threads[i].OsId, "ascending by os id");
+        }
+    }
+
+    [Fact]
+    public void AThreadThatHasExitedLeavesNoRow()
+    {
+        // The OS id is read FROM the thread while it is alive, because
+        // the rows carry OS ids and the thread object will not answer
+        // once it has exited.
+        var ready = new ManualResetEventSlim();
+        var release = new ManualResetEventSlim();
+        int osId = 0;
+        var shortLived = new Thread(() => { osId = unchecked((int)GetCurrentThreadId()); ready.Set(); release.Wait(); })
+        { IsBackground = true, Name = "short-lived" };
+        shortLived.Start();
+        Assert.True(ready.Wait(TimeSpan.FromSeconds(5)));
+        Assert.NotEqual(0, Volatile.Read(ref osId));
+        release.Set();
+        Assert.True(shortLived.Join(TimeSpan.FromSeconds(5)));
+
+        var threads = HangThreadSnapshot.Capture(0);
+        // The kernel has no such thread in this process any more, so the
+        // walk must not carry a row for it.
+        Assert.DoesNotContain(threads, t => t.OsId == osId);
+    }
+
+    [Fact]
+    public void EntryAndVisibleLineEachEndTheRecordWithABlankLine()
+    {
+        // crash.log records are separated by a blank line; the tail
+        // reader and the next launch's notice both rely on it.
+        var entry = HangStallEntry.Build(At, TimeSpan.FromSeconds(46), 4242, 777, "capturing x", Threads);
+        Assert.EndsWith("\n\n", entry);
+
+        var visible = HangStallEntry.BuildVisible(At, TimeSpan.FromSeconds(46), Threads);
+        Assert.StartsWith(At.ToString("O", CultureInfo.InvariantCulture) + " ", visible);
+        Assert.Contains(HangEvidenceStartup.StallMarker, visible);
+        Assert.Contains("visible:", visible);
+        Assert.Contains("UI thread os=4242 state=Wait wait=Unknown", visible);
+        Assert.Contains("after 46s", visible);
+        Assert.EndsWith("\n", visible);
+        Assert.EndsWith("\n\n", visible + "\n");
+    }
+
+    [Fact]
+    public void VisibleLineWithNoThreadsStillNamesTheUiRow()
+    {
+        // A process the watchdog cannot walk still gets its line; the
+        // row says so rather than inventing a thread.
+        var visible = HangStallEntry.BuildVisible(At, TimeSpan.FromSeconds(46), Array.Empty<HangThreadState>());
+        Assert.Contains("UI thread os=? state=? wait=? after 46s", visible);
+    }
+
+    [Fact]
     public void ThreadLineRendersRunningWithoutAWaitReason()
     {
         // A running thread has no wait reason (ProcessThread.WaitReason
         // throws for it); the line says so rather than inventing one.
         Assert.Equal("os=7 state=Running wait=-", new HangThreadState(7, "Running", "-").ToString());
     }
+
+    // The rows carry OS thread ids, the same id the shell captures at arm
+    // time with this call. Declared here rather than shared: the shell's
+    // is private, and Core has no business knowing how a platform names a
+    // thread.
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
 }

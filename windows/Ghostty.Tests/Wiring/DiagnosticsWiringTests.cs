@@ -170,6 +170,96 @@ public class DiagnosticsWiringTests
         Assert.Contains("MiniDumpWithFullMemoryInfo", full);
         Assert.Contains("MiniDumpWithThreadInfo", full);
     }
+
+    [Fact]
+    public void TheWatchLoopKeepsWatchingAfterItSurfaces()
+    {
+        // The watchdog used to leave its loop after the first toast, so a
+        // window that recovered and froze again was never announced. The
+        // tracker re-arms both halves; the loop must still be there to
+        // observe the next stall. The one exit from this loop is the
+        // thread's: a return inside it ends the watch for the process.
+        var loop = ShellSource.Load("Ghostty.Diagnostics.HangWatchdog.cs").Method("WatchLoop");
+        var statements = loop.DescendantNodes().OfType<ReturnStatementSyntax>().ToList();
+        Assert.True(
+            statements.All(r => r.Expression != null),
+            "WatchLoop returns early: a later stall in the same process would record and surface nothing");
+        Assert.Empty(loop.DescendantNodes().OfType<BreakStatementSyntax>());
+    }
+
+    [Fact]
+    public void EveryCallThatCanThrowOnTheWatchThreadIsWrapped()
+    {
+        // An exception that leaves the watch thread kills the process
+        // (Program.cs routes unhandled thread exceptions to a crash), and
+        // this thread exists to watch a process that is ALREADY in
+        // trouble. The filesystem, the toast platform and the thread walk
+        // all throw in practice (a sharing violation on crash.log, a
+        // revoked notification permission, a thread that exits mid-walk).
+        // So each such call sits inside a try on its own thread.
+        var src = ShellSource.Load("Ghostty.Diagnostics.HangWatchdog.cs");
+        // Only a try that CATCHES counts: a try/finally still runs the
+        // call and still lets what it throws escape the thread.
+        var tries = src.Root.DescendantNodes().OfType<TryStatementSyntax>()
+            .Where(t => t.Catches.Count > 0)
+            .ToList();
+
+        static bool InTry(TryStatementSyntax t, InvocationExpressionSyntax call) =>
+            t.Block.DescendantNodes().OfType<InvocationExpressionSyntax>().Contains(call);
+
+        // The guarded call is named by the method it invokes, whatever
+        // the qualification in front of it: the toast is
+        // `Microsoft.Windows.AppNotifications.AppNotificationManager.Default.Show(...)`,
+        // and a match on the qualified text would silently miss it.
+        static bool Is(InvocationExpressionSyntax c, string method) =>
+            c.CalleeText().EndsWith("." + method, StringComparison.Ordinal);
+
+        // Per method: how many of each call it must guard. Pinned as a
+        // count, so a call that stops matching is a red here and not a
+        // hole in the pin.
+        var expected = new (string Method, string Call, int Count)[]
+        {
+            ("RecordStall", "CreateDirectory", 1),
+            ("RecordStall", "AppendAllText", 2),
+            ("RecordStall", "Capture", 1),
+            ("Surface", "CreateDirectory", 1),
+            ("Surface", "AppendAllText", 1),
+            ("Surface", "Capture", 1),
+            ("Surface", "Show", 1),
+        };
+
+        foreach (var (method, call, count) in expected)
+        {
+            var body = src.Method(method).Body!;
+            var found = body.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                .Where(c => Is(c, call))
+                .ToList();
+            Assert.True(found.Count == count,
+                $"{method}: expected {count} `{call}(...)` call(s) to guard, found {found.Count}");
+
+            Assert.All(found, c =>
+                Assert.True(tries.Any(t => InTry(t, c)),
+                    $"{method}: `{c.CalleeText()}` is not inside a catching try; a throw here ends the process"));
+        }
+    }
+
+    [Fact]
+    public void TheWatchThreadIsMtaBeforeItStarts()
+    {
+        // The toast is raised from this thread, and the apprt notification
+        // manager's projection does not serve an STA caller the way it
+        // serves the default. The apartment is a per-thread property set
+        // before the thread runs: after Start it is too late.
+        var startMethod = ShellSource.Load("Ghostty.Diagnostics.HangWatchdog.cs").Method("Start", 1);
+        var body = startMethod.Body!.Statements.ToList();
+        var setMta = body.FindIndex(s => s.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Any(c => c.CalleeText() == "_watchThread.SetApartmentState"));
+        var start = body.FindIndex(s => s.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Any(c => c.CalleeText() == "_watchThread.Start"));
+        Assert.True(setMta >= 0, "the watch thread's apartment is never set");
+        Assert.True(start >= 0, "the watch thread is never started");
+        Assert.True(setMta < start, "SetApartmentState must precede Start on the watch thread");
+    }
 }
 
 file static class DiagnosticsSyntaxQueries
