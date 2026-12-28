@@ -1402,6 +1402,32 @@ test "powershell: user-supplied args are left untouched" {
     );
 }
 
+test "powershell: the prompt-start mark declares the shell cannot redraw" {
+    // The same contract cmd's PROMPT declares, through the channel pwsh has:
+    // the integration script's prompt function. An OSC 133;A hands the
+    // prompt line to the terminal's resize machinery, and by Kitty's
+    // contract the default (`redraw=true`) says the shell repaints its own
+    // prompt, so the terminal clears the line on every resize and waits for
+    // the shell to write it back. PowerShell never does: PSReadLine repaints
+    // only its own input buffer, so a pane split or any other shrink leaves
+    // the prompt blank with the cursor parked at its end until the user
+    // presses Enter. `redraw=0` is the documented opt-out, and the script
+    // is the only place pwsh can say it, so the mark must carry it.
+    const testing = std.testing;
+
+    // The script is read from the source tree the same way the packaged-tree
+    // test reads it: relative to the build root, where the runner starts.
+    const script = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "src/shell-integration/powershell/ghostty.ps1",
+        testing.allocator,
+        .unlimited,
+    );
+    defer testing.allocator.free(script);
+
+    try testing.expect(std.mem.indexOf(u8, script, "133;A;redraw=0") != null);
+}
+
 /// Setup cmd.exe shell integration. cmd has no rc file or pre/post-exec
 /// hooks, but it re-expands the PROMPT env var on every prompt and supports
 /// `$e` (ESC) on Windows 10+. We wrap the prompt body in OSC 133;A;redraw=0 /
