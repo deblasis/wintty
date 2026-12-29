@@ -285,11 +285,26 @@ test "windows takes LC_CTYPE and leaves LC_NUMERIC alone" {
     );
     // LC_CTYPE alone: the other categories stay where the test put them.
     // Taking all categories would fail here on any named-locale host and
-    // also change LC_NUMERIC (caught above).
+    // also change LC_NUMERIC (caught above). Every non-LC_CTYPE category
+    // is checked so taking all categories, or extra ones, is visible.
     try std.testing.expectEqualStrings(
         "C",
         std.mem.sliceTo(
             setlocale(LC_TIME, null) orelse return error.TestUnexpectedResult,
+            0,
+        ),
+    );
+    try std.testing.expectEqualStrings(
+        "C",
+        std.mem.sliceTo(
+            setlocale(LC_COLLATE, null) orelse return error.TestUnexpectedResult,
+            0,
+        ),
+    );
+    try std.testing.expectEqualStrings(
+        "C",
+        std.mem.sliceTo(
+            setlocale(LC_MONETARY, null) orelse return error.TestUnexpectedResult,
             0,
         ),
     );
@@ -303,6 +318,8 @@ const LC_ALL: c_int = c.LC_ALL;
 const LC_NUMERIC: c_int = c.LC_NUMERIC;
 const LC_CTYPE: c_int = c.LC_CTYPE;
 const LC_TIME: c_int = c.LC_TIME;
+const LC_COLLATE: c_int = c.LC_COLLATE;
+const LC_MONETARY: c_int = c.LC_MONETARY;
 const LC_ALL_MASK: c_int = c.LC_ALL_MASK;
 const locale_t = c.locale_t;
 const setlocale = c.setlocale;
