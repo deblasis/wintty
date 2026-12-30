@@ -137,6 +137,9 @@ public sealed partial class MainWindow : Window
     /// <summary>The palette chord's own toggle.</summary>
     internal void TestSeamTogglePalette() => ToggleCommandPalette();
 
+    /// <summary>The opacity commands' own adjustment (5% steps, 0 resets to 1.0), for the seam's window-opacity op.</summary>
+    internal void TestSeamAdjustOpacity(int direction) => AdjustOpacity(direction);
+
     /// <summary>This window's palette theme browse, for the seam's settle wait.</summary>
     internal Ghostty.Core.Themes.PaletteThemeBrowse? TestSeamThemeBrowse => _paletteThemeBrowse;
 

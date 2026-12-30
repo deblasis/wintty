@@ -21,6 +21,7 @@ internal static class TestSeamConfigOps
         registry.Register("high-contrast", false, handlers.HighContrast);
         registry.Register("reload-config", false, handlers.ReloadConfig);
         registry.Register("system-color-scheme", false, handlers.SystemColorScheme);
+        registry.Register("window-opacity", false, handlers.WindowOpacity);
     }
 
     private sealed class Handlers(MainWindow window)
@@ -42,6 +43,32 @@ internal static class TestSeamConfigOps
                     "appliedGeneration", window.TestSeamConfig.AppliedGeneration);
                 json.WriteNumber(
                     "schemeAttempts", window.TestSeamConfig.SchemeAttempts);
+            }));
+        }
+
+        internal Task<string> WindowOpacity(TestSeamRequest request)
+        {
+            // The opacity commands' own path (AdjustOpacity): 5% steps and
+            // its reset to 1.0. No direction reads the live value alone.
+            var direction = request.String("direction");
+            if (direction is not null)
+            {
+                int? step = direction switch
+                {
+                    "up" => 1,
+                    "down" => -1,
+                    "reset" => 0,
+                    _ => null,
+                };
+                if (step is null)
+                    return Task.FromResult(TestSeamResponse.Error(
+                        request.Op, "direction must be up, down or reset"));
+                window.TestSeamAdjustOpacity(step.Value);
+            }
+            return Task.FromResult(TestSeamResponse.Ok(request.Op, json =>
+            {
+                json.WriteNumber(
+                    "opacity", Math.Round(window.TestSeamConfig.BackgroundOpacity, 3));
             }));
         }
 
