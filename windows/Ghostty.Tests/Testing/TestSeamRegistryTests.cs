@@ -70,6 +70,7 @@ public class TestSeamRegistryTests
         "overview-key",
         "palette-key",
         "palette-open",
+        "palette-pin",
         "palette-type",
         "pin",
         "probe",
@@ -107,6 +108,7 @@ public class TestSeamRegistryTests
         "ui-liveness",
         "unpin",
         "vstrip-resolve",
+        "window-opacity",
     };
 
     /// <summary>
@@ -176,6 +178,7 @@ public class TestSeamRegistryTests
         ("overview-key", new string[] { "key:String" }),
         ("palette-key", new string[] { "key:String", "repeat:Int=1", "intervalMs:Int=0" }),
         ("palette-open", new string[] {  }),  // reads no argument
+        ("palette-pin", new string[] { "pinned:Bool=true" }),
         ("palette-type", new string[] { "text:String", "perCharMs:Int=0", "thenKey:String", "settle:Bool=true" }),
         ("pin", new string[] { "index:Int=-1", "via:String" }),
         ("probe", new string[] {  }),  // reads no argument
@@ -213,6 +216,7 @@ public class TestSeamRegistryTests
         ("ui-liveness", new string[] { "seedAncestorOpacity:TryGetProperty" }),
         ("unpin", new string[] { "index:Int=-1", "via:String" }),
         ("vstrip-resolve", new string[] { "appLight:Bool=false" }),
+        ("window-opacity", new string[] { "direction:String" }),
     };
 
     /// <summary>
@@ -238,6 +242,7 @@ public class TestSeamRegistryTests
         ("TestSeamConfigOps", new[]
         {
             "config-state", "high-contrast", "reload-config", "system-color-scheme",
+            "window-opacity",
         }),
         ("TestSeamDragOps", new[]
         {
@@ -253,7 +258,7 @@ public class TestSeamRegistryTests
         {
             "notices", "notification-control", "notification-info", "notification-log",
         }),
-        ("TestSeamPaletteOps", new[] { "get-theme", "palette-key", "palette-open", "palette-type" }),
+        ("TestSeamPaletteOps", new[] { "get-theme", "palette-key", "palette-open", "palette-pin", "palette-type" }),
         ("TestSeamProfileOps", new[] { "open-profile", "profiles" }),
         ("TestSeamSurfaceOps", new[]
         {
@@ -1360,7 +1365,7 @@ public class TestSeamRegistryTests
 
         // Load-bearing: the inventory is the measured whole, so every pinned
         // line is still there to be counted and the total is the measured one.
-        Assert.Equal(161, actual.Values.Sum());
+        Assert.Equal(162, actual.Values.Sum());
         Assert.Equal(13, actual.Count);
     }
 
@@ -1373,7 +1378,7 @@ public class TestSeamRegistryTests
     private static readonly Dictionary<string, int> PinnedUngatedSeamLines = new(StringComparer.Ordinal)
     {
         ["Tabs.VerticalTabStrip.xaml.cs"] = 61,
-        ["MainWindow.xaml.cs"] = 39,
+        ["MainWindow.xaml.cs"] = 40,
         ["Controls.CommandPalette.CommandPaletteControl.xaml.cs"] = 16,
         ["Tabs.TabHost.xaml.cs"] = 11,
         ["Tabs.VerticalTabNavRow.cs"] = 7,

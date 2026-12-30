@@ -22,6 +22,7 @@ internal static class TestSeamPaletteOps
         registry.Register("get-theme", false, handlers.GetTheme);
         registry.Register("palette-key", false, handlers.Key);
         registry.Register("palette-open", false, handlers.Open);
+        registry.Register("palette-pin", false, handlers.Pin);
         registry.Register("palette-type", false, handlers.Type);
     }
 
@@ -40,6 +41,23 @@ internal static class TestSeamPaletteOps
             if (!window.TestSeamPaletteOpen) window.TestSeamTogglePalette();
             await TestSeam.WaitForLowPriorityAsync(window.DispatcherQueue);
             return PaletteThemeJson(window, request.Op);
+        }
+
+        internal async Task<string> Pin(TestSeamRequest request)
+        {
+            // A light dismiss can have closed a palette an earlier step
+            // opened: re-open one instead of sampling "closed" once.
+            var paletteRecovered = await TestSeam.EnsurePaletteOpenAsync(window);
+            if (!window.TestSeamPaletteOpen)
+                return TestSeamResponse.Error(request.Op, "the palette is not open");
+            var vm = window.TestSeamPaletteVm;
+            if (vm is null)
+                return TestSeamResponse.Error(request.Op, "the palette has no view model");
+            // The pin button's own state, set the way its handlers set it:
+            // pinned keeps the palette open after a command runs.
+            vm.IsPinned = request.Bool("pinned", true);
+            await TestSeam.WaitForLowPriorityAsync(window.DispatcherQueue);
+            return PaletteThemeJson(window, request.Op, recovered: paletteRecovered);
         }
 
         internal async Task<string> Type(TestSeamRequest request)
@@ -240,6 +258,7 @@ internal static class TestSeamPaletteOps
             json.WriteEndArray();
             json.WriteStartObject("paletteUi");
             json.WriteBoolean("open", vm?.IsOpen ?? false);
+            json.WriteBoolean("pinned", vm?.IsPinned ?? false);
             json.WriteString("mode", vm?.Mode.ToString() ?? "");
             json.WriteString("selected", vm?.SelectedCommand?.Title ?? "");
             if (vm?.SelectedThemeName is { } highlighted) json.WriteString("selectedTheme", highlighted);
