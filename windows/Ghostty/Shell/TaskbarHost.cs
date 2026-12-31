@@ -51,9 +51,11 @@ internal sealed partial class TaskbarHost : IDisposable
 
             _overlayFacade = new TaskbarOverlayFacade(hwnd);
             // No silent fallback to a throwaway NotificationService here: a
-            // badge from Badges is only ever paired with a notice the user
-            // can see and dismiss (the whole point of this arbiter) if that
-            // notice lands in the service the app's NotificationHost is
+            // badge from Badges is paired with a notice the user can see
+            // and dismiss (the whole point of this arbiter) unless the
+            // producer raised it badge-only (RaiseBadgeOnly), whose signal
+            // lives entirely on the taskbar overlay. Either way that notice
+            // must land in the service the app's NotificationHost is
             // actually bound to. If App.NotificationService is ever null
             // when a window is constructed, do not badge at all rather than
             // reproduce the exact "unexplained dot" bug this feature exists

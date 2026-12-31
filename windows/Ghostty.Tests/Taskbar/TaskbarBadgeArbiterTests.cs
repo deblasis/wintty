@@ -274,4 +274,69 @@ public class TaskbarBadgeArbiterTests
         var (a, _, _) = New();
         Assert.Throws<ArgumentNullException>(() => a.Raise(null!));
     }
+    [Fact]
+    public void RaiseBadgeOnly_ShowsOverlay_WithoutNotice()
+    {
+        var (a, sink, notices) = New();
+        a.RaiseBadgeOnly(Bell("1"));
+        Assert.Equal(TaskbarBadgeKind.Bell, sink.Current);
+        Assert.Empty(notices.Active);
+        Assert.Single(a.ActiveKeys);
+        // The badge's title is the overlay's alt text; pin it reaching the
+        // sink so blanking it fails here and not in the screen reader.
+        Assert.Equal("Bell", sink.Writes.Single().Description);
+
+        // Nothing to dismiss, so re-raising the still-ongoing situation
+        // writes nothing and adds no notice.
+        a.RaiseBadgeOnly(Bell("1"));
+        Assert.Single(sink.Writes);
+        Assert.Empty(notices.Active);
+
+        a.Clear("bell");
+        Assert.Null(sink.Current);
+        a.RaiseBadgeOnly(Bell("2"));
+        Assert.Equal(TaskbarBadgeKind.Bell, sink.Current);
+    }
+
+    [Fact]
+    public void RaiseBadgeOnly_ParticipatesInOverlayPriority()
+    {
+        // Bell out-prioritises UpdateError on the overlay (Bell is kind 0),
+        // so the badge-only entry takes the slot; the update notice is
+        // still shown and the bell still carries no notice of its own.
+        var (a, sink, notices) = New();
+        a.RaiseBadgeOnly(Bell("1"));
+        a.Raise(UpdateError("not entitled"));
+        Assert.Equal(TaskbarBadgeKind.Bell, sink.Current);
+        Assert.Single(notices.Active);
+
+        a.Clear("bell");
+        Assert.Equal(TaskbarBadgeKind.UpdateError, sink.Current);
+        Assert.Single(notices.Active);
+    }
+
+    [Fact]
+    public void RaiseBadgeOnly_RejectsNullBadge()
+    {
+        var (a, _, _) = New();
+        Assert.Throws<ArgumentNullException>(() => a.RaiseBadgeOnly(null!));
+    }
+
+    [Fact]
+    public void Raise_PromotesABadgeOnlyEntry()
+    {
+        var (a, sink, notices) = New();
+        a.RaiseBadgeOnly(Bell("1"));
+        a.Raise(Bell("2"));
+        Assert.Equal(TaskbarBadgeKind.Bell, sink.Current);
+        var notice = Assert.Single(notices.Active);
+        Assert.Equal("Bell", notice.Title);
+
+        // Dismissing the promoted notice must still clear the overlay:
+        // the entry it retired was badge-only, so there is no second
+        // OnDismiss to swallow the bookkeeping.
+        notices.Dismiss(notice);
+        Assert.Null(sink.Current);
+        Assert.Empty(a.ActiveKeys);
+    }
 }

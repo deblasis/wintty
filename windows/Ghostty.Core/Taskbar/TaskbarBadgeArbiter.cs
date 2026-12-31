@@ -6,9 +6,11 @@ using Ghostty.Core.Notifications;
 namespace Ghostty.Core.Taskbar;
 
 /// <summary>
-/// Owns the taskbar overlay slot. A badge is never shown without a notice
-/// the user can read and dismiss; dismissing clears it; a producer's
-/// <see cref="Clear"/> ends the overlay but leaves the notice for review.
+/// Owns the taskbar overlay slot. A badge raised through <see cref="Raise"/>
+/// is never shown without a notice the user can read and dismiss; dismissing
+/// clears it; a producer's <see cref="Clear"/> ends the overlay but leaves
+/// the notice for review. <see cref="RaiseBadgeOnly"/> is the one exception:
+/// for badges whose message is already fully visible on the taskbar itself.
 /// A dismissal suppresses only a still-ongoing situation (the same
 /// signature raised again with no intervening <see cref="Clear"/>); once
 /// the producer calls <see cref="Clear"/> the acknowledgement is forgotten,
@@ -20,7 +22,9 @@ public sealed class TaskbarBadgeArbiter
 {
     private readonly ITaskbarBadgeSink _sink;
     private readonly INotificationService _notices;
-    private readonly Dictionary<string, (TaskbarBadge Badge, Notice Notice)> _active = new(StringComparer.Ordinal);
+    /// <summary>The notice is null for a badge-only entry (RaiseBadgeOnly):
+    /// the overlay is lit but no banner exists to dismiss or supersede.</summary>
+    private readonly Dictionary<string, (TaskbarBadge Badge, Notice? Notice)> _active = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _acknowledged = new(StringComparer.Ordinal);
     private readonly HashSet<string> _overlay = new(StringComparer.Ordinal);
     private TaskbarBadgeKind? _shown;
@@ -54,6 +58,26 @@ public sealed class TaskbarBadgeArbiter
     /// Raise/Clear mutates the arbiter afterward.</summary>
     public IReadOnlyCollection<string> ActiveKeys => _overlay.ToArray();
 
+    /// <summary>
+    /// Raise a badge with no companion notice. Only for situations whose
+    /// message is carried entirely by the taskbar overlay itself — the bell
+    /// is the one such producer today: the badge is the signal, and a toast
+    /// would only repeat it. Everything <see cref="Raise"/> does besides
+    /// showing a notice still happens: the dedup and signature rules, the
+    /// priority order in <see cref="Recompute"/>, and <see cref="Clear"/>
+    /// ending the overlay. There is nothing to dismiss and nothing to
+    /// acknowledge, so re-raising the same signature while the overlay
+    /// already shows it writes nothing.
+    /// </summary>
+    public void RaiseBadgeOnly(TaskbarBadge badge)
+    {
+        ArgumentNullException.ThrowIfNull(badge);
+        if (_overlay.Contains(badge.Key)) return;
+        _active[badge.Key] = (badge, null);
+        _overlay.Add(badge.Key);
+        Recompute();
+    }
+
     public void Raise(TaskbarBadge badge)
     {
         ArgumentNullException.ThrowIfNull(badge);
@@ -64,7 +88,16 @@ public sealed class TaskbarBadgeArbiter
         }
         if (_active.TryGetValue(badge.Key, out var current))
         {
-            if (string.Equals(current.Badge.Signature, badge.Signature, StringComparison.Ordinal))
+            if (current.Notice is null)
+            {
+                // The slot is holding a badge-only entry (RaiseBadgeOnly).
+                // A later Raise would promote it to a badge plus notice,
+                // which is a producer changing its mind mid-situation, so
+                // retire the old entry without the OnDismiss bookkeeping
+                // a notice dismissal would run.
+                _active.Remove(badge.Key);
+            }
+            else if (string.Equals(current.Badge.Signature, badge.Signature, StringComparison.Ordinal))
             {
                 _overlay.Add(badge.Key);
                 Recompute();
@@ -81,7 +114,7 @@ public sealed class TaskbarBadgeArbiter
             _superseding = true;
             try
             {
-                _notices.Dismiss(current.Notice);
+                if (current.Notice is not null) _notices.Dismiss(current.Notice);
             }
             finally
             {
@@ -131,6 +164,7 @@ public sealed class TaskbarBadgeArbiter
     private void OnDismissed(string key, string signature)
     {
         if (_active.TryGetValue(key, out var current) &&
+            current.Notice is not null &&
             string.Equals(current.Badge.Signature, signature, StringComparison.Ordinal))
         {
             _active.Remove(key);

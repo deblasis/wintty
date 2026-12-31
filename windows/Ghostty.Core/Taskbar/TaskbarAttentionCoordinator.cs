@@ -7,8 +7,10 @@ namespace Ghostty.Core.Taskbar;
 /// <summary>
 /// The Windows `bell-features = attention` producer: an unfocused bell
 /// raises the bell badge through <see cref="TaskbarBadgeArbiter"/>, regaining
-/// focus clears it. Each episode carries a fresh signature so the notice
-/// comes back for the next background bell after the user dismissed one.
+/// focus clears it. The badge is raised without a companion toast: the
+/// taskbar overlay is the whole signal, and a toast would only repeat
+/// what the badge already shows. The badge's title doubles as the
+/// overlay's alt text, so it must never be blanked.
 /// </summary>
 internal sealed class TaskbarAttentionCoordinator
 {
@@ -31,12 +33,12 @@ internal sealed class TaskbarAttentionCoordinator
         if (_attentionActive) return;
         _attentionActive = true;
         _episode++;
-        _badges.Raise(new TaskbarBadge(
+        _badges.RaiseBadgeOnly(new TaskbarBadge(
             Key,
             TaskbarBadgeKind.Bell,
             _episode.ToString(),
             "Bell",
-            "A bell rang in a tab while this window was in the background. The taskbar badge clears when the window is focused.",
+            string.Empty,
             NoticeSeverity.Informational,
             Array.Empty<NoticeAction>()));
     }
