@@ -203,8 +203,11 @@ function global:prompt {
         }
     }
 
-    # Prompt start.
-    [Console]::Write("$($global:__GhosttyEsc)]133;A$($global:__GhosttyBel)")
+    # Prompt start. The A mark carries `redraw=0`: PowerShell has no redraw
+    # hook, so after a resize nothing repaints the prompt the terminal would
+    # otherwise clear it and wait for. With it, the terminal leaves prompt
+    # lines alone on resize (the same opt-out cmd's PROMPT carries).
+    [Console]::Write("$($global:__GhosttyEsc)]133;A;redraw=0$($global:__GhosttyBel)")
 
     # Delegate to the user's previous prompt for the actual text. If they
     # had no custom prompt, fall back to the PowerShell default form.
