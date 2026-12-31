@@ -16,31 +16,26 @@ pub fn ensureLocale() !void {
     return ensureLocaleInner();
 }
 
-/// The body of `ensureLocale`, split out so the Windows numeric-locale
-/// contract can be tested. On Windows this only mutates the CRT locale,
-/// which a test can save and restore.
+/// The body of `ensureLocale`, split out so the Windows locale contract can
+/// be tested. On Windows this only mutates the CRT locale, which a test can
+/// save and restore.
 fn ensureLocaleInner() !void {
     if (builtin.target.os.tag == .windows) {
         // libghostty is a library inside a WinUI host. In the shipped
         // NativeAOT build it is linked statically, so its CRT calls resolve
-        // to the process UCRT that WinUI also uses; taking the locale from
-        // the system therefore changes WinUI's numeric formatting too. That
-        // gives the user's language and character settings, which the shell
-        // integrations want, but it also gives their decimal comma.
+        // to the process UCRT that WinUI also uses. Taking every category
+        // from a comma-decimal system locale therefore changed WinUI's
+        // numeric formatting too: TabView's geometry template formatted
+        // with a decimal comma and WinUI threw XamlParseException during
+        // the first window's layout pass.
         //
-        // WinUI formats its own XAML through that CRT. TabView's item
-        // template builds a Path geometry with StringCchPrintf("%f") and
-        // parses the result, so a comma makes the first window throw
-        // XamlParseException during the first window's layout pass. Keep the
-        // other categories and pin numeric formatting to the invariant
-        // locale; every number libghostty writes or parses is written that
-        // way.
-        if (setlocale(LC_ALL, "")) |v| {
-            log.info("setlocale from system result={s}", .{v});
+        // LC_CTYPE alone keeps the language and character settings and
+        // leaves the host's numeric locale at its startup value.
+        if (setlocale(LC_CTYPE, "")) |v| {
+            log.info("setlocale LC_CTYPE from system result={s}", .{v});
         } else {
-            log.warn("setlocale from system defaults failed", .{});
+            log.warn("setlocale LC_CTYPE from system defaults failed", .{});
         }
-        if (setlocale(LC_NUMERIC, "C") == null) return error.NumericLocaleFailed;
         return;
     }
 
@@ -246,45 +241,41 @@ fn copyLocaleString(ptr: [*:0]const u8, buf: *[128:0]u8) ?[:0]const u8 {
     return buf[0..value.len :0];
 }
 
-test "windows pins LC_NUMERIC to the invariant locale" {
+test "windows takes LC_CTYPE and leaves LC_NUMERIC alone" {
     if (builtin.target.os.tag != .windows) return error.SkipZigTest;
 
     // setlocale returns a pointer that the next call invalidates, so the
     // saved value has to be copied before anything else runs.
-    const saved_ptr = setlocale(LC_ALL, null) orelse return error.SkipZigTest;
+    const saved_ptr = setlocale(LC_ALL, null) orelse return error.TestUnexpectedResult;
     var saved_buf: [128:0]u8 = undefined;
-    const saved = copyLocaleString(saved_ptr, &saved_buf) orelse return error.SkipZigTest;
+    const saved = copyLocaleString(saved_ptr, &saved_buf) orelse return error.TestUnexpectedResult;
     defer if (setlocale(LC_ALL, saved.ptr) == null)
         @panic("failed to restore the process locale after the test");
 
-    // A machine whose system locale is already C cannot tell the defect from
-    // the fix, so skip instead of passing vacuously.
-    if (setlocale(LC_ALL, "")) |_| {
-        const numeric = setlocale(LC_NUMERIC, null) orelse return error.SkipZigTest;
-        if (std.mem.eql(u8, std.mem.sliceTo(numeric, 0), "C")) return error.SkipZigTest;
-    } else return error.SkipZigTest;
-
-    // The system values for the categories the fix must preserve.
+    // Capture the system LC_CTYPE the library should take, then go back to
+    // C so a missing call is visible.
+    if (setlocale(LC_ALL, "C") == null) return error.TestUnexpectedResult;
     var ctype_buf: [128:0]u8 = undefined;
-    var time_buf: [128:0]u8 = undefined;
     const system_ctype = copyLocaleString(
-        setlocale(LC_CTYPE, null) orelse return error.TestUnexpectedResult,
+        setlocale(LC_CTYPE, "") orelse return error.TestUnexpectedResult,
         &ctype_buf,
     ) orelse return error.TestUnexpectedResult;
-    const system_time = copyLocaleString(
-        setlocale(LC_TIME, null) orelse return error.TestUnexpectedResult,
-        &time_buf,
-    ) orelse return error.TestUnexpectedResult;
+    if (setlocale(LC_CTYPE, "C") == null) return error.TestUnexpectedResult;
 
-    // Start from C so a dropped system load is visible: the categories have
-    // to come back as the system values, not stay C. A refactor that pins
-    // with `setlocale(LC_ALL, "C")` fails the same way.
-    if (setlocale(LC_ALL, "C") == null) return error.TestUnexpectedResult;
+    // A comma-decimal numeric locale the library must leave untouched.
+    if (setlocale(LC_NUMERIC, "German_Germany.1252") == null)
+        return error.TestUnexpectedResult;
+
+    // The UCRT formatter sees the German numeric locale before the call.
+    var format_buf: [64]u8 = undefined;
+    var n = snprintf(&format_buf, format_buf.len, "%.6f", @as(f64, 8.0));
+    if (n < 0 or n >= format_buf.len) return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("8,000000", format_buf[0..@intCast(n)]);
 
     try ensureLocaleInner();
 
     const numeric = setlocale(LC_NUMERIC, null) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("C", std.mem.sliceTo(numeric, 0));
+    try std.testing.expectEqualStrings("German_Germany.1252", std.mem.sliceTo(numeric, 0));
     try std.testing.expectEqualStrings(
         system_ctype,
         std.mem.sliceTo(
@@ -292,13 +283,34 @@ test "windows pins LC_NUMERIC to the invariant locale" {
             0,
         ),
     );
+    // LC_CTYPE alone: the other categories stay where the test put them.
+    // Taking all categories would fail here on any named-locale host and
+    // also change LC_NUMERIC (caught above). Every non-LC_CTYPE category
+    // is checked so taking all categories, or extra ones, is visible.
     try std.testing.expectEqualStrings(
-        system_time,
+        "C",
         std.mem.sliceTo(
             setlocale(LC_TIME, null) orelse return error.TestUnexpectedResult,
             0,
         ),
     );
+    try std.testing.expectEqualStrings(
+        "C",
+        std.mem.sliceTo(
+            setlocale(LC_COLLATE, null) orelse return error.TestUnexpectedResult,
+            0,
+        ),
+    );
+    try std.testing.expectEqualStrings(
+        "C",
+        std.mem.sliceTo(
+            setlocale(LC_MONETARY, null) orelse return error.TestUnexpectedResult,
+            0,
+        ),
+    );
+    n = snprintf(&format_buf, format_buf.len, "%.6f", @as(f64, 8.0));
+    if (n < 0 or n >= format_buf.len) return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("8,000000", format_buf[0..@intCast(n)]);
 }
 
 const c = @import("locale-c");
@@ -306,6 +318,8 @@ const LC_ALL: c_int = c.LC_ALL;
 const LC_NUMERIC: c_int = c.LC_NUMERIC;
 const LC_CTYPE: c_int = c.LC_CTYPE;
 const LC_TIME: c_int = c.LC_TIME;
+const LC_COLLATE: c_int = c.LC_COLLATE;
+const LC_MONETARY: c_int = c.LC_MONETARY;
 const LC_ALL_MASK: c_int = c.LC_ALL_MASK;
 const locale_t = c.locale_t;
 const setlocale = c.setlocale;
@@ -314,3 +328,4 @@ const freelocale = c.freelocale;
 
 extern "c" fn setenv(name: ?[*]const u8, value: ?[*]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: ?[*]const u8) c_int;
+extern "c" fn snprintf(str: [*]u8, size: usize, format: [*:0]const u8, ...) c_int;
