@@ -13,8 +13,9 @@
 //! Every report ends in one of three ways:
 //!
 //! - **Ignored.** The report has no effect at all. Its `mac` is wrong, its
-//!   time is more than a minute off, it doesn't name one process, or it is
-//!   older than the last report from the same process.
+//!   time is more than a minute off or ahead of the terminal's clock, it
+//!   doesn't name one process, or it is older than the last report from the
+//!   same process.
 //! - **Rejected.** The `mac` and time are good but something else is
 //!   wrong. The process's command is removed, since it is out of date.
 //! - **Accepted.** The report sets the process's command, or removes it
@@ -455,8 +456,7 @@ pub const Command = struct {
         )) return null;
 
         const report = self.read(now, path_type) orelse return null;
-        const clear = report.argv.len == 0 and report.clear;
-        if (!state.history.advance(report.pid, report.time, digest, now, clear)) return null;
+        if (!state.history.advance(report.pid, report.time, digest, now, report.clear)) return null;
         return report;
     }
 
@@ -469,7 +469,6 @@ pub const Command = struct {
         // removed.
         var pid: ?u32 = null;
         var time: ?u64 = null;
-        var clear = false;
         var pairs: encoding.KV = .init(self.body, ':');
         while (pairs.next()) |pair| {
             const key, const maybe_value = pair;
@@ -504,9 +503,6 @@ pub const Command = struct {
                     }
                     time = t;
                 },
-                // Only whether the key is present matters here. The second
-                // pass checks that the value is exactly `1`.
-                .clear => clear = true,
                 else => {},
             }
         }
@@ -515,7 +511,8 @@ pub const Command = struct {
             .pid = pid orelse return null,
             .time = time orelse return null,
         };
-        report.clear = clear;
+        // `readCommand` sets `clear` only for a report that validated with
+        // `clear=1`; a rejected report stays false.
         self.readCommand(path_type, &report) catch |err| {
             // Never log the body. Arguments can contain secrets.
             log.warn("rejected OSC 7577 report pid={d} err={}", .{ report.pid, err });
@@ -597,7 +594,11 @@ pub const Command = struct {
             if (!path_type.isAbsolute(cwd)) return error.InvalidCwd;
         }
 
-        const argv = argv_value orelse return;
+        const argv = argv_value orelse {
+            // A clear that broke no rule: `clear=1` and no `argv`.
+            report.clear = true;
+            return;
+        };
         var it: Report.ArgIterator = .{ .rest = argv };
         var len: usize = 0;
         while (it.next()) |element| : (len += 1) {
@@ -650,10 +651,11 @@ pub const Report = struct {
     /// send one.
     cwd: ?[]const u8 = null,
 
-    /// True when the program sent `clear=1`, as opposed to a report that
-    /// broke a rule. Both reach the embedder with an empty `argv`, since
-    /// both remove the command; only the report history distinguishes them,
-    /// because a clear is never held back by the per-second digest cap.
+    /// True when the report was accepted as a clear: the program sent
+    /// `clear=1` and every other rule held. A report that broke a rule
+    /// reaches the embedder with an empty `argv` and `clear` false. Both
+    /// remove the command; the report history distinguishes them because a
+    /// clear is never held back by the per-second digest cap.
     clear: bool = false,
 
     /// Iterate the command and its arguments, in order. There are none if
@@ -843,6 +845,9 @@ test "OSC 7577: vectors" {
         // The rule a rejected report broke, so that a reject cannot pass
         // for a clear: both want no argv.
         reject: ?Command.ReadError = null,
+        // True only for a vector accepted as a clear. A rejected report
+        // never reads as one, whatever keys it carried.
+        clear: bool = false,
     }{
         // A1: bare name nvim
         .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==" ++ ":mac=c651a1c22fd8e73bc900e543977dd189651f39909532c348d515ed541b8bc9db", .want = .{ .pid = 74877, .time = 1795543200, .argv = &.{"nvim"} } },
@@ -861,7 +866,7 @@ test "OSC 7577: vectors" {
         // A8: exactly 60 s old
         .{ .data = "7577;" ++ "pid=74877:time=1795543140:argv=bnZpbQ==" ++ ":mac=7d8ef014da2e6444538a4864c5db1764e027a0b93b445e866d5a983cd7c533f6", .want = .{ .pid = 74877, .time = 1795543140, .argv = &.{"nvim"} } },
         // C1: clear with a valid cwd
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:clear=1:cwd=L3RtcA==" ++ ":mac=0396fe20540271164cdbb4a946648c2adb9fddc9624b08ec0992bbb2127f8079", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:clear=1:cwd=L3RtcA==" ++ ":mac=0396fe20540271164cdbb4a946648c2adb9fddc9624b08ec0992bbb2127f8079", .want = .{ .pid = 74877, .time = 1795543200 }, .clear = true },
         // I1: 61 s old (ignored: time outside window)
         .{ .data = "7577;" ++ "pid=74877:time=1795543139:argv=bnZpbQ==" ++ ":mac=4f247edca0d9ce4914fe5dc4ffd991132533233a1970859498ca3be2eb9be89b" },
         // I2: 61 s ahead (ignored: time outside window)
@@ -976,8 +981,10 @@ test "OSC 7577: vectors" {
         .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:future=a;b" ++ ":mac=c1b7e16a2ba92f109daed8bae81c6f889fb0e528db1debf4c7f26557f8cc8254", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidPair },
         // E8: a time ahead of the clock by one second (ignored: future time)
         .{ .data = "7577;" ++ "pid=74877:time=1795543201:argv=bnZpbQ==" ++ ":mac=85f3e6a326d52f28d1a0d319cc43d72e8932c844c6d18b57a20e0ae931ae5bb5" },
-        // E9: exactly 60 s ahead, which the window would otherwise admit
-        // (ignored: future time, so it can never raise the floor for others)
+        // E9: exactly 60 s ahead, which the revision 0.6 window would
+        // otherwise admit as A9. Ignored here: a future-dated report could
+        // raise the floor other processes are measured against, so this
+        // terminal accepts only times at or before its clock.
         .{ .data = "7577;" ++ "pid=74877:time=1795543260:argv=bnZpbQ==" ++ ":mac=4ba8c9301a0baabc4ce1fece9607b926cace4dd816b44de6f3eac9de180b72f2" },
         // E4: no ";" (ignored: no trailing mac)
         .{ .data = "7577" },
@@ -1019,12 +1026,15 @@ test "OSC 7577: vectors" {
             // is not decided by the rule the host happens to run.
             const report = cmd.verify(&state, now, v.path_type) orelse break :vector;
 
-            // A rejected report carries the rule it broke, and a clear
-            // never does.
+            // Every report that came back is either a clear the program
+            // asked for or a rejection. The two carry the same empty argv,
+            // so `clear` is what tells them apart, on the report `verify`
+            // returned rather than on a fresh one.
+            try testing.expectEqual(v.clear, report.clear);
             if (v.reject) |want_err| {
                 var rejected: Report = .{ .pid = report.pid, .time = report.time };
                 try testing.expectError(want_err, cmd.readCommand(v.path_type, &rejected));
-                try testing.expect(!rejected.clear);
+                try testing.expect(!report.clear);
                 try testing.expectEqualStrings("", report.argv);
             }
 

@@ -4927,22 +4927,61 @@ test "program_resume effect callback" {
     s.nextSlice(later);
     try testing.expectEqual(9, S.count);
     try testing.expectEqual(S.Call{ .pid = 300, .time = 1795543300, .argc = 1 }, S.calls[8]);
+}
 
-    // Without a clock every report is ignored, never accepted unchecked.
-    // The report's time is 30 seconds past the epoch: had the missing clock
-    // been read as 0, this report would sit inside the window and be
-    // accepted, so this fails for exactly that mistake.
+test "program_resume effect ignores a report with no clock" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer t.deinit(testing.allocator);
+
+    const S = struct {
+        var count: usize = 0;
+        var clock_s: ?u64 = null;
+
+        fn programResume(_: *Handler, _: osc.program_resume.Report) void {
+            count += 1;
+        }
+        fn clock(_: sys.Clock) ?u64 {
+            return (clock_s orelse return null) * std.time.ns_per_s;
+        }
+        var buf: [512]u8 = undefined;
+        fn sign(body: []const u8) []const u8 {
+            var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
+            sha.update(body);
+            sha.update(":dummy-token-replace-me");
+            const mac = std.fmt.bytesToHex(sha.finalResult(), .lower);
+            return std.fmt.bufPrint(&buf, "\x1B]7577;{s}:mac={s}\x1B\\", .{ body, &mac }) catch unreachable;
+        }
+    };
+    S.count = 0;
     S.clock_s = null;
-    const at_epoch = S.sign("pid=300:time=30:argv=Y2F0");
-    s.nextSlice(at_epoch);
-    try testing.expectEqual(9, S.count);
-    const after = S.sign("pid=300:time=1795543301:argv=Y2F0");
-    s.nextSlice(after);
-    try testing.expectEqual(9, S.count);
-    S.clock_s = 1795543301;
-    s.nextSlice(after);
-    try testing.expectEqual(10, S.count);
-    try testing.expectEqual(S.Call{ .pid = 300, .time = 1795543301, .argc = 1 }, S.calls[9]);
+    sys.clock = &S.clock;
+    defer sys.clock = null;
+
+    var handler: Handler = .init(&t);
+    handler.effects.program_resume = &S.programResume;
+    var state: osc.program_resume.State = try .init("dummy-token-replace-me");
+    handler.program_resume = &state;
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    // Without a clock the report is ignored. On a fresh terminal with an
+    // empty history and a valid token, nothing else can refuse it: a
+    // fallback that supplied the test's clock, or any other time at or
+    // within a minute after the report's, would accept it and fail here.
+    // A fallback that reads as zero is equivalent to returning early: a
+    // report must have time <= now, and zero is never a valid report time,
+    // so both refuse every report.
+    const report = S.sign("pid=999:time=1795543200:argv=Y2F0");
+    s.nextSlice(report);
+    try testing.expectEqual(0, S.count);
+    try testing.expect(state.history.isEmpty());
+
+    // With the clock at the report's second the same bytes are delivered,
+    // so the clock was the only thing refusing them.
+    S.clock_s = 1795543200;
+    s.nextSlice(report);
+    try testing.expectEqual(1, S.count);
+    try testing.expect(!state.history.isEmpty());
 }
 
 test "program_resume effect applies the selected path rule" {

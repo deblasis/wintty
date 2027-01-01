@@ -243,13 +243,29 @@ pub const ProgramResume = extern struct {
 };
 
 /// C: GhosttyPathType
+///
+/// Non-exhaustive because a C caller can pass any int: a value this
+/// version doesn't know (a newer header's rule, or garbage) must come back
+/// as GHOSTTY_INVALID_VALUE, not a corrupt enum value.
 pub const PathType = enum(c_int) {
     invalid = 0,
     posix = 1,
     windows = 2,
+    _,
 
     /// The C value of the rule a native build starts with.
     pub const native: PathType = if (builtin.target.os.tag == .windows) .windows else .posix;
+
+    /// Convert a value from C. Returns null for a value this version of
+    /// the library doesn't know, which callers report as
+    /// GHOSTTY_INVALID_VALUE.
+    pub fn toZig(self: PathType) ?osc.program_resume.PathType {
+        return switch (self) {
+            .posix => .posix,
+            .windows => .windows,
+            .invalid, _ => null,
+        };
+    }
 };
 
 /// C: GhosttySemanticPromptKind
@@ -1745,13 +1761,11 @@ fn setTyped(
             }
         },
         .program_resume_path_type => {
-            // NULL restores the build's default.
+            // NULL restores the build's default. Any other value this
+            // version doesn't know is refused and leaves the rule alone.
             const path_type = (value orelse &PathType.native).*;
-            wrapper.stream.handler.program_resume_path_type = switch (path_type) {
-                .invalid => return .invalid_value,
-                .posix => .posix,
-                .windows => .windows,
-            };
+            wrapper.stream.handler.program_resume_path_type = path_type.toZig() orelse
+                return .invalid_value;
         },
         .unknown_sequence => {
             wrapper.effects.unknown_sequence = value;
@@ -6451,6 +6465,25 @@ test "set program_resume_path_type" {
         osc.program_resume.PathType.native,
         t.?.stream.handler.program_resume_path_type,
     );
+
+    // Any int a C caller can hold is refused rather than read as a corrupt
+    // enum: a value from a newer header, a negative one, the MAX sentinel.
+    // The rule in force stays what it was.
+    const before = t.?.stream.handler.program_resume_path_type;
+    for ([_]c_int{ 3, -1, std.math.maxInt(c_int) }) |raw_value| {
+        var raw: c_int = raw_value;
+        try testing.expectEqual(
+            Result.invalid_value,
+            set(t, .program_resume_path_type, @ptrCast(&raw)),
+        );
+        try testing.expectEqual(before, t.?.stream.handler.program_resume_path_type);
+    }
+
+    // The new rule holds after a refusal, not only the pointer check: a
+    // valid rule set after the bogus values still takes effect.
+    const posix: PathType = .posix;
+    try testing.expectEqual(Result.success, set(t, .program_resume_path_type, @ptrCast(&posix)));
+    try testing.expectEqual(.posix, t.?.stream.handler.program_resume_path_type);
 }
 
 test "set program_status callback" {

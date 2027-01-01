@@ -1525,7 +1525,11 @@ typedef struct {
 
   /** When the program sent the report, in seconds since the Unix epoch.
    * The terminal has checked that it is within a minute of the current
-   * time. */
+   * time and not after it. A report dated ahead of the terminal's clock
+   * is ignored even inside the 60 second window: the specification's
+   * window is symmetric, but a future-dated report could raise the floor
+   * that other programs' reports are measured against, so this terminal
+   * refuses them. */
   uint64_t time;
 
   /** The program to run, as an absolute path or a name to look up on PATH,
@@ -2792,12 +2796,17 @@ typedef enum GHOSTTY_ENUM_TYPED {
    *
    * Reports are only checked while GHOSTTY_TERMINAL_OPT_PROGRAM_RESUME_TOKEN
    * is set, so set both. Reports are also checked against the current
-   * time. On a target without a clock, such as wasm32, every report is
-   * ignored until you set GHOSTTY_SYS_OPT_CLOCK.
+   * time: a report more than a minute before it is ignored, and so is a
+   * report dated ahead of it. The specification's window is symmetric;
+   * this terminal refuses future-dated reports so they cannot raise the
+   * history floor other programs are measured against. On a target without
+   * a clock, such as wasm32, every report is ignored until you set
+   * GHOSTTY_SYS_OPT_CLOCK.
    *
    * The terminal accepts any report that fits the 2048-byte capture buffer,
-   * which covers the specification's 2048-byte whole-sequence minimum. A
-   * longer report is ignored as a whole and keeps earlier records; a
+   * which covers the specification's 2048-byte whole-sequence minimum.
+   * A longer report is ignored as a whole and earlier records stay, which
+   * is what the specification's security and limits section requires; a
    * program whose new command is too large should send `clear` first.
    *
    * Example, where `token` is a new random token for the program you are
@@ -2864,11 +2873,12 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * WebAssembly: a browser on Windows runs Windows programs, whatever
    * host compiled the library.
    *
-   * GhosttyPathType_POSIX accepts `/usr/bin/nvim` and refuses `C:\x\nvim.exe`;
-   * GhosttyPathType_WINDOWS accepts `C:\x\nvim.exe` and a UNC share, and
-   * refuses `/usr/bin/nvim`. A bare name such as `nvim` is accepted under
-   * both. Set this before the first report; it applies to every later
-   * report. NULL restores the build's default.
+   * GHOSTTY_PATH_TYPE_POSIX accepts `/usr/bin/nvim` and refuses
+   * `C:\x\nvim.exe`; GHOSTTY_PATH_TYPE_WINDOWS accepts `C:\x\nvim.exe` and a
+   * UNC share, and refuses `/usr/bin/nvim`. A bare name such as `nvim` is
+   * accepted under both. Set this before the first report; it applies to
+   * every later report. NULL restores the build's default. Any other value
+   * returns GHOSTTY_INVALID_VALUE and leaves the current rule.
    *
    * Input type: GhosttyPathType*
    */
