@@ -128,6 +128,13 @@ pub const Tag = enum(u16) {
     /// before this record. Optional. See `kitty.zig`.
     kitty_image_page_placements = 10,
 
+    /// Opaque embedder state carried across a snapshot, such as OSC 7577
+    /// report history. Optional: a decoder skips it without losing
+    /// terminal state, since the terminal still works without it. A reader
+    /// that predates it does not name the tag and skips it in
+    /// `nextHeader`, which is why the format version did not change.
+    program_resume = 11,
+
     _,
 
     /// Returns true if this build decodes records with this tag, and false
@@ -157,6 +164,8 @@ pub const Tag = enum(u16) {
             .kitty_image_payload,
             .kitty_image_page_placements,
             => build_options.kitty_graphics,
+
+            .program_resume => true,
 
             _ => false,
         };

@@ -218,6 +218,30 @@ test "randomSecure fills with fresh entropy" {
     try test_io.randomSecure(a[0..0]);
 }
 
+test "now reads the wall clock" {
+    if (comptime !supported) return error.SkipZigTest;
+    const tio: TinyIo = .init;
+    const test_io = tio.io();
+    const testing = std.testing;
+
+    const ours: Io.Timestamp = .now(test_io, .real);
+    const theirs: Io.Timestamp = .now(testing.io, .real);
+    const diff = @abs(ours.nanoseconds - theirs.nanoseconds);
+    try testing.expect(diff < 5 * std.time.ns_per_s);
+
+    // After 2026-01-01, in case both read the clock with the same wrong
+    // epoch (they share the syscall).
+    try testing.expect(ours.nanoseconds > 1_767_225_600 * std.time.ns_per_s);
+
+    // Every other clock reads as zero, not as an error: nothing in the
+    // library reads a monotonic clock through this I/O, and a failure
+    // would have to be handled by a caller that never asked for one.
+    try testing.expectEqual(@as(i128, 0), Io.Timestamp.now(test_io, .awake).nanoseconds);
+    try testing.expectEqual(@as(i128, 0), Io.Timestamp.now(test_io, .boot).nanoseconds);
+    try testing.expectEqual(@as(i128, 0), Io.Timestamp.now(test_io, .cpu_process).nanoseconds);
+    try testing.expectEqual(@as(i128, 0), Io.Timestamp.now(test_io, .cpu_thread).nanoseconds);
+}
+
 test "unused operations fail gracefully" {
     if (comptime !supported) return error.SkipZigTest;
     const tio: TinyIo = .init;

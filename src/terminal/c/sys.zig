@@ -30,6 +30,19 @@ pub const RandomSecureFn = *const fn (
     usize,
 ) callconv(lib.calling_conv) bool;
 
+/// C: GhosttySysClock
+pub const Clock = enum(c_int) {
+    invalid = 0,
+    real = 1,
+};
+
+/// C: GhosttySysClockFn
+pub const ClockFn = *const fn (
+    ?*anyopaque,
+    Clock,
+    *u64,
+) callconv(lib.calling_conv) bool;
+
 /// C: GhosttySysDecodeJpegFn
 pub const DecodeJpegFn = *const fn (
     ?*anyopaque,
@@ -87,6 +100,7 @@ pub const Option = enum(c_int) {
     // additions to the next free slots.
     decode_jpeg = 5,
     decode_gif = 6,
+    clock = 7,
 
     _,
 
@@ -98,6 +112,7 @@ pub const Option = enum(c_int) {
             .random_secure => ?RandomSecureFn,
             .decode_jpeg => ?DecodeJpegFn,
             .decode_gif => ?DecodeGifFn,
+            .clock => ?ClockFn,
             .invalid, _ => void,
         };
     }
@@ -112,6 +127,7 @@ const Global = struct {
     decode_gif: ?DecodeGifFn = null,
     log: ?LogFn = null,
     random_secure: ?RandomSecureFn = null,
+    clock: ?ClockFn = null,
 };
 
 /// Global state for the C sys interface.
@@ -152,6 +168,21 @@ fn decodePngWrapper(
 fn randomSecureWrapper(buffer: []u8) terminal_sys.RandomSecureError!void {
     const func = global.random_secure orelse return error.EntropyUnavailable;
     if (!func(global.userdata, buffer.ptr, buffer.len)) return error.EntropyUnavailable;
+}
+
+/// Zig-compatible wrapper that calls through to the stored C callback.
+fn clockWrapper(which: terminal_sys.Clock) ?u64 {
+    const func = global.clock orelse return null;
+    const c_clock: Clock = switch (which) {
+        .real => .real,
+    };
+
+    var ns: u64 = 0;
+    // A callback that leaves the time at zero is treated the same as one
+    // that can't read the clock, matching the Zig path where a zero
+    // timestamp means no clock.
+    if (!func(global.userdata, c_clock, &ns) or ns == 0) return null;
+    return ns;
 }
 
 fn decodeJpegWrapper(
@@ -236,6 +267,10 @@ fn setTyped(
         .random_secure => {
             global.random_secure = value;
             terminal_sys.random_secure = if (value != null) &randomSecureWrapper else null;
+        },
+        .clock => {
+            global.clock = value;
+            terminal_sys.clock = if (value != null) &clockWrapper else null;
         },
         .invalid, _ => comptime unreachable,
     }
@@ -430,6 +465,138 @@ test "decode_png output is zeroed before the callback" {
 
     // The callback saw an all-zero struct.
     try std.testing.expectEqual(std.mem.zeroes(Image), S.seen.?);
+}
+
+test "set clock" {
+    const testing = std.testing;
+    const S = struct {
+        var ok: bool = true;
+        fn read(userdata: ?*anyopaque, which: Clock, out: *u64) callconv(lib.calling_conv) bool {
+            if (userdata != @as(?*anyopaque, @ptrCast(&ok)) or which != .real) return false;
+            out.* = 1234;
+            return ok;
+        }
+        fn zero(_: ?*anyopaque, _: Clock, _: *u64) callconv(lib.calling_conv) bool {
+            return true;
+        }
+    };
+    defer {
+        _ = set(.clock, null);
+        _ = set(.userdata, null);
+    }
+
+    try testing.expectEqual(Result.success, set(.userdata, @ptrCast(&S.ok)));
+    try testing.expectEqual(Result.success, set(.clock, @ptrCast(&S.read)));
+    try testing.expectEqual(1234, terminal_sys.now(std.Io.failing, .real));
+
+    // The output is ignored when the callback fails.
+    S.ok = false;
+    try testing.expectEqual(null, terminal_sys.now(testing.io, .real));
+    S.ok = true;
+
+    // Returning true without writing a time is not a clock.
+    try testing.expectEqual(Result.success, set(.clock, @ptrCast(&S.zero)));
+    try testing.expectEqual(null, terminal_sys.now(testing.io, .real));
+
+    // NULL restores the default.
+    try testing.expectEqual(Result.success, set(.clock, null));
+    try testing.expectEqual(null, terminal_sys.clock);
+}
+
+/// Read the `GHOSTTY_` enumerators of one `typedef enum` in a header into
+/// a name -> value map. The MAX_VALUE sentinel, which is not an integer
+/// literal, is skipped. The terminal options have a parity test against
+/// terminal.h; this gives sys.h the same check, so a value that drifts
+/// between the header and the Zig enum fails a test instead of an
+/// embedder's build.
+fn headerEnum(
+    alloc: std.mem.Allocator,
+    header: []const u8,
+    typedef_name: []const u8,
+) !std.StringHashMapUnmanaged(i64) {
+    const close = try alloc.print("}} {s};", .{typedef_name});
+    defer alloc.free(close);
+    const end = std.mem.indexOf(u8, header, close) orelse return error.TypedefNotFound;
+    const start = std.mem.lastIndexOf(u8, header[0..end], "typedef enum") orelse return error.TypedefNotFound;
+    const open = std.mem.indexOfScalarPos(u8, header, start, '{') orelse return error.TypedefNotFound;
+
+    var map: std.StringHashMapUnmanaged(i64) = .empty;
+    errdefer map.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, header[open + 1 .. end], '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r,");
+        if (!std.mem.startsWith(u8, line, "GHOSTTY_")) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const name = std.mem.trim(u8, line[0..eq], " \t");
+        const value = std.fmt.parseInt(i64, std.mem.trim(u8, line[eq + 1 ..], " \t"), 10) catch continue;
+        // A duplicate enumerator is a redefinition no C consumer could
+        // compile; a map insert would collapse it silently.
+        if (map.contains(name)) return error.DuplicateInHeader;
+        try map.put(alloc, name, value);
+    }
+    return map;
+}
+
+/// Require every value of Zig enum `T` to appear in the named header
+/// `typedef enum` with the same number and the same name, upper-cased
+/// under `prefix`, and nothing in the header that Zig does not have.
+fn expectHeaderEnum(
+    comptime T: type,
+    path: []const u8,
+    typedef_name: []const u8,
+    comptime prefix: []const u8,
+) !void {
+    const alloc = std.testing.allocator;
+    const header = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .unlimited);
+    defer alloc.free(header);
+    var map = try headerEnum(alloc, header, typedef_name);
+    defer map.deinit(alloc);
+
+    var seen: usize = 0;
+    inline for (@typeInfo(T).@"enum".field_names, @typeInfo(T).@"enum".field_values) |field_name, field_value| {
+        var c_name_buf: [128]u8 = undefined;
+        const upper = std.ascii.upperString(c_name_buf[prefix.len..][0..field_name.len], field_name);
+        @memcpy(c_name_buf[0..prefix.len], prefix);
+        const c_name = c_name_buf[0 .. prefix.len + upper.len];
+        const value = map.get(c_name) orelse {
+            std.log.err("{s}: {s} has no {s}", .{ path, field_name, c_name });
+            return error.MissingInHeader;
+        };
+        std.testing.expectEqual(@as(i64, field_value), value) catch |err| {
+            std.log.err("{s}: {s} is {d} in zig and {d} in the header", .{ path, c_name, field_value, value });
+            return err;
+        };
+        seen += 1;
+    }
+    // Nothing in the header that zig does not have (the MAX sentinel aside).
+    try std.testing.expectEqual(seen, map.count());
+}
+
+test "sys.h GhosttySysOption matches Option" {
+    try expectHeaderEnum(
+        Option,
+        "include/ghostty/vt/sys.h",
+        "GhosttySysOption",
+        "GHOSTTY_SYS_OPT_",
+    );
+}
+
+test "sys.h GhosttySysClock matches Clock" {
+    try expectHeaderEnum(
+        Clock,
+        "include/ghostty/vt/sys.h",
+        "GhosttySysClock",
+        "GHOSTTY_SYS_CLOCK_",
+    );
+}
+
+test "sys.h GhosttySysLogLevel matches LogLevel" {
+    try expectHeaderEnum(
+        LogLevel,
+        "include/ghostty/vt/sys.h",
+        "GhosttySysLogLevel",
+        "GHOSTTY_SYS_LOG_LEVEL_",
+    );
 }
 
 test "set log with null clears" {

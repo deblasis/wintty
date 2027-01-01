@@ -165,7 +165,7 @@ const vtable: Io.VTable = if (!supported) std.Io.failing.vtable.* else .{
     .random = Io.noRandom,
     .randomSecure = randomSecure,
 
-    .now = Io.noNow,
+    .now = now,
     .clockResolution = Io.failingClockResolution,
     .sleep = Io.noSleep,
 
@@ -210,6 +210,19 @@ fn checkCancel(_: ?*anyopaque) Io.Cancelable!void {}
 fn randomSecure(_: ?*anyopaque, buffer: []u8) Io.RandomSecureError!void {
     if (buffer.len == 0) return;
     return impl.randomSecure(buffer);
+}
+
+/// The wall clock only. The terminal reads nothing else, and a monotonic
+/// clock would need a second syscall path per platform for no caller, so
+/// every other clock reads as zero rather than failing: `Io.now` reports
+/// a failure as an error, and a caller that asked for a clock it was
+/// promised would have to handle it. Zero is a visible, harmless value.
+fn now(_: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+    return switch (clock) {
+        .real => impl.nowReal(),
+
+        .awake, .boot, .cpu_process, .cpu_thread => .zero,
+    };
 }
 
 fn operate(

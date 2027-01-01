@@ -26,6 +26,11 @@ const TerminalScreenKey = @import("../ScreenSet.zig").Key;
 /// Re-export continuation to make it a bit more ergonomic to reference.
 pub const Continuation = continuation.Value;
 
+/// Largest optional PROGRAM_RESUME payload accepted. The C API's OSC 7577
+/// report history is at most a few KiB; this keeps a forged header from
+/// allocating more before the payload is read and validated.
+const max_program_resume_bytes: u32 = 8192;
+
 /// Errors possible while encoding one complete terminal snapshot.
 pub const EncodeError = terminal.EncodeError ||
     screen.EncodeError ||
@@ -36,6 +41,15 @@ pub const EncodeError = terminal.EncodeError ||
 
 pub const EncodeOptions = struct {
     continuation: Continuation,
+
+    /// Opaque embedder state written as an optional PROGRAM_RESUME record
+    /// before READY. The C ABI uses this for OSC 7577 report history.
+    ///
+    /// A reader from before the record knew this format (version 3) skips
+    /// it and restores the terminal without the history; that is checked
+    /// against the previous reader's own rule in a test below, so the
+    /// format version stays 3.
+    program_resume: ?[]const u8 = null,
 };
 
 /// Encode one complete terminal snapshot.
@@ -100,6 +114,14 @@ pub fn encode(
 
     // 4. Standard Stream continuation.
     try continuation.encode(options.continuation, &stream);
+
+    // Optional embedder state, before READY so an incremental decoder has
+    // it along with the rest of the interactive state.
+    if (options.program_resume) |bytes| {
+        const writer = stream.begin(.program_resume);
+        try writer.writeAll(bytes);
+        try stream.finish();
+    }
 
     // 5. Ready marker.
     try checkpoint.encode(.ready, &stream);
@@ -261,6 +283,10 @@ pub const Decoded = struct {
     /// they are only known to be done once `next` returns null.
     kitty: std.EnumArray(TerminalScreenKey, kitty.Counts) = .initFill(.{}),
 
+    /// Opaque embedder state from a PROGRAM_RESUME record, if the snapshot
+    /// carried one. Allocator-owned until `deinit`.
+    program_resume: ?[]u8 = null,
+
     /// Destroy an untransferred Terminal and always free continuation bytes.
     /// After `toOwned`, this leaves the caller-owned Terminal untouched.
     pub fn deinit(self: *Decoded, alloc: Allocator) void {
@@ -269,6 +295,7 @@ pub const Decoded = struct {
             .ground => {},
             .bytes => |bytes| alloc.free(bytes),
         }
+        if (self.program_resume) |bytes| alloc.free(bytes);
         self.* = undefined;
     }
 
@@ -414,6 +441,9 @@ pub const Decoder = struct {
 
             /// More than one SCREEN names the same key.
             DuplicateScreen,
+
+            /// A PROGRAM_RESUME record declares an oversized payload.
+            ProgramResumeTooLarge,
         };
 
     /// Decode through the READY marker and return the renderable state.
@@ -548,8 +578,35 @@ pub const Decoder = struct {
             .bytes => |bytes| alloc.free(bytes),
         };
 
+        // An optional PROGRAM_RESUME record carries opaque embedder state.
+        // It sits between CONTINUATION and READY. A reader that does not
+        // know its tag, such as the version 3 reader this format grew from,
+        // skips it in `record.nextHeader` and finds READY after it, so the
+        // version stays 3. The test below runs the previous reader's rule.
+        var program_resume: ?[]u8 = null;
+        errdefer if (program_resume) |bytes| alloc.free(bytes);
+        var ready_header = try record.nextHeader(reader);
+        if (ready_header.tag == .program_resume) {
+            var record_reader: record.Reader = undefined;
+            record_reader.initHeader(reader, ready_header);
+            // Checked before the payload is allocated, so a forged header
+            // cannot make the decoder ask for more than the cap.
+            if (record_reader.header.payload_len > max_program_resume_bytes) {
+                return error.ProgramResumeTooLarge;
+            }
+            const bytes = bytes: {
+                const bytes = try alloc.alloc(u8, record_reader.header.payload_len);
+                errdefer alloc.free(bytes);
+                try record_reader.payloadReader().readSliceAll(bytes);
+                try record_reader.finish();
+                break :bytes bytes;
+            };
+            program_resume = bytes;
+            ready_header = try record.nextHeader(reader);
+        }
+
         // READY marks the exact envelope-through-CONTINUATION boundary.
-        try checkpoint.decode(.ready, reader, try record.nextHeader(reader));
+        try checkpoint.decode(.ready, reader, ready_header);
 
         // Record where history may be applied. The declared keys route the
         // HISTORY sequences, and the generations detect declared screens
@@ -585,6 +642,7 @@ pub const Decoder = struct {
             .continuation = decoded_continuation,
             .history_rows = history_rows,
             .kitty = kitty_counts,
+            .program_resume = program_resume,
         };
     }
 
@@ -2843,3 +2901,141 @@ test "complete snapshot restore keeps writing into its active page" {
         try testing.expectEqual(original.pages.page_size, primary.pages.page_size);
     }
 }
+
+test "snapshot carries optional embedder state" {
+    const testing = std.testing;
+
+    var t = try Terminal.init(testing.io, testing.allocator, .{ .cols = 2, .rows = 2 });
+    defer t.deinit(testing.allocator);
+
+    const state = "embedder-state\x00\x01\xff";
+
+    var bytes: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer bytes.deinit();
+    try encode(testing.allocator, &bytes.writer, &t, .{
+        .continuation = .ground,
+        .program_resume = state,
+    });
+
+    // The record does not change the format version: a snapshot that
+    // carries it is still version 3, which the previous reader accepts.
+    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, bytes.written()[8..10], .little));
+
+    var source: std.Io.Reader = .fixed(bytes.written());
+    var restored = try decode(testing.allocator, testing.io, &source, test_decode_options);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqualStrings(state, restored.program_resume.?);
+
+    // Without the option no record is written and nothing is restored.
+    var plain: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer plain.deinit();
+    try encode(testing.allocator, &plain.writer, &t, test_encode_options);
+    var plain_source: std.Io.Reader = .fixed(plain.written());
+    var plain_decoded = try decode(testing.allocator, testing.io, &plain_source, test_decode_options);
+    defer plain_decoded.deinit(testing.allocator);
+    try testing.expect(plain_decoded.program_resume == null);
+
+    // The previous reader, pinned in testdata/reader_v3.zig, accepts the
+    // envelope and skips the record on its way to READY. Both of its
+    // decisions are its own code; this asserts the outcome that keeps the
+    // version at 3.
+    const base_reader = @import("testdata/reader_v3.zig");
+    try base_reader.envelopeCheck(bytes.written());
+    try base_reader.readyCheck(bytes.written(), continuationEnd(bytes.written()));
+}
+
+/// The offset of the record that follows the last screen's CONTINUATION,
+/// which is where the previous reader's READY check begins.
+fn continuationEnd(bytes: []const u8) usize {
+    var offset: usize = envelope.encoded_len;
+    while (offset < bytes.len) {
+        const header: record.Header = .{
+            .tag = @fromBackingInt(@intCast(std.mem.readInt(u16, bytes[offset..][0..2], .little))),
+            .payload_len = std.mem.readInt(u32, bytes[offset + 2 ..][0..4], .little),
+            .crc32c = 0,
+        };
+        const next = offset + record.Header.len + header.payload_len;
+        if (header.tag == .continuation) return next;
+        offset = next;
+    }
+    unreachable;
+}
+
+test "an oversized PROGRAM_RESUME payload is refused before it is allocated" {
+    const testing = std.testing;
+
+    var t = try Terminal.init(testing.io, testing.allocator, .{ .cols = 2, .rows = 2 });
+    defer t.deinit(testing.allocator);
+
+    var bytes: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer bytes.deinit();
+    try encode(testing.allocator, &bytes.writer, &t, .{
+        .continuation = .ground,
+        .program_resume = "history",
+    });
+
+    // Rewrite the record's declared payload length to one byte past the
+    // cap. The CRC no longer matches, but the size check runs first and
+    // must be what refuses it: a decoder that trusted the header would ask
+    // the allocator for the whole payload before reading a byte of it.
+    const record_at = std.mem.indexOf(u8, bytes.written(), "history").? - record.Header.len;
+    std.mem.writeInt(u32, bytes.written()[record_at + 2 ..][0..4], max_program_resume_bytes + 1, .little);
+
+    // An allocator that refuses any allocation larger than the cap. The
+    // decode of a 2x2 terminal makes none that large, so the only way to
+    // reach OutOfMemory here is to allocate the declared payload first.
+    // The error must instead be the guard's own.
+    var capped = CapAllocator{ .child = testing.allocator, .max = max_program_resume_bytes };
+    var source: std.Io.Reader = .fixed(bytes.written());
+    var buf: [1]u8 = undefined;
+    var limited = source.limited(.unlimited, &buf);
+    try testing.expectError(
+        error.ProgramResumeTooLarge,
+        decode(capped.allocator(), testing.io, &limited.interface, test_decode_options),
+    );
+    try testing.expectEqual(@as(usize, 0), capped.refused);
+}
+
+/// An allocator that refuses any single allocation larger than `max`.
+const CapAllocator = struct {
+    child: std.mem.Allocator,
+    max: usize,
+    refused: usize = 0,
+
+    fn allocator(self: *CapAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CapAllocator = @ptrCast(@alignCast(ctx));
+        if (len > self.max) {
+            self.refused += 1;
+            return null;
+        }
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CapAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > self.max) return false;
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CapAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > self.max) return null;
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CapAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};

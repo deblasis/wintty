@@ -1491,6 +1491,41 @@
         }
       }
     },
+    "GhosttyTerminalProgramResume": {
+      "kind": "struct",
+      "size": 32,
+      "align": 8,
+      "fields": {
+        "pid": {
+          "offset": 0,
+          "size": 4,
+          "type": "u32"
+        },
+        "time": {
+          "offset": 8,
+          "size": 8,
+          "type": "u64"
+        },
+        "argv": {
+          "offset": 16,
+          "size": 4,
+          "type": "pointer",
+          "elem": "GhosttyString",
+          "const": true,
+          "nullable": true
+        },
+        "argv_len": {
+          "offset": 20,
+          "size": 4,
+          "type": "u32"
+        },
+        "cwd": {
+          "offset": 24,
+          "size": 8,
+          "type": "GhosttyString"
+        }
+      }
+    },
     "GhosttyTerminalProgramStatus": {
       "kind": "struct",
       "size": 44,
@@ -2825,6 +2860,8 @@
         "PNG": 2,
         "GRAY_ALPHA": 3,
         "GRAY": 4,
+        "JPEG": 5,
+        "GIF": 6,
         "MAX_VALUE": 2147483647
       }
     },
@@ -3013,9 +3050,15 @@
       "values": {
         "INVALID": 0,
         "CHANGE_WINDOW_TITLE_STR": 1,
-        "UNKNOWN_CONTENT": 2,
-        "UNKNOWN_TRUNCATED": 3,
-        "UNKNOWN_TERMINATOR": 4,
+        "UNKNOWN_CONTENT": 8,
+        "UNKNOWN_TRUNCATED": 9,
+        "UNKNOWN_TERMINATOR": 10,
+        "PROMPT_REPORT_CWD_STR": 2,
+        "PROMPT_REPORT_EXIT_CODE_I64": 3,
+        "PROMPT_REPORT_SHELL_STR": 4,
+        "PROMPT_REPORT_GIT_HEAD_STR": 5,
+        "PROMPT_REPORT_GIT_BRANCH_STR": 6,
+        "PROMPT_REPORT_GIT_DIRTY_BOOL": 7,
         "MAX_VALUE": 2147483647
       },
       "keys": {
@@ -3034,6 +3077,38 @@
         "UNKNOWN_TERMINATOR": {
           "direction": "out",
           "type": "GhosttyOscTerminator"
+        },
+        "PROMPT_REPORT_CWD_STR": {
+          "direction": "out",
+          "type": "pointer",
+          "elem": "u8",
+          "const": true
+        },
+        "PROMPT_REPORT_EXIT_CODE_I64": {
+          "direction": "out",
+          "type": "i64"
+        },
+        "PROMPT_REPORT_SHELL_STR": {
+          "direction": "out",
+          "type": "pointer",
+          "elem": "u8",
+          "const": true
+        },
+        "PROMPT_REPORT_GIT_HEAD_STR": {
+          "direction": "out",
+          "type": "pointer",
+          "elem": "u8",
+          "const": true
+        },
+        "PROMPT_REPORT_GIT_BRANCH_STR": {
+          "direction": "out",
+          "type": "pointer",
+          "elem": "u8",
+          "const": true
+        },
+        "PROMPT_REPORT_GIT_DIRTY_BOOL": {
+          "direction": "out",
+          "type": "bool"
         }
       }
     },
@@ -3101,8 +3176,19 @@
         "KITTY_DND_PROTOCOL": 24,
         "HIERARCHICAL_CONTEXT": 25,
         "KITTY_DESKTOP_NOTIFICATION": 26,
-        "UNKNOWN": 27,
-        "PROGRAM_STATUS": 28,
+        "ITERM2_IMAGE_TRANSMIT": 27,
+        "ITERM2_MULTIPART_IMAGE": 28,
+        "ITERM2_REPORT_CELL_SIZE": 29,
+        "PROMPT_REPORT": 30,
+        "UNKNOWN": 31,
+        "PROGRAM_STATUS": 32,
+        "ITERM2_REPORT_CAPABILITIES": 33,
+        "APP_REPORT": 34,
+        "LOCALE": 35,
+        "FONT_WINDOW_SIZE": 36,
+        "KITTY_COLOR_STACK_PUSH": 37,
+        "KITTY_COLOR_STACK_POP": 38,
+        "PROGRAM_RESUME": 39,
         "TYPE_MAX_VALUE": 2147483647
       }
     },
@@ -3159,6 +3245,19 @@
         "BLOCKED": 3,
         "ERROR": 4,
         "CLEAR": 5,
+        "MAX_VALUE": 2147483647
+      }
+    },
+    "GhosttyPathType": {
+      "kind": "enum",
+      "size": 4,
+      "align": 4,
+      "underlying": "i32",
+      "prefix": "GHOSTTY_PATH_TYPE_",
+      "values": {
+        "INVALID": 0,
+        "POSIX": 1,
+        "WINDOWS": 2,
         "MAX_VALUE": 2147483647
       }
     },
@@ -4015,6 +4114,7 @@
         "CSI_16_T": 2,
         "CSI_18_T": 3,
         "CSI_19_T": 4,
+        "ITERM2_REPORT_CELL_SIZE": 5,
         "STYLE_MAX_VALUE": 2147483647
       }
     },
@@ -4179,6 +4279,18 @@
         "TAG_MAX_VALUE": 2147483647
       }
     },
+    "GhosttySysClock": {
+      "kind": "enum",
+      "size": 4,
+      "align": 4,
+      "underlying": "i32",
+      "prefix": "GHOSTTY_SYS_CLOCK_",
+      "values": {
+        "INVALID": 0,
+        "REAL": 1,
+        "MAX_VALUE": 2147483647
+      }
+    },
     "GhosttySysLogLevel": {
       "kind": "enum",
       "size": 4,
@@ -4205,6 +4317,9 @@
         "DECODE_PNG": 2,
         "LOG": 3,
         "RANDOM_SECURE": 4,
+        "DECODE_JPEG": 5,
+        "DECODE_GIF": 6,
+        "CLOCK": 7,
         "MAX_VALUE": 2147483647
       },
       "keys": {
@@ -4223,6 +4338,18 @@
         "RANDOM_SECURE": {
           "direction": "in",
           "type": "GhosttySysRandomSecureFn"
+        },
+        "DECODE_JPEG": {
+          "direction": "in",
+          "type": "GhosttySysDecodeJpegFn"
+        },
+        "DECODE_GIF": {
+          "direction": "in",
+          "type": "GhosttySysDecodeGifFn"
+        },
+        "CLOCK": {
+          "direction": "in",
+          "type": "GhosttySysClockFn"
         }
       }
     },
@@ -4551,6 +4678,9 @@
         "XT_CHECKSUM_EXTENSION": 46,
         "PROGRAM_STATUS": 47,
         "RESIZE_WINDOW": 48,
+        "PROGRAM_RESUME": 49,
+        "PROGRAM_RESUME_TOKEN": 50,
+        "PROGRAM_RESUME_PATH_TYPE": 51,
         "MAX_VALUE": 2147483647
       },
       "keys": {
@@ -4747,6 +4877,18 @@
         "RESIZE_WINDOW": {
           "direction": "in",
           "type": "GhosttyTerminalResizeWindowFn"
+        },
+        "PROGRAM_RESUME": {
+          "direction": "in",
+          "type": "GhosttyTerminalProgramResumeFn"
+        },
+        "PROGRAM_RESUME_TOKEN": {
+          "direction": "in",
+          "type": "GhosttyString"
+        },
+        "PROGRAM_RESUME_PATH_TYPE": {
+          "direction": "in",
+          "type": "GhosttyPathType"
         }
       }
     },
@@ -5373,7 +5515,99 @@
         "type": "bool"
       }
     },
+    "GhosttySysClockFn": {
+      "kind": "callback",
+      "size": 4,
+      "align": 4,
+      "params": [
+        {
+          "type": "pointer",
+          "elem": "opaque",
+          "const": false,
+          "nullable": true
+        },
+        {
+          "type": "GhosttySysClock"
+        },
+        {
+          "type": "pointer",
+          "elem": "u64",
+          "const": false
+        }
+      ],
+      "return": {
+        "type": "bool"
+      }
+    },
     "GhosttySysDecodePngFn": {
+      "kind": "callback",
+      "size": 4,
+      "align": 4,
+      "params": [
+        {
+          "type": "pointer",
+          "elem": "opaque",
+          "const": false,
+          "nullable": true
+        },
+        {
+          "type": "pointer",
+          "elem": "GhosttyAllocator",
+          "const": true
+        },
+        {
+          "type": "pointer",
+          "elem": "u8",
+          "const": true
+        },
+        {
+          "type": "u32"
+        },
+        {
+          "type": "pointer",
+          "elem": "GhosttySysImage",
+          "const": false
+        }
+      ],
+      "return": {
+        "type": "bool"
+      }
+    },
+    "GhosttySysDecodeGifFn": {
+      "kind": "callback",
+      "size": 4,
+      "align": 4,
+      "params": [
+        {
+          "type": "pointer",
+          "elem": "opaque",
+          "const": false,
+          "nullable": true
+        },
+        {
+          "type": "pointer",
+          "elem": "GhosttyAllocator",
+          "const": true
+        },
+        {
+          "type": "pointer",
+          "elem": "u8",
+          "const": true
+        },
+        {
+          "type": "u32"
+        },
+        {
+          "type": "pointer",
+          "elem": "GhosttySysImage",
+          "const": false
+        }
+      ],
+      "return": {
+        "type": "bool"
+      }
+    },
+    "GhosttySysDecodeJpegFn": {
       "kind": "callback",
       "size": 4,
       "align": 4,
@@ -5622,6 +5856,30 @@
       ],
       "return": {
         "type": "GhosttyString"
+      }
+    },
+    "GhosttyTerminalProgramResumeFn": {
+      "kind": "callback",
+      "size": 4,
+      "align": 4,
+      "params": [
+        {
+          "type": "GhosttyTerminal"
+        },
+        {
+          "type": "pointer",
+          "elem": "opaque",
+          "const": false,
+          "nullable": true
+        },
+        {
+          "type": "pointer",
+          "elem": "GhosttyTerminalProgramResume",
+          "const": true
+        }
+      ],
+      "return": {
+        "type": "void"
       }
     },
     "GhosttyTerminalProgramStatusFn": {

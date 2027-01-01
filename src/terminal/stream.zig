@@ -230,6 +230,8 @@ pub const Action = union(Key) {
     push_sgr: csi.SgrMask,
     /// XTPOPSGR (CSI # }): pop the SGR stack.
     pop_sgr,
+    /// Program resume report (OSC 7577).
+    program_resume: ProgramResume,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -363,6 +365,7 @@ pub const Action = union(Key) {
             "reverse_rectangle_attributes",
             "push_sgr",
             "pop_sgr",
+            "program_resume",
         },
     );
 
@@ -392,6 +395,7 @@ pub const Action = union(Key) {
         assert(@backingInt(Key.reverse_rectangle_attributes) == 126);
         assert(@backingInt(Key.push_sgr) == 127);
         assert(@backingInt(Key.pop_sgr) == 128);
+        assert(@backingInt(Key.program_resume) == 129);
     }
 
     /// C ABI functions.
@@ -749,6 +753,7 @@ pub const Action = union(Key) {
     pub const KittyDnd = osc.Command.KittyDndProtocol;
 
     pub const ProgramStatus = osc.Command.ProgramStatus;
+    pub const ProgramResume = osc.Command.ProgramResume;
 };
 
 /// Returns a type that can process a stream of tty control characters.
@@ -3558,6 +3563,10 @@ pub fn Stream(comptime H: type) type {
 
                 .program_status => |v| {
                     self.handler.vt(.program_status, v);
+                },
+
+                .program_resume => |v| {
+                    self.handler.vt(.program_resume, v);
                 },
 
                 .unknown => |v| {

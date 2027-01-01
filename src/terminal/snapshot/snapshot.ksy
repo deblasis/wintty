@@ -23,7 +23,9 @@ doc: |
 
   A decoder skips every record whose tag it does not know, wherever it
   appears, after checking its length and CRC32C. This lets newer encoders
-  add optional kinds of records without changing the format version.
+  add optional kinds of records without changing the format version. The
+  optional PROGRAM_RESUME record (tag 11) sits between CONTINUATION and
+  READY, and a format 3 reader that does not know it skips it.
 
   Because unknown records can appear between any two records, this schema
   parses a snapshot as a flat list of records ending at FINISH. Each record
@@ -50,6 +52,7 @@ enums:
     8: kitty_image_storage
     9: kitty_image_payload
     10: kitty_image_page_placements
+    11: program_resume
   kitty_format:
     0: rgb
     1: rgba
