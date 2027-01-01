@@ -99,6 +99,12 @@ fn findDxc(b: *std.Build, arch: std.Target.Cpu.Arch) ?[]const u8 {
         if (findDxcInSdk(b, arch, arch_str)) |path| return path;
     }
 
+    // Check repo-local .zig-cache/dxc (fetched by `just _fetch-dxc`).
+    const local_dxc = ".zig-cache\\dxc\\bin\\x64\\dxc.exe";
+    if (std.Io.Dir.cwd().access(b.graph.io, local_dxc, .{})) |_| {
+        return local_dxc;
+    } else |_| {}
+
     // Fall back to PATH (e.g. Vulkan SDK ships dxc.exe).
     return findDxcInPath(b);
 }
