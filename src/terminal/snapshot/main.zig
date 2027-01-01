@@ -101,7 +101,9 @@
 //!
 //! An optional PROGRAM_RESUME record may sit between CONTINUATION and READY.
 //! It carries opaque embedder state, such as OSC 7577 report history in the
-//! C API. Decoders that don't know its tag skip it.
+//! C API. A reader from before the record skips it in `nextHeader` like any
+//! record whose tag it does not know, so the format version stays 3; the
+//! previous reader's own rule for this is pinned in testdata/reader_v3.zig.
 //!
 //! READY and FINISH are empty marker records. READY separates the renderable
 //! active state and continuation from history; FINISH terminates the complete

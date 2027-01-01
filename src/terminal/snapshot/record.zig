@@ -130,7 +130,9 @@ pub const Tag = enum(u16) {
 
     /// Opaque embedder state carried across a snapshot, such as OSC 7577
     /// report history. Optional: a decoder skips it without losing
-    /// terminal state, since the terminal still works without it.
+    /// terminal state, since the terminal still works without it. A reader
+    /// that predates it does not name the tag and skips it in
+    /// `nextHeader`, which is why the format version did not change.
     program_resume = 11,
 
     _,

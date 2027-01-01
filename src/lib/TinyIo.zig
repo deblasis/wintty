@@ -212,11 +212,15 @@ fn randomSecure(_: ?*anyopaque, buffer: []u8) Io.RandomSecureError!void {
     return impl.randomSecure(buffer);
 }
 
+/// The wall clock only. The terminal reads nothing else, and a monotonic
+/// clock would need a second syscall path per platform for no caller, so
+/// every other clock reads as zero rather than failing: `Io.now` reports
+/// a failure as an error, and a caller that asked for a clock it was
+/// promised would have to handle it. Zero is a visible, harmless value.
 fn now(_: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
     return switch (clock) {
         .real => impl.nowReal(),
 
-        // The terminal only reads the wall clock.
         .awake, .boot, .cpu_process, .cpu_thread => .zero,
     };
 }

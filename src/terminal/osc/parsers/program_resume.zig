@@ -35,7 +35,7 @@
 //! const cmd = p.end('\x1b').?.program_resume;
 //!
 //! var state: program_resume.State = try .init(token);
-//! const report = cmd.verify(&state, now) orelse return; // ignored
+//! const report = cmd.verify(&state, now, .native) orelse return; // ignored
 //! report.pid; // 74877
 //! report.argv; // "bnZpbQ==", or empty if rejected or cleared
 //!
@@ -130,6 +130,22 @@ pub const State = struct {
         };
     }
 
+    /// Set or replace the token, keeping the report history. A report
+    /// from before the last one accepted is still refused as older, which
+    /// is the point of keeping it. Returns an error and changes nothing
+    /// unless the token is valid.
+    pub fn setToken(self: *State, token: []const u8) error{InvalidToken}!void {
+        self.replaceToken(try Token.init(token));
+    }
+
+    /// Install an already validated token, wiping the previous one and
+    /// keeping the report history. Callers that already hold a validated
+    /// `Token`, such as the C API, use this so the secret is copied once.
+    pub fn replaceToken(self: *State, token: Token) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.token));
+        self.token = token;
+    }
+
     /// The secret that shows a report came from a program you started. Make a
     /// new random one for each program and put it in `OSC7577_TOKEN` in that
     /// program's environment. Never log or show it.
@@ -170,10 +186,20 @@ pub const State = struct {
     /// a new command after a clear, is still accepted.
     ///
     /// This remembers 16 processes. When another one reports, it replaces the
-    /// process whose last report is the oldest. From then on, a process that
-    /// isn't remembered can only report at or after the oldest time still
-    /// remembered. So every older report from a replaced process is refused,
-    /// not just the one it was replaced for.
+    /// process whose last report is the oldest, but only when the new report
+    /// is from a strictly later second. A process from a second that is still
+    /// the oldest remembered keeps its digests, so its exact same-second
+    /// replay is still refused. When every entry is from the incoming report's
+    /// second or a later one, the report is ignored instead of evicting.
+    ///
+    /// From then on, a process that isn't remembered can only report from a
+    /// strictly later second than the oldest one still remembered. So every
+    /// older report from a replaced process is refused, and so is an exact
+    /// same-second replay of it.
+    ///
+    /// A report's `time` never raises the floor above `now`: a process that
+    /// isn't remembered may always report at `now`, whatever other reports
+    /// dated ahead of the clock have been accepted.
     pub const History = struct {
         /// Zero is never a valid pid or time, so it marks a free entry.
         entries: [max_entries]Entry = @splat(.{ .pid = 0, .time = 0 }),
@@ -181,9 +207,13 @@ pub const State = struct {
         pub const max_entries = 16;
 
         /// How many distinct reports from one process in one second are
-        /// remembered for repeat detection. A program rarely sends more,
-        /// and beyond this the next distinct report in the same second is
-        /// ignored rather than forgetting a digest that could be replayed.
+        /// remembered for repeat detection. Beyond this the next distinct
+        /// report in that second is ignored rather than forgetting a digest
+        /// that could be replayed. A clear is never subject to this cap: it
+        /// removes the command, and a program that asked not to be resumed
+        /// must not be refused for lack of a slot. A clear past the cap
+        /// replaces the oldest digest instead, so its own repeat is still
+        /// recognised.
         pub const max_macs_per_second = 8;
 
         pub const Mac = [Sha256.digest_length]u8;
@@ -192,15 +222,22 @@ pub const State = struct {
             pid: u32,
             time: u64,
             mac_count: u8 = 0,
+
+            /// The slot the next digest takes once the set is full. Only a
+            /// clear past the cap ever reaches it; see `max_macs_per_second`.
+            mac_next: u8 = 0,
             macs: [max_macs_per_second]Mac = @splat(@as(Mac, @splat(0))),
         };
 
         /// Record a report's time and `mac` digest, including a report with
-        /// an empty `argv`. Returns false if the report is older than the
-        /// last one from the same process, is an exact repeat at the same
-        /// second, or is older than every report remembered when its
-        /// process isn't. The report must then be ignored.
-        fn advance(self: *History, pid: u32, time: u64, mac: Mac) bool {
+        /// an empty `argv`. Returns false if the report must be ignored: it
+        /// is older than the last one from the same process, is an exact
+        /// repeat at the same second, is a distinct report past the per-second
+        /// cap (unless it is a clear), or its process isn't remembered and
+        /// the report is not from a strictly later second than the oldest one
+        /// that is. `now` is the terminal's clock and bounds the floor so
+        /// future-dated reports cannot lock other processes out.
+        fn advance(self: *History, pid: u32, time: u64, mac: Mac, now: u64, clear: bool) bool {
             // Find this pid's entry, or the oldest entry to reuse.
             var found: ?*Entry = null;
             var oldest: *Entry = &self.entries[0];
@@ -212,8 +249,7 @@ pub const State = struct {
                 if (e.time < oldest.time) oldest = e;
             }
 
-            const entry = found orelse oldest;
-            if (found != null) {
+            if (found) |entry| {
                 if (time < entry.time) return false;
                 if (time == entry.time) {
                     // An exact repeat in the same second is ignored, so a
@@ -222,18 +258,37 @@ pub const State = struct {
                     for (entry.macs[0..@as(usize, entry.mac_count)]) |seen| {
                         if (std.mem.eql(u8, &seen, &mac)) return false;
                     }
-                    if (entry.mac_count >= max_macs_per_second) return false;
+                    // Other reports stop at the cap. A clear always lands: a
+                    // program that has asked not to be resumed must not be
+                    // refused for lack of a slot. It takes the slot of the
+                    // oldest digest instead, so its own repeat is still
+                    // recognised and ignored like any other.
+                    if (entry.mac_count >= max_macs_per_second) {
+                        if (!clear) return false;
+                        entry.macs[entry.mac_next % max_macs_per_second] = mac;
+                        entry.mac_next = (entry.mac_next + 1) % max_macs_per_second;
+                        return true;
+                    }
                     entry.macs[entry.mac_count] = mac;
                     entry.mac_count += 1;
+                    entry.mac_next = entry.mac_count % max_macs_per_second;
                     return true;
                 }
-            } else if (time < entry.time) {
-                return false;
+
+                // A newer second from a remembered process.
+                entry.* = .{ .pid = pid, .time = time, .mac_count = 1, .mac_next = 1 };
+                entry.macs[0] = mac;
+                return true;
             }
 
-            // A new process, or a newer second from this one.
-            entry.* = .{ .pid = pid, .time = time, .mac_count = 1 };
-            entry.macs[0] = mac;
+            // An unknown process replaces the oldest entry only when its
+            // report is from a strictly later second, so no digest set from
+            // the report's own second is dropped while that second can still
+            // be replayed. The floor never rises above the clock.
+            const floor = @min(oldest.time, now);
+            if (oldest.pid != 0 and time <= floor) return false;
+            oldest.* = .{ .pid = pid, .time = time, .mac_count = 1, .mac_next = 1 };
+            oldest.macs[0] = mac;
             return true;
         }
 
@@ -246,10 +301,14 @@ pub const State = struct {
             return true;
         }
 
+        /// The size of one entry before its digests: pid, time, the digest
+        /// count and the next slot to replace.
+        const entry_header_len = 14;
+
         /// Write the history as snapshot payload bytes: a little-endian
         /// `u16` entry count, then each entry as pid (`u32`), time (`u64`),
-        /// mac count (`u8`), and that many 32-byte digests. The token is
-        /// never written.
+        /// mac count (`u8`), next slot to replace (`u8`), and that many
+        /// 32-byte digests. The token is never written.
         pub fn encode(
             self: *const History,
             writer: *std.Io.Writer,
@@ -258,7 +317,7 @@ pub const State = struct {
             for (self.entries) |e| if (e.pid != 0) {
                 count += 1;
             };
-            var buf: [2 + 13 + max_macs_per_second * Sha256.digest_length]u8 = undefined;
+            var buf: [2 + entry_header_len + max_macs_per_second * Sha256.digest_length]u8 = undefined;
             std.mem.writeInt(u16, buf[0..2], count, .little);
             try writer.writeAll(buf[0..2]);
             for (self.entries) |e| {
@@ -266,9 +325,10 @@ pub const State = struct {
                 std.mem.writeInt(u32, buf[0..4], e.pid, .little);
                 std.mem.writeInt(u64, buf[4..12], e.time, .little);
                 buf[12] = e.mac_count;
+                buf[13] = e.mac_next;
                 const macs_len: usize = @as(usize, e.mac_count) * Sha256.digest_length;
-                @memcpy(buf[13..][0..macs_len], std.mem.sliceAsBytes(e.macs[0..e.mac_count]));
-                try writer.writeAll(buf[0 .. 13 + macs_len]);
+                @memcpy(buf[entry_header_len..][0..macs_len], std.mem.sliceAsBytes(e.macs[0..e.mac_count]));
+                try writer.writeAll(buf[0 .. entry_header_len + macs_len]);
             }
         }
 
@@ -282,19 +342,35 @@ pub const State = struct {
             var result: History = .{};
             var i: usize = 2;
             for (0..count) |n| {
-                if (bytes.len - i < 13) return error.InvalidHistory;
+                if (bytes.len - i < entry_header_len) return error.InvalidHistory;
                 const pid = std.mem.readInt(u32, bytes[i..][0..4], .little);
                 const time = std.mem.readInt(u64, bytes[i + 4 ..][0..8], .little);
                 const mac_count = bytes[i + 12];
-                i += 13;
-                if (pid == 0 or time == 0) return error.InvalidHistory;
-                if (mac_count == 0 or mac_count > max_macs_per_second) {
+                const mac_next = bytes[i + 13];
+                i += entry_header_len;
+                // A zero pid or time is a free entry, never a reported one,
+                // and a time past year 9999 could only pin the floor for
+                // every later report. Each process appears once.
+                if (pid == 0 or time == 0 or time > max_decoded_time) {
+                    return error.InvalidHistory;
+                }
+                if (mac_count == 0 or mac_count > max_macs_per_second or
+                    mac_next >= max_macs_per_second)
+                {
                     return error.InvalidHistory;
                 }
                 const macs_len: usize = @as(usize, mac_count) * Sha256.digest_length;
                 if (bytes.len - i < macs_len) return error.InvalidHistory;
+                for (result.entries[0..n]) |seen| {
+                    if (seen.pid == pid) return error.InvalidHistory;
+                }
 
-                var entry: Entry = .{ .pid = pid, .time = time, .mac_count = mac_count };
+                var entry: Entry = .{
+                    .pid = pid,
+                    .time = time,
+                    .mac_count = mac_count,
+                    .mac_next = mac_next,
+                };
                 for (0..mac_count) |m| {
                     entry.macs[m] = bytes[i..][0..Sha256.digest_length].*;
                     i += Sha256.digest_length;
@@ -304,6 +380,11 @@ pub const State = struct {
             if (i != bytes.len) return error.InvalidHistory;
             return result;
         }
+
+        /// The latest time a decoded entry may carry. A snapshot is
+        /// embedder-supplied, and a larger value would only refuse every
+        /// report until the clock reached it.
+        pub const max_decoded_time: u64 = 253_402_300_799;
     };
 };
 
@@ -312,6 +393,18 @@ pub const State = struct {
 pub const Command = struct {
     pub const C = void;
 
+    /// The rule a report can break after its `mac` and time are good. The
+    /// report is then rejected: it removes the owner's command.
+    pub const ReadError = error{
+        InvalidPair,
+        RepeatedKey,
+        UnsupportedNeed,
+        InvalidArgv,
+        TooManyArguments,
+        InvalidCwd,
+        InvalidText,
+    };
+
     /// The body up to the final `:mac=`.
     body: []const u8,
 
@@ -319,24 +412,27 @@ pub const Command = struct {
     mac: []const u8,
 
     /// Check the report with `state`, and record it there if it counts.
-    /// `now` is the current time in seconds since the Unix epoch.
+    /// `now` is the current time in seconds since the Unix epoch, and
+    /// `path_type` is the path rule of the system the reporting program
+    /// runs on, which a freestanding build cannot know by itself.
     ///
     /// Returns null if the report must have no effect at all. That happens
-    /// when the hash is wrong, when `time` is missing, malformed or more
-    /// than a minute away from `now`, when the report doesn't name exactly
-    /// one process, and when it is older than the last report from that
-    /// process.
+    /// when the hash is wrong, when `time` is missing, malformed, more than
+    /// a minute away from `now` or ahead of it, when the report doesn't
+    /// name exactly one process, and when it is older than the last report
+    /// from that process.
     ///
     /// Any other mistake returns a report with an empty `argv`, because
     /// the process's earlier command is out of date. The reason goes to
     /// the log.
     ///
     /// ```zig
-    /// const report = cmd.verify(&state, now) orelse return;
+    /// const report = cmd.verify(&state, now, .native) orelse return;
     /// ```
-    pub fn verify(self: Command, state: *State, now: u64) ?Report {
+    pub fn verify(self: Command, state: *State, now: u64, path_type: PathType) ?Report {
         // A state without a token, restored from a snapshot but not
-        // enabled yet, accepts nothing.
+        // enabled yet, accepts nothing. Its history would still be used,
+        // but a report checked against an empty token proves nothing.
         if (state.token.len == 0) return null;
 
         var sha: Sha256 = .init(.{});
@@ -358,8 +454,9 @@ pub const Command = struct {
             self.mac[0..mac_len].*,
         )) return null;
 
-        const report = self.read(now, .native) orelse return null;
-        if (!state.history.advance(report.pid, report.time, digest)) return null;
+        const report = self.read(now, path_type) orelse return null;
+        const clear = report.argv.len == 0 and report.clear;
+        if (!state.history.advance(report.pid, report.time, digest, now, clear)) return null;
         return report;
     }
 
@@ -372,6 +469,7 @@ pub const Command = struct {
         // removed.
         var pid: ?u32 = null;
         var time: ?u64 = null;
+        var clear = false;
         var pairs: encoding.KV = .init(self.body, ':');
         while (pairs.next()) |pair| {
             const key, const maybe_value = pair;
@@ -394,12 +492,21 @@ pub const Command = struct {
                 },
                 .time => {
                     const t = parseNumber(u64, value) orelse return null;
-                    if (@max(t, now) - @min(t, now) > time_window_seconds) {
-                        log.warn("ignored OSC 7577 report time={d} now={d}", .{ t, now });
+                    // The window is symmetric in the specification, but a
+                    // report dated ahead of the clock is refused here rather
+                    // than clamped: its time would otherwise become the
+                    // floor other reports are measured against. A clock that
+                    // runs a little fast loses those reports until it catches
+                    // up, which is the program's problem, not the pane's.
+                    if (t > now or now - t > time_window_seconds) {
+                        log.debug("ignored OSC 7577 report time={d} now={d}", .{ t, now });
                         return null;
                     }
                     time = t;
                 },
+                // Only whether the key is present matters here. The second
+                // pass checks that the value is exactly `1`.
+                .clear => clear = true,
                 else => {},
             }
         }
@@ -408,6 +515,7 @@ pub const Command = struct {
             .pid = pid orelse return null,
             .time = time orelse return null,
         };
+        report.clear = clear;
         self.readCommand(path_type, &report) catch |err| {
             // Never log the body. Arguments can contain secrets.
             log.warn("rejected OSC 7577 report pid={d} err={}", .{ report.pid, err });
@@ -416,15 +524,7 @@ pub const Command = struct {
     }
 
     /// Check every pair, and set `argv` and `cwd` if they are all good.
-    fn readCommand(self: Command, path_type: PathType, report: *Report) error{
-        InvalidPair,
-        RepeatedKey,
-        UnsupportedNeed,
-        InvalidArgv,
-        TooManyArguments,
-        InvalidCwd,
-        InvalidText,
-    }!void {
+    pub fn readCommand(self: Command, path_type: PathType, report: *Report) ReadError!void {
         var argv_value: ?[]const u8 = null;
         var cwd_value: ?[]const u8 = null;
         var clear = false;
@@ -550,6 +650,12 @@ pub const Report = struct {
     /// send one.
     cwd: ?[]const u8 = null,
 
+    /// True when the program sent `clear=1`, as opposed to a report that
+    /// broke a rule. Both reach the embedder with an empty `argv`, since
+    /// both remove the command; only the report history distinguishes them,
+    /// because a clear is never held back by the per-second digest cap.
+    clear: bool = false,
+
     /// Iterate the command and its arguments, in order. There are none if
     /// `argv` is empty.
     pub fn args(self: Report) ArgIterator {
@@ -595,12 +701,15 @@ pub const Report = struct {
 };
 
 /// The rules for paths in a report according to the spec and dependent
-/// on the OS we're running.
-const PathType = enum {
+/// on the OS the reporting program runs on. A native build takes that
+/// from its own target; a freestanding build such as WebAssembly cannot
+/// know it, so its embedder selects the rule.
+pub const PathType = enum {
     posix,
     windows,
 
-    const native: PathType = if (builtin.target.os.tag == .windows) .windows else .posix;
+    /// The rule for the OS this library was built for.
+    pub const native: PathType = if (builtin.target.os.tag == .windows) .windows else .posix;
 
     /// Whether `path` is absolute. On POSIX that means it starts with `/`.
     ///
@@ -614,7 +723,7 @@ const PathType = enum {
     /// accepts `\x` and `/x`, which are relative to the current drive, and
     /// `/C:/x`, which is the current drive's root followed by a name
     /// Windows doesn't allow.
-    fn isAbsolute(self: PathType, path: []const u8) bool {
+    pub fn isAbsolute(self: PathType, path: []const u8) bool {
         switch (self) {
             .posix => return std.mem.startsWith(u8, path, "/"),
             .windows => {
@@ -649,7 +758,7 @@ const PathType = enum {
     }
 
     /// Whether `argv[0]` can be run: a command name or an absolute path.
-    fn isCommand(self: PathType, name: []const u8) bool {
+    pub fn isCommand(self: PathType, name: []const u8) bool {
         return isCommandName(name) or self.isAbsolute(name);
     }
 
@@ -660,7 +769,7 @@ const PathType = enum {
     /// and can't start with a drive, so `bin\x` and `C:nvim` are refused
     /// even on POSIX. It also can't start with `-`, which would read as an
     /// option.
-    fn isCommandName(name: []const u8) bool {
+    pub fn isCommandName(name: []const u8) bool {
         return name.len > 0 and
             name[0] != '-' and
             std.mem.indexOfAny(u8, name, "/\\") == null and
@@ -731,6 +840,9 @@ test "OSC 7577: vectors" {
         path_type: PathType = .posix,
         last: u64 = 0,
         want: ?Want = null,
+        // The rule a rejected report broke, so that a reject cannot pass
+        // for a clear: both want no argv.
+        reject: ?Command.ReadError = null,
     }{
         // A1: bare name nvim
         .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==" ++ ":mac=c651a1c22fd8e73bc900e543977dd189651f39909532c348d515ed541b8bc9db", .want = .{ .pid = 74877, .time = 1795543200, .argv = &.{"nvim"} } },
@@ -748,8 +860,6 @@ test "OSC 7577: vectors" {
         .{ .data = "7577;" ++ "pid=2147483647:time=1795543200:argv=bnZpbQ==" ++ ":mac=0d561bd3225f29d44c30cf4a6e96a8eef464b6b92e11a40f35203ae8cb8e40db", .want = .{ .pid = 2147483647, .time = 1795543200, .argv = &.{"nvim"} } },
         // A8: exactly 60 s old
         .{ .data = "7577;" ++ "pid=74877:time=1795543140:argv=bnZpbQ==" ++ ":mac=7d8ef014da2e6444538a4864c5db1764e027a0b93b445e866d5a983cd7c533f6", .want = .{ .pid = 74877, .time = 1795543140, .argv = &.{"nvim"} } },
-        // A9: exactly 60 s ahead
-        .{ .data = "7577;" ++ "pid=74877:time=1795543260:argv=bnZpbQ==" ++ ":mac=4ba8c9301a0baabc4ce1fece9607b926cace4dd816b44de6f3eac9de180b72f2", .want = .{ .pid = 74877, .time = 1795543260, .argv = &.{"nvim"} } },
         // C1: clear with a valid cwd
         .{ .data = "7577;" ++ "pid=74877:time=1795543200:clear=1:cwd=L3RtcA==" ++ ":mac=0396fe20540271164cdbb4a946648c2adb9fddc9624b08ec0992bbb2127f8079", .want = .{ .pid = 74877, .time = 1795543200 } },
         // I1: 61 s old (ignored: time outside window)
@@ -771,57 +881,57 @@ test "OSC 7577: vectors" {
         // I9: last accepted time for 74877 is 1795543201; order check beats rejection (ignored: older than last accepted)
         .{ .data = "7577;" ++ "pid=74877:time=1795543200:clear=2" ++ ":mac=4b430718c7610be297b42abb46f8d7b0de8b4ec139ca377e3baffd04b45d8f09", .last = 1795543201 },
         // R1: repeated time, both in the window (rejected: repeated key)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:time=1795543200:argv=bnZpbQ==" ++ ":mac=db903eee261ac80ca74a06548499308295578fb2c2caa5283350cc5981a9074e", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:time=1795543200:argv=bnZpbQ==" ++ ":mac=db903eee261ac80ca74a06548499308295578fb2c2caa5283350cc5981a9074e", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.RepeatedKey },
         // R2: : before :mac=, an empty pair (rejected: malformed pair)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:" ++ ":mac=61c8f23aa4cde414923ee43c216fc40f7267752ed207de5a415d914c47152f13", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:" ++ ":mac=61c8f23aa4cde414923ee43c216fc40f7267752ed207de5a415d914c47152f13", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidPair },
         // R3: doubled : (rejected: malformed pair)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200::argv=bnZpbQ==" ++ ":mac=2a97c76f6afffe12a88839cd81418da9033a9899c1224d7589eb942dc0ac1e5d", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200::argv=bnZpbQ==" ++ ":mac=2a97c76f6afffe12a88839cd81418da9033a9899c1224d7589eb942dc0ac1e5d", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidPair },
         // R4: key is not [a-z]+ (rejected: malformed pair)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:Foo=1" ++ ":mac=e6edae1bc7d9e3c45da08b82483dfe722ed37c6915389424b9eaadcce26f77b7", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:Foo=1" ++ ":mac=e6edae1bc7d9e3c45da08b82483dfe722ed37c6915389424b9eaadcce26f77b7", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidPair },
         // R5: pair has no = (rejected: malformed pair)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:foo" ++ ":mac=4fcbbcaecf49bd4805b41d8faff212a5d912f38de87b047b7f77a2bc3bc04ad9", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:foo" ++ ":mac=4fcbbcaecf49bd4805b41d8faff212a5d912f38de87b047b7f77a2bc3bc04ad9", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidPair },
         // R6: malformed pair BEFORE pid; the owner still counts (rejected: malformed pair)
-        .{ .data = "7577;" ++ "foo;:pid=74877:time=1795543200:argv=bnZpbQ==" ++ ":mac=3252aa9e2751c37e97e184b7c812e20020dfbf9e534d4e267ced35f455c36198", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "foo;:pid=74877:time=1795543200:argv=bnZpbQ==" ++ ":mac=3252aa9e2751c37e97e184b7c812e20020dfbf9e534d4e267ced35f455c36198", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidPair },
         // R7: repeated unknown key (rejected: repeated key)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:foo=1:foo=2" ++ ":mac=d6d77b1a17f5cf042ddc8fd7cfb37c3935394eaed0186054afdc4239f4d81330", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:foo=1:foo=2" ++ ":mac=d6d77b1a17f5cf042ddc8fd7cfb37c3935394eaed0186054afdc4239f4d81330", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.RepeatedKey },
         // R8: mac key repeats, final mac is right (rejected: repeated key)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:mac=0" ++ ":mac=cf0c1986c979c672a38f30a7a9eec1af0dd7b9217c00476bee51fca5ef7d8981", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:mac=0" ++ ":mac=cf0c1986c979c672a38f30a7a9eec1af0dd7b9217c00476bee51fca5ef7d8981", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.RepeatedKey },
         // R9: unknown need (rejected: need not met)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:need=later" ++ ":mac=11e8578dae45909d493bbcba36849c5c0d3ba45008d08fa8511caa648ef1bd61", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:need=later" ++ ":mac=11e8578dae45909d493bbcba36849c5c0d3ba45008d08fa8511caa648ef1bd61", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.UnsupportedNeed },
         // R10: empty name in need (rejected: need not met)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:need=cwd," ++ ":mac=855fb70516d1875bc2030d3ddf5ec6a8dc820efa3d92dd7c8b3523641edab9a5", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:need=cwd," ++ ":mac=855fb70516d1875bc2030d3ddf5ec6a8dc820efa3d92dd7c8b3523641edab9a5", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.UnsupportedNeed },
         // R11: neither argv nor clear (rejected: needs exactly one of argv and clear)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:cwd=Lw==" ++ ":mac=e29d35f8fcfe0f0c275267d15f9e60ed559566c1fdb2b3925914e8ade115b0c5", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:cwd=Lw==" ++ ":mac=e29d35f8fcfe0f0c275267d15f9e60ed559566c1fdb2b3925914e8ade115b0c5", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidArgv },
         // R12: empty argv (rejected: bad first element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=" ++ ":mac=b925f004d4d542fff261e5696df30b6d44feedef319d296ff7b0349ae2d69bf5", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=" ++ ":mac=b925f004d4d542fff261e5696df30b6d44feedef319d296ff7b0349ae2d69bf5", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidArgv },
         // R13: first element empty (rejected: bad first element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=,bnZpbQ==" ++ ":mac=50f8aaf2517a9f67cfe18ada86b0044ff394f7c3bc80644535b60d40c3e9d46b", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=,bnZpbQ==" ++ ":mac=50f8aaf2517a9f67cfe18ada86b0044ff394f7c3bc80644535b60d40c3e9d46b", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidArgv },
         // R14: first element -S (rejected: bad first element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=LVM=" ++ ":mac=2a5256b1e853aabfc0d9879bb4b41cb56b6688474b8890abb7273a0dc8bf4b72", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=LVM=" ++ ":mac=2a5256b1e853aabfc0d9879bb4b41cb56b6688474b8890abb7273a0dc8bf4b72", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidArgv },
         // R15: first element bin/x (rejected: bad first element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=YmluL3g=" ++ ":mac=00a30b19398d9ec36a1fd522ac8d54694384742d635b2e3561f6140cf61b2950", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=YmluL3g=" ++ ":mac=00a30b19398d9ec36a1fd522ac8d54694384742d635b2e3561f6140cf61b2950", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidArgv },
         // R16: wrong padding amount (rejected: bad element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ=" ++ ":mac=ba45c0dbe9d290db0ff2aa1d1cebf1efce6ecd7cdb657384a5f97a89c0ebae56", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ=" ++ ":mac=ba45c0dbe9d290db0ff2aa1d1cebf1efce6ecd7cdb657384a5f97a89c0ebae56", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidText },
         // R17: non-canonical trailing bits (rejected: bad element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbR==" ++ ":mac=af76d7659ab7746f11cfb470cf085fd99d575491a9a32335a17199f7dadfa188", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbR==" ++ ":mac=af76d7659ab7746f11cfb470cf085fd99d575491a9a32335a17199f7dadfa188", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidText },
         // R18: invalid UTF-8 (0xFF) (rejected: bad element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==,/w==" ++ ":mac=99810c8e0ce826c233340a6b3c74a65c1a49909e8cf93ce4fa25ed70be210898", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==,/w==" ++ ":mac=99810c8e0ce826c233340a6b3c74a65c1a49909e8cf93ce4fa25ed70be210898", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidText },
         // R19: C0: a\nb (rejected: bad element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==,YQpi" ++ ":mac=098e0e047b7ef8bf44f45d9ac77f12b5f2ae0276f8cc174a55ce9f2942dac10c", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==,YQpi" ++ ":mac=098e0e047b7ef8bf44f45d9ac77f12b5f2ae0276f8cc174a55ce9f2942dac10c", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidText },
         // R20: DEL (rejected: bad element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==,fw==" ++ ":mac=334c0ff064d35041d58993ea6220940973ec757a70c7f08c1b45ca910167fb20", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==,fw==" ++ ":mac=334c0ff064d35041d58993ea6220940973ec757a70c7f08c1b45ca910167fb20", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidText },
         // R21: C1: U+009B (rejected: bad element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==,wps=" ++ ":mac=685bb75c972bd451709e95f6f5198b4c3dacabae619b05f309e206e3f958fdb2", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==,wps=" ++ ":mac=685bb75c972bd451709e95f6f5198b4c3dacabae619b05f309e206e3f958fdb2", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidText },
         // R22: URL-safe alphabet: fits value, is not standard base64 (rejected: bad element)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==,-_8" ++ ":mac=ee9578248dd694de4a4532dc15b1640446e3f3ce18f53759fb9225787906ba71", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==,-_8" ++ ":mac=ee9578248dd694de4a4532dc15b1640446e3f3ce18f53759fb9225787906ba71", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidText },
         // R23: empty cwd is not absolute (rejected: bad cwd)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:cwd=" ++ ":mac=05a5f33566b31ef95e6b4334f3d5e9e45c1422ceebeaa6485c59bca12a42b626", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:cwd=" ++ ":mac=05a5f33566b31ef95e6b4334f3d5e9e45c1422ceebeaa6485c59bca12a42b626", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidCwd },
         // R24: relative cwd src (rejected: bad cwd)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:cwd=c3Jj" ++ ":mac=bba95f514c3876a6b568a0e9af46724b618bef88646bf16a5f924286fa2cb242", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:cwd=c3Jj" ++ ":mac=bba95f514c3876a6b568a0e9af46724b618bef88646bf16a5f924286fa2cb242", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidCwd },
         // R25: clear is not 1; same removal as a clear (rejected: bad clear)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:clear=0" ++ ":mac=a7ac2ade238eef2a1ff90cecb4d463c1e794d2172b607f4bda3af824eb28752c", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:clear=0" ++ ":mac=a7ac2ade238eef2a1ff90cecb4d463c1e794d2172b607f4bda3af824eb28752c", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidPair },
         // R26: argv and clear together (rejected: needs exactly one of argv and clear)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:clear=1:argv=bnZpbQ==" ++ ":mac=1442f0267c57538119e18701354b895ddc3aec44224ffe0f2f256250f0a0b177", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:clear=1:argv=bnZpbQ==" ++ ":mac=1442f0267c57538119e18701354b895ddc3aec44224ffe0f2f256250f0a0b177", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidArgv },
         // N1: no pid, so no owner: no effect (rejected: no usable pid)
         .{ .data = "7577;" ++ "time=1795543200:argv=bnZpbQ==" ++ ":mac=4c5609123e3fa48f8eb56c2dfa03e185a07f8d05bb3ad39cacd6ee63e43911a0" },
         // N2: pid does not fit its key (rejected: no usable pid)
@@ -829,7 +939,7 @@ test "OSC 7577: vectors" {
         // N3: pid over 2^31-1 (recommended limit) (rejected: no usable pid)
         .{ .data = "7577;" ++ "pid=2147483648:time=1795543200:clear=1" ++ ":mac=a03d4970f8c1e6e698a45357cb69a94b2293300cbb9877fa8b80d77609f48928" },
         // N4: repeated pid naming the same owner (rejected: repeated key; owner's old command is removed)
-        .{ .data = "7577;" ++ "pid=74877:pid=74877:time=1795543200:clear=1" ++ ":mac=8362f682cc4fc737f92de747bd7cfa53ed5b9863629989fa6ba4821873a06425", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:pid=74877:time=1795543200:clear=1" ++ ":mac=8362f682cc4fc737f92de747bd7cfa53ed5b9863629989fa6ba4821873a06425", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.RepeatedKey },
         // N5: repeated pid naming two owners: no single owner, ignored
         .{ .data = "7577;" ++ "pid=74877:pid=1:time=1795543200:clear=1" ++ ":mac=1eb7f93f77ca02bd376bc214145f3220a9ebac52cc639cbb1ebb1601aa90d7ea" },
         // W1: C:\x\nvim.exe, Windows rule
@@ -853,15 +963,22 @@ test "OSC 7577: vectors" {
         // S3: 64 elements, 63 empty
         .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==" ++ commas[0..63] ++ ":mac=2108be09a7f360cab1a1203089c548a35c0d2c27b90ae821e29d938722a9154b", .want = .{ .pid = 74877, .time = 1795543200, .argv = &([_][]const u8{"nvim"} ++ empty) } },
         // E1: 65 elements (rejected: too many elements)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==" ++ &commas ++ ":mac=626b117b6024b9bfbb451619d6110f920fcbe4c05dc9c7719c2b35e8ba3606f1", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==" ++ &commas ++ ":mac=626b117b6024b9bfbb451619d6110f920fcbe4c05dc9c7719c2b35e8ba3606f1", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.TooManyArguments },
         // E2: an hour old with a broken argv (ignored: time outside window)
         .{ .data = "7577;" ++ "pid=74877:time=1795539600:argv=YmluL3g=" ++ ":mac=6357fd980367379ec2684df3769de8aacdfaed81839cc6c9cce2e87cbaab9a25" },
         // E3: need with an empty name (rejected: need not met)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:need=" ++ ":mac=527f05fd0f513b7689394841a7ce883dd200845b2437387abbb5e26294dc4af2", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:need=" ++ ":mac=527f05fd0f513b7689394841a7ce883dd200845b2437387abbb5e26294dc4af2", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.UnsupportedNeed },
         // E5: a bare pid with no "=" (rejected: malformed pair)
-        .{ .data = "7577;" ++ "pid=74877:time=1795543200:pid:argv=bnZpbQ==" ++ ":mac=37200f34d03b1cf7db80fc445d03aef5323de57933261962cd7545a4a36348b9", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:pid:argv=bnZpbQ==" ++ ":mac=37200f34d03b1cf7db80fc445d03aef5323de57933261962cd7545a4a36348b9", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidPair },
         // E6: a bare time with no "=" (rejected: malformed pair)
-        .{ .data = "7577;" ++ "time:pid=74877:time=1795543200:argv=bnZpbQ==" ++ ":mac=75f777aafe26dcaa852a76e5ba3b9616be5b41699a461409c4450899ae337ab2", .want = .{ .pid = 74877, .time = 1795543200 } },
+        .{ .data = "7577;" ++ "time:pid=74877:time=1795543200:argv=bnZpbQ==" ++ ":mac=75f777aafe26dcaa852a76e5ba3b9616be5b41699a461409c4450899ae337ab2", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidPair },
+        // E7: an unknown key whose value leaves the value alphabet (rejected: malformed pair)
+        .{ .data = "7577;" ++ "pid=74877:time=1795543200:argv=bnZpbQ==:future=a;b" ++ ":mac=c1b7e16a2ba92f109daed8bae81c6f889fb0e528db1debf4c7f26557f8cc8254", .want = .{ .pid = 74877, .time = 1795543200 }, .reject = error.InvalidPair },
+        // E8: a time ahead of the clock by one second (ignored: future time)
+        .{ .data = "7577;" ++ "pid=74877:time=1795543201:argv=bnZpbQ==" ++ ":mac=85f3e6a326d52f28d1a0d319cc43d72e8932c844c6d18b57a20e0ae931ae5bb5" },
+        // E9: exactly 60 s ahead, which the window would otherwise admit
+        // (ignored: future time, so it can never raise the floor for others)
+        .{ .data = "7577;" ++ "pid=74877:time=1795543260:argv=bnZpbQ==" ++ ":mac=4ba8c9301a0baabc4ce1fece9607b926cace4dd816b44de6f3eac9de180b72f2" },
         // E4: no ";" (ignored: no trailing mac)
         .{ .data = "7577" },
         // X1: no trailing mac
@@ -888,40 +1005,47 @@ test "OSC 7577: vectors" {
         errdefer std.debug.print("vector {d}: {s}\n", .{ i, v.data[0..@min(v.data.len, 80)] });
 
         var state: State = try .init("dummy-token-replace-me");
-        if (v.last > 0) try testing.expect(state.history.advance(74877, v.last, @splat(0)));
+        if (v.last > 0) try testing.expect(state.history.advance(74877, v.last, @splat(0), now, false));
 
         p.reset();
         p.nextSlice(v.data);
-        const report: ?Report = report: {
-            const cmd = (p.end('\x1b') orelse break :report null).program_resume;
-            if (v.path_type == PathType.native) break :report cmd.verify(&state, now);
+        var got: ?Want = null;
+        vector: {
+            // A sequence with no trailing mac is not a command at all.
+            const cmd = (p.end('\x1b') orelse break :vector).program_resume;
 
-            // The other system's path rules skip the mac check, so vectors
-            // with a wrong mac always use the native rules.
-            const report = cmd.read(now, v.path_type) orelse break :report null;
-            if (!state.history.advance(report.pid, report.time, @splat(0))) break :report null;
-            break :report report;
-        };
+            // Every vector goes through the full check under its path rule.
+            // The wrong-mac vectors name the native rule so the comparison
+            // is not decided by the rule the host happens to run.
+            const report = cmd.verify(&state, now, v.path_type) orelse break :vector;
 
-        // Decode everything to compare it.
-        var text: [Parser.MAX_BUF]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&text);
-        var argv: [max_argv][]const u8 = undefined;
-        const got: ?Want = if (report) |r| got: {
+            // A rejected report carries the rule it broke, and a clear
+            // never does.
+            if (v.reject) |want_err| {
+                var rejected: Report = .{ .pid = report.pid, .time = report.time };
+                try testing.expectError(want_err, cmd.readCommand(v.path_type, &rejected));
+                try testing.expect(!rejected.clear);
+                try testing.expectEqualStrings("", report.argv);
+            }
+
+            // Decode everything to compare it.
+            var text: [Parser.MAX_BUF]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&text);
+            var argv: [max_argv][]const u8 = undefined;
             var len: usize = 0;
-            var it = r.args();
+            var it = report.args();
             while (it.next()) |arg| : (len += 1) {
                 const start = w.end;
                 try Report.writeText(arg, &w);
                 argv[len] = text[start..w.end];
             }
-            const cwd = if (r.cwd) |cwd| cwd: {
+            const cwd = if (report.cwd) |cwd| cwd: {
                 const start = w.end;
                 try Report.writeText(cwd, &w);
                 break :cwd text[start..w.end];
             } else null;
-            break :got .{ .pid = r.pid, .time = r.time, .argv = argv[0..len], .cwd = cwd };
-        } else null;
+            got = .{ .pid = report.pid, .time = report.time, .argv = argv[0..len], .cwd = cwd };
+        }
         try testing.expectEqualDeep(v.want, got);
     }
 }
@@ -932,11 +1056,11 @@ test "OSC 7577: same-second replay and clear" {
     const now = 1795543200;
 
     const S = struct {
-        fn send(p: *Parser, body: []const u8, mac_buf: *[64]u8) Command {
+        fn send(p: *Parser, body: []const u8, mac_buf: *[64]u8, sign_with: []const u8) Command {
             var sha: Sha256 = .init(.{});
             sha.update(body);
             sha.update(":");
-            sha.update("dummy-token-replace-me");
+            sha.update(sign_with);
             const mac = std.fmt.bytesToHex(sha.finalResult(), .lower);
             @memcpy(mac_buf, &mac);
             p.reset();
@@ -959,40 +1083,221 @@ test "OSC 7577: same-second replay and clear" {
 
     // argv at T, clear at T, then a replay of the argv at T is ignored.
     {
-        const cmd = S.send(&p, argv_body, &mac);
-        const report = cmd.verify(&state, now).?;
+        const cmd = S.send(&p, argv_body, &mac, token);
+        const report = cmd.verify(&state, now, .posix).?;
         try testing.expectEqualStrings("bnZpbQ==", report.argv);
+        try testing.expect(!report.clear);
     }
     {
-        const cmd = S.send(&p, clear_body, &mac);
-        const report = cmd.verify(&state, now).?;
+        const cmd = S.send(&p, clear_body, &mac, token);
+        const report = cmd.verify(&state, now, .posix).?;
         try testing.expectEqualStrings("", report.argv);
+        try testing.expect(report.clear);
     }
     {
         // Exact replay of the first report: ignored, so the command stays
         // cleared instead of coming back.
-        const cmd = S.send(&p, argv_body, &mac);
-        try testing.expect(cmd.verify(&state, now) == null);
+        const cmd = S.send(&p, argv_body, &mac, token);
+        try testing.expect(cmd.verify(&state, now, .posix) == null);
     }
 
     // A legitimate clear followed by a new command in the same second is
     // accepted because it is a different report.
     {
-        const cmd = S.send(&p, new_body, &mac);
-        const report = cmd.verify(&state, now).?;
+        const cmd = S.send(&p, new_body, &mac, token);
+        const report = cmd.verify(&state, now, .posix).?;
         try testing.expectEqualStrings("Y2F0", report.argv);
     }
     // Repeating that exact report is ignored.
     {
-        const cmd = S.send(&p, new_body, &mac);
-        try testing.expect(cmd.verify(&state, now) == null);
+        const cmd = S.send(&p, new_body, &mac, token);
+        try testing.expect(cmd.verify(&state, now, .posix) == null);
     }
     // A later second accepts the same body again.
     {
-        const cmd = S.send(&p, "pid=42:time=1795543201:argv=Y2F0", &mac);
-        const report = cmd.verify(&state, now + 1).?;
+        const cmd = S.send(&p, "pid=42:time=1795543201:argv=Y2F0", &mac, token);
+        const report = cmd.verify(&state, now + 1, .posix).?;
         try testing.expectEqualStrings("Y2F0", report.argv);
     }
+
+    // A state with history but no token, as a snapshot restore leaves it,
+    // accepts nothing: not a report signed with the empty token, which
+    // needs no secret at all, and not one signed with the real token. The
+    // history it carries is for another process, so nothing about this
+    // report's pid or time refuses it: only the missing token does. With
+    // the token set, the same report signed with it is accepted, which
+    // shows the history was never what stood in the way.
+    var restored = State.fromHistory(.{});
+    try testing.expect(restored.token.len == 0);
+    const fresh_body = "pid=4242:time=1795543200:argv=bnZpbQ==";
+    try testing.expect(S.send(&p, fresh_body, &mac, "").verify(&restored, now, .posix) == null);
+    try testing.expect(S.send(&p, fresh_body, &mac, token).verify(&restored, now, .posix) == null);
+    try testing.expect(restored.history.isEmpty());
+    try restored.setToken(token);
+    try testing.expect(S.send(&p, fresh_body, &mac, token).verify(&restored, now, .posix) != null);
+    try testing.expect(!restored.history.isEmpty());
+    // Replacing the token keeps the history: a report from before the one
+    // just accepted is still refused as older, whatever signed it.
+    try restored.setToken("another-dummy-token-replace-me");
+    var older_buf: [64]u8 = undefined;
+    const older = try std.fmt.bufPrint(&older_buf, "pid=4242:time={d}:argv=Y2F0", .{now - 1});
+    try testing.expect(S.send(&p, older, &mac, "another-dummy-token-replace-me").verify(&restored, now, .posix) == null);
+    try testing.expect(S.send(&p, older, &mac, token).verify(&restored, now, .posix) == null);
+
+    // A hand-built command with a short mac is refused, not sliced out of
+    // bounds.
+    const short: Command = .{ .body = argv_body, .mac = "c651" };
+    try testing.expect(short.verify(&state, now, .posix) == null);
+}
+
+test "OSC 7577: a clear is never dropped by the same-second digest cap" {
+    const testing = std.testing;
+    const now = 1795543200;
+
+    const S = struct {
+        fn send(p: *Parser, body: []const u8, mac_buf: *[64]u8) Command {
+            var sha: Sha256 = .init(.{});
+            sha.update(body);
+            sha.update(":dummy-token-replace-me");
+            const mac = std.fmt.bytesToHex(sha.finalResult(), .lower);
+            @memcpy(mac_buf, &mac);
+            p.reset();
+            p.nextSlice("7577;");
+            p.nextSlice(body);
+            p.nextSlice(":mac=");
+            p.nextSlice(mac_buf);
+            return p.end('\x1b').?.program_resume;
+        }
+    };
+
+    var p: Parser = .init(null);
+    defer p.deinit();
+    var state: State = try .init("dummy-token-replace-me");
+    var mac: [64]u8 = undefined;
+    var body_buf: [64]u8 = undefined;
+
+    // Eight distinct reports from one process in one second fill its
+    // digest set.
+    for ([_][]const u8{ "Y2F0", "ZG9n", "YmlyZA==", "ZmlzaA==", "bGlvbg==", "dGlnZXI=", "d29sZg==", "YmVhcg==" }) |a| {
+        const cmd = S.send(&p, try std.fmt.bufPrint(&body_buf, "pid=42:time={d}:argv={s}", .{ now, a }), &mac);
+        try testing.expect(cmd.verify(&state, now, .posix) != null);
+    }
+    try testing.expectEqual(
+        @as(u8, State.History.max_macs_per_second),
+        state.history.entries[0].mac_count,
+    );
+
+    // A ninth distinct command is ignored: the eighth stays current.
+    const ninth = S.send(&p, "pid=42:time=1795543200:argv=emVicmE=", &mac);
+    try testing.expect(ninth.verify(&state, now, .posix) == null);
+    try testing.expectEqual(@as(u8, State.History.max_macs_per_second), state.history.entries[0].mac_count);
+
+    // The clear that follows in the same second still lands, and reaches
+    // the embedder as a clear rather than as a rejected report.
+    const clear = S.send(&p, "pid=42:time=1795543200:clear=1", &mac).verify(&state, now, .posix);
+    try testing.expect(clear != null);
+    try testing.expectEqualStrings("", clear.?.argv);
+    try testing.expect(clear.?.clear);
+
+    // Replaying that clear is harmless and so is ignored like any repeat.
+    const replay = S.send(&p, "pid=42:time=1795543200:clear=1", &mac);
+    try testing.expect(replay.verify(&state, now, .posix) == null);
+}
+
+test "OSC 7577: eviction does not reopen a same-second cleared command" {
+    const testing = std.testing;
+    const now = 1795543200;
+
+    const S = struct {
+        fn send(p: *Parser, body: []const u8, mac_buf: *[64]u8) Command {
+            var sha: Sha256 = .init(.{});
+            sha.update(body);
+            sha.update(":dummy-token-replace-me");
+            const mac = std.fmt.bytesToHex(sha.finalResult(), .lower);
+            @memcpy(mac_buf, &mac);
+            p.reset();
+            p.nextSlice("7577;");
+            p.nextSlice(body);
+            p.nextSlice(":mac=");
+            p.nextSlice(mac_buf);
+            return p.end('\x1b').?.program_resume;
+        }
+    };
+
+    var p: Parser = .init(null);
+    defer p.deinit();
+    var state: State = try .init("dummy-token-replace-me");
+    var mac: [64]u8 = undefined;
+    var body_buf: [64]u8 = undefined;
+
+    const argv_body = "pid=42:time=1795543200:argv=bnZpbQ==";
+    _ = S.send(&p, argv_body, &mac).verify(&state, now, .posix).?;
+    _ = S.send(&p, "pid=42:time=1795543200:clear=1", &mac).verify(&state, now, .posix).?;
+    try testing.expect(S.send(&p, argv_body, &mac).verify(&state, now, .posix) == null);
+
+    // Fifteen other processes report in the same second, which fills the
+    // table with pid 42. None of them is from a later second, so none
+    // displaces pid 42's digest set.
+    for (100..115) |pid| {
+        const cmd = S.send(&p, try std.fmt.bufPrint(&body_buf, "pid={d}:time=1795543200:argv=bnZpbQ==", .{pid}), &mac);
+        try testing.expect(cmd.verify(&state, now, .posix) != null);
+    }
+    // A sixteenth other process in the same second is ignored rather than
+    // evicting an entry whose second can still be replayed.
+    const seventeenth = S.send(&p, "pid=116:time=1795543200:argv=bnZpbQ==", &mac);
+    try testing.expect(seventeenth.verify(&state, now, .posix) == null);
+    try testing.expect(!state.history.isEmpty());
+
+    // The cleared command still cannot come back.
+    try testing.expect(S.send(&p, argv_body, &mac).verify(&state, now, .posix) == null);
+
+    // From a later second a new process is admitted again, and its own
+    // same-second repeat is refused.
+    const later = S.send(&p, "pid=116:time=1795543201:argv=bnZpbQ==", &mac);
+    try testing.expect(later.verify(&state, now + 1, .posix) != null);
+    try testing.expect(S.send(&p, "pid=116:time=1795543201:argv=bnZpbQ==", &mac).verify(&state, now + 1, .posix) == null);
+}
+
+test "OSC 7577: future-dated reports cannot lock other processes out" {
+    const testing = std.testing;
+    const now = 1795543200;
+
+    const S = struct {
+        fn send(p: *Parser, body: []const u8, mac_buf: *[64]u8) Command {
+            var sha: Sha256 = .init(.{});
+            sha.update(body);
+            sha.update(":dummy-token-replace-me");
+            const mac = std.fmt.bytesToHex(sha.finalResult(), .lower);
+            @memcpy(mac_buf, &mac);
+            p.reset();
+            p.nextSlice("7577;");
+            p.nextSlice(body);
+            p.nextSlice(":mac=");
+            p.nextSlice(mac_buf);
+            return p.end('\x1b').?.program_resume;
+        }
+    };
+
+    var p: Parser = .init(null);
+    defer p.deinit();
+    var state: State = try .init("dummy-token-replace-me");
+    var mac: [64]u8 = undefined;
+    var body_buf: [64]u8 = undefined;
+
+    // A report dated ahead of the clock is ignored, however slightly, so
+    // it can never become the floor for other processes.
+    for (200..216) |pid| {
+        const cmd = S.send(&p, try std.fmt.bufPrint(&body_buf, "pid={d}:time={d}:argv=bnZpbQ==", .{ pid, now + 60 }), &mac);
+        try testing.expect(cmd.verify(&state, now, .posix) == null);
+    }
+    try testing.expect(state.history.isEmpty());
+
+    // An honest report at the clock is accepted, and so is one from the
+    // last second inside the window.
+    const honest = S.send(&p, "pid=999:time=1795543200:argv=bnZpbQ==", &mac);
+    try testing.expect(honest.verify(&state, now, .posix) != null);
+    const old = S.send(&p, "pid=998:time=1795543140:argv=bnZpbQ==", &mac);
+    try testing.expect(old.verify(&state, now, .posix) != null);
 }
 
 test "OSC 7577: paths" {
@@ -1048,83 +1353,232 @@ test "OSC 7577: history" {
     const m1: mac = @splat(1);
     const m2: mac = @splat(2);
     const m3: mac = @splat(3);
+    const now: u64 = 1000;
 
     // A replay of an older report is refused. The same second is allowed
     // for a different report, and other processes are not affected.
-    try testing.expect(history.advance(1, 100, m1));
-    try testing.expect(!history.advance(1, 100, m1));
-    try testing.expect(history.advance(1, 100, m2));
-    try testing.expect(history.advance(1, 105, m1));
-    try testing.expect(!history.advance(1, 100, m1));
-    try testing.expect(!history.advance(1, 105, m1));
-    try testing.expect(history.advance(1, 105, m2));
-    try testing.expect(history.advance(2, 90, m1));
+    try testing.expect(history.advance(1, 100, m1, now, false));
+    try testing.expect(!history.advance(1, 100, m1, now, false));
+    try testing.expect(history.advance(1, 100, m2, now, false));
+    try testing.expect(history.advance(1, 105, m1, now, false));
+    try testing.expect(!history.advance(1, 100, m1, now, false));
+    try testing.expect(!history.advance(1, 105, m1, now, false));
+    try testing.expect(history.advance(1, 105, m2, now, false));
+    try testing.expect(history.advance(2, 90, m1, now, false));
 
     // Fill the table, then report again without taking a new entry.
     for (3..State.History.max_entries + 1) |pid| {
-        try testing.expect(history.advance(@intCast(pid), 200 + pid, m1));
+        try testing.expect(history.advance(@intCast(pid), 200 + pid, m1, now, false));
     }
-    try testing.expect(!history.advance(3, 203, m1));
-    try testing.expect(history.advance(3, 203, m2));
-    try testing.expect(!history.advance(3, 202, m3));
+    try testing.expect(!history.advance(3, 203, m1, now, false));
+    try testing.expect(history.advance(3, 203, m2, now, false));
+    try testing.expect(!history.advance(3, 202, m3, now, false));
 
-    // One more process replaces pid 2, the oldest.
-    try testing.expect(history.advance(100, 300, m1));
-    try testing.expect(!history.advance(100, 299, m2));
+    // One more process replaces pid 2, the oldest, because it reports
+    // from a later second.
+    try testing.expect(history.advance(100, 300, m1, now, false));
+    try testing.expect(!history.advance(100, 299, m2, now, false));
 
-    // pid 2 is forgotten. Its reports are refused until they reach the
-    // oldest time still remembered, pid 1 at 105, even though they are
-    // newer than its own last one. So are a new process's.
-    try testing.expect(!history.advance(2, 91, m1));
-    try testing.expect(!history.advance(101, 104, m1));
+    // pid 2 is forgotten. Its reports are refused until they are from a
+    // later second than the oldest one still remembered, pid 1 at 105.
+    // So are a new process's.
+    try testing.expect(!history.advance(2, 91, m1, now, false));
+    try testing.expect(!history.advance(2, 105, m1, now, false));
+    try testing.expect(!history.advance(101, 104, m1, now, false));
+    try testing.expect(!history.advance(101, 105, m1, now, false));
 
-    // At 105 pid 2 comes back, and replaces pid 1.
-    try testing.expect(history.advance(2, 105, m3));
-    try testing.expect(!history.advance(1, 104, m1));
-    try testing.expect(!history.advance(2, 104, m3));
-    try testing.expect(history.advance(16, 216, m2));
-    try testing.expect(!history.advance(16, 216, m2));
-    try testing.expect(!history.advance(100, 299, m2));
+    // From 106 pid 2 comes back, and replaces pid 1.
+    try testing.expect(history.advance(2, 106, m3, now, false));
+    try testing.expect(!history.advance(1, 104, m1, now, false));
+    try testing.expect(!history.advance(1, 106, m1, now, false));
+    try testing.expect(history.advance(16, 216, m2, now, false));
+    try testing.expect(!history.advance(16, 216, m2, now, false));
+    try testing.expect(!history.advance(100, 299, m2, now, false));
+}
+
+test "OSC 7577: history keeps same-second digest sets under pressure" {
+    const testing = std.testing;
+    const m1: State.History.Mac = @splat(1);
+    const m2: State.History.Mac = @splat(2);
+    const m3: State.History.Mac = @splat(3);
+    const now: u64 = 100;
+
+    // Every entry is from the incoming report's second: nothing may be
+    // evicted for a seventeenth process.
+    var history: State.History = .{};
+    for (1..State.History.max_entries + 1) |pid| {
+        try testing.expect(history.advance(@intCast(pid), 100, m1, now, false));
+    }
+    try testing.expect(!history.advance(State.History.max_entries + 1, 100, m1, now, false));
+    try testing.expectEqual(@as(u32, 1), history.entries[0].pid);
+
+    // The exploit in one go: pid 1 reports and is cleared; the table is
+    // full of the same second; a new process reports; pid 1 reports a new
+    // command; the pre-clear argv report is replayed. The replay must be
+    // refused, which it is because pid 1 was never evicted.
+    var state_history: State.History = .{};
+    try testing.expect(state_history.advance(1, 100, m1, now, false));
+    for (2..State.History.max_entries + 1) |pid| {
+        try testing.expect(state_history.advance(@intCast(pid), 100, m1, now, false));
+    }
+    try testing.expect(!state_history.advance(50, 100, m1, now, false));
+    try testing.expect(state_history.advance(1, 100, m2, now, false));
+    try testing.expect(!state_history.advance(1, 100, m1, now, false));
+
+    // A later second does evict, strictly oldest first.
+    try testing.expect(state_history.advance(50, 101, m1, now, false));
+    try testing.expectEqual(@as(u32, 50), state_history.entries[0].pid);
+
+    // The cap: eight distinct reports are remembered; a ninth command is
+    // ignored and leaves the count at eight; a clear is still admitted and
+    // takes the slot of the oldest digest, so its repeat is refused. The
+    // digest it replaced is forgotten: that is the trade the cap makes.
+    var capped: State.History = .{};
+    var first: State.History.Mac = @splat(0);
+    first[0] = 1;
+    for (0..State.History.max_macs_per_second) |i| {
+        var digest: State.History.Mac = @splat(0);
+        digest[0] = @intCast(i + 1);
+        try testing.expect(capped.advance(7, 100, digest, now, false));
+    }
+    try testing.expectEqual(@as(u8, State.History.max_macs_per_second), capped.entries[0].mac_count);
+    try testing.expectEqual(@as(u8, 0), capped.entries[0].mac_next);
+    try testing.expect(!capped.advance(7, 100, m3, now, false));
+    try testing.expectEqual(@as(u8, State.History.max_macs_per_second), capped.entries[0].mac_count);
+    try testing.expect(capped.advance(7, 100, m3, now, true));
+    try testing.expectEqual(@as(u8, State.History.max_macs_per_second), capped.entries[0].mac_count);
+    try testing.expectEqual(@as(u8, 1), capped.entries[0].mac_next);
+    try testing.expect(!capped.advance(7, 100, m3, now, true));
+    // The report whose digest the clear replaced is no longer recognised,
+    // so as a command past the cap it is simply ignored, as any ninth
+    // distinct command is.
+    try testing.expect(!capped.advance(7, 100, first, now, false));
 }
 
 test "OSC 7577: history snapshot codec" {
     const testing = std.testing;
 
+    const m3: State.History.Mac = @splat(3);
     const m7: State.History.Mac = @splat(7);
     const m8: State.History.Mac = @splat(8);
     const m9: State.History.Mac = @splat(9);
     const m10: State.History.Mac = @splat(10);
     const m11: State.History.Mac = @splat(11);
+    const now: u64 = 2000;
 
     var history: State.History = .{};
     try testing.expect(history.isEmpty());
-    try testing.expect(history.advance(42, 1000, m7));
-    try testing.expect(history.advance(42, 1000, m8));
-    try testing.expect(history.advance(7, 2000, m9));
+    try testing.expect(history.advance(42, 1000, m7, now, false));
+    try testing.expect(history.advance(42, 1000, m8, now, false));
+    try testing.expect(history.advance(7, 2000, m9, now, false));
     try testing.expect(!history.isEmpty());
 
     var buf: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buf.deinit();
     try history.encode(&buf.writer);
+    // Two entries: the count, then each with its header and digests.
+    try testing.expectEqual(
+        @as(usize, 2 + 2 * State.History.entry_header_len + 3 * Sha256.digest_length),
+        buf.written().len,
+    );
 
     var restored = try State.History.decode(buf.written());
     try testing.expect(!restored.isEmpty());
-    try testing.expect(!restored.advance(42, 1000, m7));
-    try testing.expect(!restored.advance(42, 1000, m8));
-    try testing.expect(restored.advance(42, 1000, m10));
-    try testing.expect(!restored.advance(42, 999, m11));
+    try testing.expectEqualDeep(history, restored);
+    try testing.expect(!restored.advance(42, 1000, m7, now, false));
+    try testing.expect(!restored.advance(42, 1000, m8, now, false));
+    try testing.expect(restored.advance(42, 1000, m10, now, false));
+    try testing.expect(!restored.advance(42, 999, m11, now, false));
 
     // A restored state has no token and accepts nothing until one is set.
     const state = State.fromHistory(restored);
     try testing.expect(state.token.len == 0);
 
-    // Malformed payloads are refused.
+    // The next slot survives the round trip too: a full set whose clear
+    // replaced one digest refuses that clear's repeat after a snapshot.
+    var full: State.History = .{};
+    for (0..State.History.max_macs_per_second) |n| {
+        var digest: State.History.Mac = @splat(0);
+        digest[0] = @intCast(n + 1);
+        try testing.expect(full.advance(7, 100, digest, now, false));
+    }
+    try testing.expect(full.advance(7, 100, m3, now, true));
+    var full_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer full_buf.deinit();
+    try full.encode(&full_buf.writer);
+    var full_restored = try State.History.decode(full_buf.written());
+    try testing.expectEqualDeep(full, full_restored);
+    try testing.expect(!full_restored.advance(7, 100, m3, now, true));
+
+    // One entry, little-endian: count, pid, time, mac count, next slot,
+    // digest.
+    const entry = struct {
+        const len = 2 + State.History.entry_header_len + Sha256.digest_length;
+
+        fn build(pid: u32, time: u64, digest: u8, mac_count: u8, mac_next: u8) [len]u8 {
+            var bytes: [len]u8 = @splat(0);
+            std.mem.writeInt(u16, bytes[0..2], 1, .little);
+            std.mem.writeInt(u32, bytes[2..6], pid, .little);
+            std.mem.writeInt(u64, bytes[6..14], time, .little);
+            bytes[14] = mac_count;
+            bytes[15] = mac_next;
+            @memset(bytes[16..], digest);
+            return bytes;
+        }
+    };
+
+    // Malformed payloads are refused: empty, short, a free entry (zero
+    // pid or time), a time no clock will reach, a digest count out of
+    // range, a next slot out of range, a digest list shorter than its
+    // count, trailing bytes, and a repeated pid.
     try testing.expectError(error.InvalidHistory, State.History.decode(&.{}));
     try testing.expectError(error.InvalidHistory, State.History.decode(&.{ 0, 0, 0 }));
+    try testing.expectError(error.InvalidHistory, State.History.decode(&entry.build(0, 1000, 1, 1, 0)));
+    try testing.expectError(error.InvalidHistory, State.History.decode(&entry.build(42, 0, 1, 1, 0)));
     try testing.expectError(
         error.InvalidHistory,
-        State.History.decode(&.{ 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }),
+        State.History.decode(&entry.build(42, State.History.max_decoded_time + 1, 1, 1, 0)),
     );
+    try testing.expectError(
+        error.InvalidHistory,
+        State.History.decode(&entry.build(42, std.math.maxInt(u64), 1, 1, 0)),
+    );
+    try testing.expectError(error.InvalidHistory, State.History.decode(&entry.build(42, 1000, 1, 0, 0)));
+    try testing.expectError(
+        error.InvalidHistory,
+        State.History.decode(&entry.build(42, 1000, 1, State.History.max_macs_per_second + 1, 0)),
+    );
+    try testing.expectError(
+        error.InvalidHistory,
+        State.History.decode(&entry.build(42, 1000, 1, 1, State.History.max_macs_per_second)),
+    );
+    try testing.expectError(error.InvalidHistory, State.History.decode(&entry.build(42, 1000, 1, 2, 0)));
+    {
+        var truncated = entry.build(42, 1000, 1, 1, 0);
+        try testing.expectError(error.InvalidHistory, State.History.decode(truncated[0 .. truncated.len - 1]));
+        truncated[0] = 2;
+        var trailing = truncated ++ [_]u8{0};
+        trailing[0] = 1;
+        try testing.expectError(error.InvalidHistory, State.History.decode(&trailing));
+    }
+    {
+        // Two entries for the same pid.
+        var two: [2 * entry.len - 2]u8 = undefined;
+        @memcpy(two[0..entry.len], &entry.build(42, 1000, 1, 1, 0));
+        @memcpy(two[entry.len..], entry.build(42, 1001, 2, 1, 0)[2..]);
+        std.mem.writeInt(u16, two[0..2], 2, .little);
+        try testing.expectError(error.InvalidHistory, State.History.decode(&two));
+        // Two distinct pids are fine, and the latest time decodes.
+        std.mem.writeInt(u32, two[entry.len..][0..4], 43, .little);
+        const ok = try State.History.decode(&two);
+        try testing.expectEqual(@as(u32, 43), ok.entries[1].pid);
+        try testing.expectEqual(@as(u64, 1001), ok.entries[1].time);
+    }
+    {
+        // An entry at the latest allowed time is accepted.
+        const latest = try State.History.decode(&entry.build(42, State.History.max_decoded_time, 1, 1, 0));
+        try testing.expectEqual(State.History.max_decoded_time, latest.entries[0].time);
+    }
 }
 
 test "OSC 7577: token" {

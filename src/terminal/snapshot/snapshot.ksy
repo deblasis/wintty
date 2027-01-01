@@ -23,7 +23,9 @@ doc: |
 
   A decoder skips every record whose tag it does not know, wherever it
   appears, after checking its length and CRC32C. This lets newer encoders
-  add optional kinds of records without changing the format version.
+  add optional kinds of records without changing the format version. The
+  optional PROGRAM_RESUME record (tag 11) sits between CONTINUATION and
+  READY, and a format 3 reader that does not know it skips it.
 
   Because unknown records can appear between any two records, this schema
   parses a snapshot as a flat list of records ending at FINISH. Each record

@@ -1478,6 +1478,25 @@ typedef void (*GhosttyTerminalProgramStatusFn)(
  */
 
 /**
+ * The system whose path rules a program resume report (OSC 7577) is
+ * checked against. See GHOSTTY_TERMINAL_OPT_PROGRAM_RESUME_PATH_TYPE.
+ *
+ * @ingroup terminal
+ */
+typedef enum GHOSTTY_ENUM_TYPED {
+  /** Not a real rule. Its value is 0, so a zeroed or uninitialized
+   * variable is never mistaken for a real one. */
+  GHOSTTY_PATH_TYPE_INVALID = 0,
+
+  /** POSIX paths: absolute means a leading `/`. */
+  GHOSTTY_PATH_TYPE_POSIX = 1,
+
+  /** Windows paths: absolute means a drive and a root, or a UNC share. */
+  GHOSTTY_PATH_TYPE_WINDOWS = 2,
+  GHOSTTY_PATH_TYPE_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
+} GhosttyPathType;
+
+/**
  * A program's resume command, reported via OSC 7577.
  *
  * A program can tell the terminal which command would bring it back after
@@ -2821,11 +2840,39 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * the same terminal, even a different one, keeps its record of earlier
    * reports, so an old report can't be replayed. Snapshots include that
    * record but never the token, so an old report is still refused after
-   * you restore a snapshot and set the token again.
+   * you restore a snapshot and set the token again. A library that
+   * predates the record still restores the rest of such a snapshot.
+   *
+   * A process can send at most eight distinct reports in one second. A
+   * ninth that is a new command is ignored, so the eighth stays current
+   * until the next second; a clear is never ignored. An over-long report is
+   * ignored as a whole and keeps earlier records; a program whose new
+   * command is too large should send a clear first.
    *
    * Input type: GhosttyString*
    */
   GHOSTTY_TERMINAL_OPT_PROGRAM_RESUME_TOKEN = 50,
+
+  /**
+   * Select the path rule program resume reports (OSC 7577) are checked
+   * with: where `argv[0]` and `cwd` count as absolute, and what a bare
+   * command name may contain.
+   *
+   * Paths are those of the system the reporting program runs on. A native
+   * build defaults to its own system, so this is only needed when the two
+   * differ, which is always the case for a freestanding build such as
+   * WebAssembly: a browser on Windows runs Windows programs, whatever
+   * host compiled the library.
+   *
+   * GhosttyPathType_POSIX accepts `/usr/bin/nvim` and refuses `C:\x\nvim.exe`;
+   * GhosttyPathType_WINDOWS accepts `C:\x\nvim.exe` and a UNC share, and
+   * refuses `/usr/bin/nvim`. A bare name such as `nvim` is accepted under
+   * both. Set this before the first report; it applies to every later
+   * report. NULL restores the build's default.
+   *
+   * Input type: GhosttyPathType*
+   */
+  GHOSTTY_TERMINAL_OPT_PROGRAM_RESUME_PATH_TYPE = 51,
   GHOSTTY_TERMINAL_OPT_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyTerminalOption;
 

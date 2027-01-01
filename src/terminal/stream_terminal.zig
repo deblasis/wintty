@@ -179,6 +179,12 @@ pub const Handler = struct {
     /// The memory must remain valid for the lifetime of the handler.
     program_resume: ?*osc.program_resume.State = null,
 
+    /// The path rule program resume reports (OSC 7577) are checked with:
+    /// where `argv[0]` and `cwd` are absolute. A native build defaults to
+    /// its own system. A freestanding build, such as WebAssembly, cannot
+    /// know the system its programs run on, so its embedder sets this.
+    program_resume_path_type: osc.program_resume.PathType = .native,
+
     /// Maximum byte length accepted for `terminfo_name`.
     pub const max_terminfo_name_bytes = 128;
 
@@ -1140,7 +1146,11 @@ pub const Handler = struct {
         // Without a clock no report can pass the time check, so every
         // report is ignored. The check is never skipped.
         const now = sys.now(self.terminal.io(), .real) orelse return;
-        const report = cmd.verify(state, now / std.time.ns_per_s) orelse return;
+        const report = cmd.verify(
+            state,
+            now / std.time.ns_per_s,
+            self.program_resume_path_type,
+        ) orelse return;
         func(self, report);
     }
 
@@ -4814,6 +4824,14 @@ test "program_resume effect callback" {
             const mac = std.fmt.bytesToHex(sha.finalResult(), .lower);
             return std.fmt.bufPrint(&buf, "\x1B]7577;{s}:mac={s}\x1B\\", .{ body, &mac }) catch unreachable;
         }
+
+        /// Bring the clock to a report's second before it is sent. A report
+        /// dated ahead of the clock is refused, so a later report needs the
+        /// clock to have reached its time.
+        fn send(s: *Stream, sec: u64, body: []const u8) void {
+            clock_s = @max(clock_s orelse 0, sec);
+            s.nextSlice(sign(body));
+        }
     };
     S.count = 0;
     S.clock_s = S.time;
@@ -4858,7 +4876,7 @@ test "program_resume effect callback" {
     // Two processes. A clear from one reaches only that pid.
     s.nextSlice(S.sign("pid=100:time=1795543200:argv=bnZpbQ=="));
     s.nextSlice(S.sign("pid=200:time=1795543200:argv=bnZpbQ=="));
-    s.nextSlice(S.sign("pid=200:time=1795543201:clear=1"));
+    S.send(&s, S.time + 1, "pid=200:time=1795543201:clear=1");
     try testing.expectEqual(4, S.count);
     try testing.expectEqual(S.Call{ .pid = 100, .time = S.time, .argc = 1 }, S.calls[1]);
     try testing.expectEqual(S.Call{ .pid = 200, .time = S.time, .argc = 1 }, S.calls[2]);
@@ -4871,7 +4889,7 @@ test "program_resume effect callback" {
     // A rejected report removes the command, and a replay of the earlier
     // good one can't bring it back. The first argument is the relative
     // path "bin/x".
-    s.nextSlice(S.sign("pid=74877:time=1795543201:argv=YmluL3g="));
+    S.send(&s, S.time + 1, "pid=74877:time=1795543201:argv=YmluL3g=");
     try testing.expectEqual(5, S.count);
     try testing.expectEqual(S.Call{ .pid = 74877, .time = S.time + 1, .argc = 0 }, S.calls[4]);
     s.nextSlice(good);
@@ -4879,14 +4897,14 @@ test "program_resume effect callback" {
 
     // A clear followed by an exact repeat in the same second: the second
     // copy is ignored rather than reported twice.
-    s.nextSlice(S.sign("pid=100:time=1795543205:clear=1"));
-    s.nextSlice(S.sign("pid=100:time=1795543205:clear=1"));
+    S.send(&s, S.time + 5, "pid=100:time=1795543205:clear=1");
+    S.send(&s, S.time + 5, "pid=100:time=1795543205:clear=1");
     try testing.expectEqual(6, S.count);
     try testing.expectEqual(S.Call{ .pid = 100, .time = S.time + 5, .argc = 0 }, S.calls[5]);
 
     // A clear and then a new command in the same second are both reported.
-    s.nextSlice(S.sign("pid=100:time=1795543206:clear=1"));
-    s.nextSlice(S.sign("pid=100:time=1795543206:argv=Y2F0"));
+    S.send(&s, S.time + 6, "pid=100:time=1795543206:clear=1");
+    S.send(&s, S.time + 6, "pid=100:time=1795543206:argv=Y2F0");
     try testing.expectEqual(8, S.count);
     try testing.expectEqual(S.Call{ .pid = 100, .time = S.time + 6, .argc = 0 }, S.calls[6]);
     try testing.expectEqual(S.Call{ .pid = 100, .time = S.time + 6, .argc = 1 }, S.calls[7]);
@@ -4911,7 +4929,13 @@ test "program_resume effect callback" {
     try testing.expectEqual(S.Call{ .pid = 300, .time = 1795543300, .argc = 1 }, S.calls[8]);
 
     // Without a clock every report is ignored, never accepted unchecked.
+    // The report's time is 30 seconds past the epoch: had the missing clock
+    // been read as 0, this report would sit inside the window and be
+    // accepted, so this fails for exactly that mistake.
     S.clock_s = null;
+    const at_epoch = S.sign("pid=300:time=30:argv=Y2F0");
+    s.nextSlice(at_epoch);
+    try testing.expectEqual(9, S.count);
     const after = S.sign("pid=300:time=1795543301:argv=Y2F0");
     s.nextSlice(after);
     try testing.expectEqual(9, S.count);
@@ -4919,6 +4943,152 @@ test "program_resume effect callback" {
     s.nextSlice(after);
     try testing.expectEqual(10, S.count);
     try testing.expectEqual(S.Call{ .pid = 300, .time = 1795543301, .argc = 1 }, S.calls[9]);
+}
+
+test "program_resume effect applies the selected path rule" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer t.deinit(testing.allocator);
+
+    const S = struct {
+        const Call = struct { pid: u32, argc: usize };
+        var calls: [8]Call = undefined;
+        var count: usize = 0;
+        var first: [64]u8 = undefined;
+        var first_len: usize = 0;
+
+        fn programResume(_: *Handler, report: osc.program_resume.Report) void {
+            calls[count] = .{ .pid = report.pid, .argc = 0 };
+            var it = report.args();
+            var w: std.Io.Writer = .fixed(&first);
+            while (it.next()) |arg| {
+                calls[count].argc += 1;
+                if (calls[count].argc == 1) {
+                    osc.program_resume.Report.writeText(arg, &w) catch unreachable;
+                    first_len = w.end;
+                }
+            }
+            count += 1;
+        }
+
+        fn clock(_: sys.Clock) ?u64 {
+            return 1795543200 * std.time.ns_per_s;
+        }
+
+        var buf: [512]u8 = undefined;
+        fn sign(body: []const u8) []const u8 {
+            var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
+            sha.update(body);
+            sha.update(":dummy-token-replace-me");
+            const mac = std.fmt.bytesToHex(sha.finalResult(), .lower);
+            return std.fmt.bufPrint(&buf, "\x1B]7577;{s}:mac={s}\x1B\\", .{ body, &mac }) catch unreachable;
+        }
+    };
+    S.count = 0;
+    sys.clock = &S.clock;
+    defer sys.clock = null;
+
+    var handler: Handler = .init(&t);
+    handler.effects.program_resume = &S.programResume;
+    var state: osc.program_resume.State = try .init("dummy-token-replace-me");
+    handler.program_resume = &state;
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    // The default is the rule of the host this library was built for.
+    try testing.expectEqual(osc.program_resume.PathType.native, s.handler.program_resume_path_type);
+
+    // Each rule, selected at runtime on the same host, through the same
+    // stream entry point: the Windows drive-root path and the POSIX path
+    // are accepted under their own rule and rejected under the other, and
+    // a bare name is accepted under both. A rule decides between a command
+    // and a rejection; both reach the callback, and only the command
+    // carries arguments.
+    //
+    // Each rule runs with its own pids: the same body from the same pid in
+    // the same second is a replay, which the report history refuses
+    // whatever the rule, and that would hide what the rule decided.
+    const windows_text = "C:\\x\\nvim.exe";
+    const posix_text = "/usr/bin/nvim";
+    var body_buf: [64]u8 = undefined;
+
+    for ([_]struct { rule: osc.program_resume.PathType, win: bool, posix: bool, pid: u32 }{
+        .{ .rule = .windows, .win = true, .posix = false, .pid = 10 },
+        .{ .rule = .posix, .win = false, .posix = true, .pid = 20 },
+    }) |case| {
+        s.handler.program_resume_path_type = case.rule;
+        S.count = 0;
+        s.nextSlice(S.sign(try std.fmt.bufPrint(&body_buf, "pid={d}:time=1795543200:argv=QzpceFxudmltLmV4ZQ==", .{case.pid})));
+        try testing.expectEqual(1, S.count);
+        try testing.expectEqual(@as(usize, if (case.win) 1 else 0), S.calls[0].argc);
+        if (case.win) try testing.expectEqualStrings(windows_text, S.first[0..S.first_len]);
+
+        s.nextSlice(S.sign(try std.fmt.bufPrint(&body_buf, "pid={d}:time=1795543200:argv=L3Vzci9iaW4vbnZpbQ==", .{case.pid + 1})));
+        try testing.expectEqual(2, S.count);
+        try testing.expectEqual(@as(usize, if (case.posix) 1 else 0), S.calls[1].argc);
+        if (case.posix) try testing.expectEqualStrings(posix_text, S.first[0..S.first_len]);
+
+        // A bare command name is a name under both rules.
+        s.nextSlice(S.sign(try std.fmt.bufPrint(&body_buf, "pid={d}:time=1795543200:argv=bnZpbQ==", .{case.pid + 2})));
+        try testing.expectEqual(3, S.count);
+        try testing.expectEqual(@as(usize, 1), S.calls[2].argc);
+    }
+}
+
+test "program_resume effect: a clear after eight reports lands, a ninth command does not" {
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer t.deinit(testing.allocator);
+
+    const S = struct {
+        var argc: [16]usize = undefined;
+        var count: usize = 0;
+        var body_buf: [64]u8 = undefined;
+
+        fn programResume(_: *Handler, report: osc.program_resume.Report) void {
+            var n: usize = 0;
+            var it = report.args();
+            while (it.next()) |_| n += 1;
+            argc[count] = n;
+            count += 1;
+        }
+
+        fn clock(_: sys.Clock) ?u64 {
+            return 1795543200 * std.time.ns_per_s;
+        }
+
+        var buf: [512]u8 = undefined;
+        fn sign(body: []const u8) []const u8 {
+            var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
+            sha.update(body);
+            sha.update(":dummy-token-replace-me");
+            const mac = std.fmt.bytesToHex(sha.finalResult(), .lower);
+            return std.fmt.bufPrint(&buf, "\x1B]7577;{s}:mac={s}\x1B\\", .{ body, &mac }) catch unreachable;
+        }
+    };
+    S.count = 0;
+    sys.clock = &S.clock;
+    defer sys.clock = null;
+
+    var handler: Handler = .init(&t);
+    handler.effects.program_resume = &S.programResume;
+    var state: osc.program_resume.State = try .init("dummy-token-replace-me");
+    handler.program_resume = &state;
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    // Eight distinct commands for one process in one second are all
+    // reported; the ninth is ignored and the eighth stays current.
+    for ([_][]const u8{ "Y2F0", "ZG9n", "YmlyZA==", "ZmlzaA==", "bGlvbg==", "dGlnZXI=", "d29sZg==", "YmVhcg==" }) |a| {
+        const body = try std.fmt.bufPrint(&S.body_buf, "pid=300:time=1795543200:argv={s}", .{a});
+        s.nextSlice(S.sign(body));
+    }
+    try testing.expectEqual(8, S.count);
+    s.nextSlice(S.sign("pid=300:time=1795543200:argv=emVicmE="));
+    try testing.expectEqual(8, S.count);
+
+    // The program's clear, in the same second, still removes the command.
+    s.nextSlice(S.sign("pid=300:time=1795543200:clear=1"));
+    try testing.expectEqual(9, S.count);
+    try testing.expectEqual(@as(usize, 0), S.argc[8]);
 }
 
 test "program_resume effect size limit" {

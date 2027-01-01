@@ -503,6 +503,102 @@ test "set clock" {
     try testing.expectEqual(null, terminal_sys.clock);
 }
 
+/// Read the `GHOSTTY_` enumerators of one `typedef enum` in a header into
+/// a name -> value map. The MAX_VALUE sentinel, which is not an integer
+/// literal, is skipped. The terminal options have a parity test against
+/// terminal.h; this gives sys.h the same check, so a value that drifts
+/// between the header and the Zig enum fails a test instead of an
+/// embedder's build.
+fn headerEnum(
+    alloc: std.mem.Allocator,
+    header: []const u8,
+    typedef_name: []const u8,
+) !std.StringHashMapUnmanaged(i64) {
+    const close = try alloc.print("}} {s};", .{typedef_name});
+    defer alloc.free(close);
+    const end = std.mem.indexOf(u8, header, close) orelse return error.TypedefNotFound;
+    const start = std.mem.lastIndexOf(u8, header[0..end], "typedef enum") orelse return error.TypedefNotFound;
+    const open = std.mem.indexOfScalarPos(u8, header, start, '{') orelse return error.TypedefNotFound;
+
+    var map: std.StringHashMapUnmanaged(i64) = .empty;
+    errdefer map.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, header[open + 1 .. end], '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r,");
+        if (!std.mem.startsWith(u8, line, "GHOSTTY_")) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const name = std.mem.trim(u8, line[0..eq], " \t");
+        const value = std.fmt.parseInt(i64, std.mem.trim(u8, line[eq + 1 ..], " \t"), 10) catch continue;
+        // A duplicate enumerator is a redefinition no C consumer could
+        // compile; a map insert would collapse it silently.
+        if (map.contains(name)) return error.DuplicateInHeader;
+        try map.put(alloc, name, value);
+    }
+    return map;
+}
+
+/// Require every value of Zig enum `T` to appear in the named header
+/// `typedef enum` with the same number and the same name, upper-cased
+/// under `prefix`, and nothing in the header that Zig does not have.
+fn expectHeaderEnum(
+    comptime T: type,
+    path: []const u8,
+    typedef_name: []const u8,
+    comptime prefix: []const u8,
+) !void {
+    const alloc = std.testing.allocator;
+    const header = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .unlimited);
+    defer alloc.free(header);
+    var map = try headerEnum(alloc, header, typedef_name);
+    defer map.deinit(alloc);
+
+    var seen: usize = 0;
+    inline for (@typeInfo(T).@"enum".field_names, @typeInfo(T).@"enum".field_values) |field_name, field_value| {
+        var c_name_buf: [128]u8 = undefined;
+        const upper = std.ascii.upperString(c_name_buf[prefix.len..][0..field_name.len], field_name);
+        @memcpy(c_name_buf[0..prefix.len], prefix);
+        const c_name = c_name_buf[0 .. prefix.len + upper.len];
+        const value = map.get(c_name) orelse {
+            std.log.err("{s}: {s} has no {s}", .{ path, field_name, c_name });
+            return error.MissingInHeader;
+        };
+        std.testing.expectEqual(@as(i64, field_value), value) catch |err| {
+            std.log.err("{s}: {s} is {d} in zig and {d} in the header", .{ path, c_name, field_value, value });
+            return err;
+        };
+        seen += 1;
+    }
+    // Nothing in the header that zig does not have (the MAX sentinel aside).
+    try std.testing.expectEqual(seen, map.count());
+}
+
+test "sys.h GhosttySysOption matches Option" {
+    try expectHeaderEnum(
+        Option,
+        "include/ghostty/vt/sys.h",
+        "GhosttySysOption",
+        "GHOSTTY_SYS_OPT_",
+    );
+}
+
+test "sys.h GhosttySysClock matches Clock" {
+    try expectHeaderEnum(
+        Clock,
+        "include/ghostty/vt/sys.h",
+        "GhosttySysClock",
+        "GHOSTTY_SYS_CLOCK_",
+    );
+}
+
+test "sys.h GhosttySysLogLevel matches LogLevel" {
+    try expectHeaderEnum(
+        LogLevel,
+        "include/ghostty/vt/sys.h",
+        "GhosttySysLogLevel",
+        "GHOSTTY_SYS_LOG_LEVEL_",
+    );
+}
+
 test "set log with null clears" {
     global.log = null;
 

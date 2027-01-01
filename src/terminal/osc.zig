@@ -1273,13 +1273,8 @@ pub const Parser = struct {
                 // sequence never becomes a command, so whatever it carried
                 // just fails to happen. An inline image that exceeds the
                 // budget looked exactly like one that was never sent.
-                //
-                // A program can send over-long program status reports
-                // as fast as it can write; warn for those would flood
-                // the log, so they go to debug like the parser's own
-                // rejections.
                 const cap = &self.capture.?;
-                if (self.state == .@"7501") log.debug(
+                if (overflowLogLevel(self.state) == .debug) log.debug(
                     "OSC sequence was dropped, state={s} captured={d} limit={d}",
                     .{ @tagName(self.state), cap.trailing().len, cap.max_bytes },
                 ) else log.warn(
@@ -1289,6 +1284,22 @@ pub const Parser = struct {
                 self.state = .invalid;
             },
         }
+    }
+
+    /// The level an over-long sequence is logged at when it is dropped.
+    ///
+    /// Most sequences are worth a warning: the drop is otherwise invisible,
+    /// and an inline image that exceeded its budget looked exactly like one
+    /// that was never sent. A program can send over-long program status
+    /// (7501) and program resume (7577) reports as fast as it can write,
+    /// and any untrusted output can carry them, so a warning per sequence
+    /// would let a `cat`ed file flood the embedder's log. Those go to
+    /// debug, like the parser's own rejections.
+    pub fn overflowLogLevel(state: State) std.log.Level {
+        return switch (state) {
+            .@"7501", .@"7577" => .debug,
+            else => .warn,
+        };
     }
 
     /// Consume a slice of bytes, advancing the parser state. This is
@@ -2234,4 +2245,13 @@ test "OSC 7577: framing, split at every byte" {
     while (i < Parser.MAX_BUF + 1) : (i += 1) p.next('a');
     try testing.expectEqual(Parser.State.invalid, p.state);
     try testing.expect(p.end('\x1b') == null);
+
+    // The drop is logged at debug, not warn: any pane output can carry a
+    // thousand of these, and a warning each would flood the log. OSC 7501
+    // is exempt for the same reason; a genuine drop, such as an inline
+    // image over its budget, stays a warning.
+    try testing.expectEqual(std.log.Level.debug, Parser.overflowLogLevel(.@"7577"));
+    try testing.expectEqual(std.log.Level.debug, Parser.overflowLogLevel(.@"7501"));
+    try testing.expectEqual(std.log.Level.warn, Parser.overflowLogLevel(.@"1337"));
+    try testing.expectEqual(std.log.Level.warn, Parser.overflowLogLevel(.@"52"));
 }

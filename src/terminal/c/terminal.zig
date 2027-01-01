@@ -242,6 +242,16 @@ pub const ProgramResume = extern struct {
     cwd: lib.String,
 };
 
+/// C: GhosttyPathType
+pub const PathType = enum(c_int) {
+    invalid = 0,
+    posix = 1,
+    windows = 2,
+
+    /// The C value of the rule a native build starts with.
+    pub const native: PathType = if (builtin.target.os.tag == .windows) .windows else .posix;
+};
+
 /// C: GhosttySemanticPromptKind
 pub const SemanticPromptKind = Handler.SemanticPrompt.Kind;
 
@@ -1570,6 +1580,7 @@ pub const Option = enum(c_int) {
     resize_window = 48,
     program_resume = 49,
     program_resume_token = 50,
+    program_resume_path_type = 51,
 
     _,
 
@@ -1598,6 +1609,7 @@ pub const Option = enum(c_int) {
             .reset => ?Effects.ResetFn,
             .resize_window => ?Effects.ResizeWindowFn,
             .title, .pwd, .terminfo_name, .program_resume_token => ?*const lib.String,
+            .program_resume_path_type => ?*const PathType,
             .color_foreground, .color_background, .color_cursor => ?*const color.RGB.C,
             .color_palette => ?*const color.PaletteC,
             .kitty_image_storage_limit => ?*const u64,
@@ -1721,8 +1733,7 @@ fn setTyped(
             if (wrapper.program_resume) |state| {
                 // Replacing the token wipes the old one before copying,
                 // and keeps the report history.
-                std.crypto.secureZero(u8, &state.token.buf);
-                state.token = token;
+                state.replaceToken(token);
                 wrapper.stream.handler.program_resume = state;
             } else {
                 const state = wrapper.terminal.gpa().create(
@@ -1732,6 +1743,15 @@ fn setTyped(
                 wrapper.program_resume = state;
                 wrapper.stream.handler.program_resume = state;
             }
+        },
+        .program_resume_path_type => {
+            // NULL restores the build's default.
+            const path_type = (value orelse &PathType.native).*;
+            wrapper.stream.handler.program_resume_path_type = switch (path_type) {
+                .invalid => return .invalid_value,
+                .posix => .posix,
+                .windows => .windows,
+            };
         },
         .unknown_sequence => {
             wrapper.effects.unknown_sequence = value;
@@ -6326,6 +6346,111 @@ test "set program_resume_token" {
     try testing.expectEqual(Result.success, set(t, .program_resume, @ptrCast(&S.programResume)));
     S.send(t, b, now);
     try testing.expectEqual(7, S.count);
+}
+
+test "set program_resume_path_type" {
+    var t: Terminal = null;
+    try testing.expectEqual(Result.success, new(
+        &lib.alloc.test_allocator,
+        &t,
+        80,
+        24,
+    ));
+    defer free(t);
+
+    const S = struct {
+        var count: usize = 0;
+        var argv_len: usize = 0;
+        var first: [64]u8 = undefined;
+        var first_len: usize = 0;
+
+        fn programResume(
+            _: Terminal,
+            _: ?*anyopaque,
+            report: *const ProgramResume,
+        ) callconv(lib.calling_conv) void {
+            count += 1;
+            argv_len = report.argv_len;
+            first_len = 0;
+            if (report.argv) |list| for (list[0..report.argv_len]) |arg| {
+                if (first_len > 0) continue;
+                @memcpy(first[0..arg.len], arg.ptr[0..arg.len]);
+                first_len = arg.len;
+            };
+        }
+
+        /// Sign `body` with the token and write it as a report.
+        fn send(term: Terminal, body: []const u8) void {
+            var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
+            sha.update(body);
+            sha.update(":dummy-token-replace-me");
+            const mac = std.fmt.bytesToHex(sha.finalResult(), .lower);
+            vt_write(term, "\x1B]7577;", 7);
+            vt_write(term, body.ptr, body.len);
+            vt_write(term, ":mac=", 5);
+            vt_write(term, &mac, mac.len);
+            vt_write(term, "\x1B\\", 2);
+        }
+    };
+    S.count = 0;
+
+    // The default is the rule of the host this library was built for.
+    try testing.expectEqual(
+        osc.program_resume.PathType.native,
+        t.?.stream.handler.program_resume_path_type,
+    );
+
+    // The build's own rule, named in C, and the other one, each through
+    // the same option and the same report. A drive-root path is a command
+    // under the Windows rule and a relative path under POSIX; a POSIX
+    // absolute path is the reverse; a bare name is a command under both.
+    const now: u64 = @intCast(std.Io.Timestamp.now(testing.io, .real).toSeconds());
+    var buf: [128]u8 = undefined;
+    var buf2: [128]u8 = undefined;
+    var buf3: [128]u8 = undefined;
+
+    const token = lib.String.init(@as([]const u8, "dummy-token-replace-me"));
+    try testing.expectEqual(Result.success, set(t, .program_resume, @ptrCast(&S.programResume)));
+    try testing.expectEqual(Result.success, set(t, .program_resume_token, @ptrCast(&token)));
+
+    // Each rule runs with its own pids: the same body from the same pid in
+    // the same second is a replay, which the report history refuses
+    // whatever the rule, and that would hide what the rule decided.
+    for ([_]struct { rule: PathType, win: usize, posix: usize, pid: u32 }{
+        .{ .rule = .windows, .win = 1, .posix = 0, .pid = 10 },
+        .{ .rule = .posix, .win = 0, .posix = 1, .pid = 20 },
+    }) |case| {
+        const rule = case.rule;
+        try testing.expectEqual(Result.success, set(t, .program_resume_path_type, @ptrCast(&rule)));
+        try testing.expectEqual(
+            if (rule == .windows) osc.program_resume.PathType.windows else .posix,
+            t.?.stream.handler.program_resume_path_type,
+        );
+
+        // A rule decides between a command and a rejection. Both reach the
+        // callback, and only the command carries arguments.
+        S.count = 0;
+        S.send(t, try std.fmt.bufPrint(&buf, "pid={d}:time={d}:argv=QzpceFxudmltLmV4ZQ==", .{ case.pid, now }));
+        try testing.expectEqual(@as(usize, 1), S.count);
+        try testing.expectEqual(case.win, S.argv_len);
+        if (case.win == 1) try testing.expectEqualStrings("C:\\x\\nvim.exe", S.first[0..S.first_len]);
+        S.send(t, try std.fmt.bufPrint(&buf2, "pid={d}:time={d}:argv=L3Vzci9iaW4vbnZpbQ==", .{ case.pid + 1, now }));
+        try testing.expectEqual(case.posix, S.argv_len);
+        if (case.posix == 1) try testing.expectEqualStrings("/usr/bin/nvim", S.first[0..S.first_len]);
+        S.send(t, try std.fmt.bufPrint(&buf3, "pid={d}:time={d}:argv=bnZpbQ==", .{ case.pid + 2, now }));
+        try testing.expectEqual(@as(usize, 1), S.argv_len);
+        try testing.expectEqual(@as(usize, 3), S.count);
+    }
+
+    // The other way round from C: both enumerators name a rule, the
+    // invalid one is refused, and NULL restores the build's default.
+    const invalid: PathType = .invalid;
+    try testing.expectEqual(Result.invalid_value, set(t, .program_resume_path_type, @ptrCast(&invalid)));
+    try testing.expectEqual(Result.success, set(t, .program_resume_path_type, null));
+    try testing.expectEqual(
+        osc.program_resume.PathType.native,
+        t.?.stream.handler.program_resume_path_type,
+    );
 }
 
 test "set program_status callback" {

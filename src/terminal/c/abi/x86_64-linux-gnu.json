@@ -3248,6 +3248,19 @@
         "MAX_VALUE": 2147483647
       }
     },
+    "GhosttyPathType": {
+      "kind": "enum",
+      "size": 4,
+      "align": 4,
+      "underlying": "i32",
+      "prefix": "GHOSTTY_PATH_TYPE_",
+      "values": {
+        "INVALID": 0,
+        "POSIX": 1,
+        "WINDOWS": 2,
+        "MAX_VALUE": 2147483647
+      }
+    },
     "GhosttyRenderStateData": {
       "kind": "enum",
       "size": 4,
@@ -4667,6 +4680,7 @@
         "RESIZE_WINDOW": 48,
         "PROGRAM_RESUME": 49,
         "PROGRAM_RESUME_TOKEN": 50,
+        "PROGRAM_RESUME_PATH_TYPE": 51,
         "MAX_VALUE": 2147483647
       },
       "keys": {
@@ -4871,6 +4885,10 @@
         "PROGRAM_RESUME_TOKEN": {
           "direction": "in",
           "type": "GhosttyString"
+        },
+        "PROGRAM_RESUME_PATH_TYPE": {
+          "direction": "in",
+          "type": "GhosttyPathType"
         }
       }
     },
