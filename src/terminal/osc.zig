@@ -20,6 +20,7 @@ const encoding = @import("osc/encoding.zig");
 pub const color = parsers.color;
 pub const semantic_prompt = parsers.semantic_prompt;
 pub const program_status = parsers.program_status;
+pub const program_resume = parsers.program_resume;
 pub const hierarchical_context = parsers.hierarchical_context;
 
 /// A query whose answer is a fact about the app rather than the terminal
@@ -344,6 +345,11 @@ pub const Command = union(Key) {
     /// recently pushed colours. The same stack XTPUSHCOLORS uses.
     kitty_color_stack_pop: void,
 
+    /// Program resume protocol (OSC 7577). A program reports the command
+    /// that brings it back after the terminal restarts. Nothing has
+    /// checked the report yet, so use `ProgramResume.verify` to read it.
+    program_resume: ProgramResume,
+
     pub const SemanticPrompt = parsers.semantic_prompt.Command;
     pub const HierarchicalContext = parsers.hierarchical_context.Command;
 
@@ -476,6 +482,8 @@ pub const Command = union(Key) {
 
     pub const ProgramStatus = parsers.program_status.Command;
 
+    pub const ProgramResume = parsers.program_resume.Command;
+
     // NOTE: `GhosttyOscCommandType` in include/ghostty/vt/osc.h is this
     // list and has to be updated in lockstep. The parity tests in
     // src/terminal/c/terminal.zig (expectHeaderEnum) check both directions
@@ -523,6 +531,7 @@ pub const Command = union(Key) {
             "font_window_size",
             "kitty_color_stack_push",
             "kitty_color_stack_pop",
+            "program_resume",
         },
     );
 
@@ -540,6 +549,7 @@ pub const Command = union(Key) {
         assert(@backingInt(Key.font_window_size) == 36);
         assert(@backingInt(Key.kitty_color_stack_push) == 37);
         assert(@backingInt(Key.kitty_color_stack_pop) == 38);
+        assert(@backingInt(Key.program_resume) == 39);
     }
 
     /// An OSC sequence whose number this parser does not implement. For
@@ -788,6 +798,8 @@ pub const Parser = struct {
         @"75",
         @"750",
         @"7501",
+        @"757",
+        @"7577",
         @"77",
         @"70",
         @"701",
@@ -897,6 +909,7 @@ pub const Parser = struct {
             .prompt_report,
             .unknown,
             .program_status,
+            .program_resume,
             => {},
         }
 
@@ -1527,11 +1540,25 @@ pub const Parser = struct {
 
             .@"75" => switch (c) {
                 '0' => self.state = .@"750",
+                '7' => self.state = .@"757",
                 else => self.unknownOrInvalid(c),
             },
 
             .@"750" => switch (c) {
                 '1' => self.state = .@"7501",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"757" => switch (c) {
+                '7' => self.state = .@"7577",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"7577" => switch (c) {
+                // The fixed buffer holds every report the specification
+                // requires us to accept, so unverified text never
+                // allocates.
+                ';' => self.captureTrailing(.fixed),
                 else => self.unknownOrInvalid(c),
             },
 
@@ -1714,6 +1741,7 @@ pub const Parser = struct {
             .@"6",
             .@"75",
             .@"750",
+            .@"757",
             .@"77",
             .@"70",
             => bridge: {
@@ -1795,6 +1823,8 @@ pub const Parser = struct {
             .@"99" => parsers.kitty_desktop_notification.parse(self, terminator_ch),
 
             .@"7501" => parsers.program_status.parse(self, terminator_ch),
+
+            .@"7577" => parsers.program_resume.parse(self, terminator_ch),
 
             .@"133" => parsers.semantic_prompt.parse(self, terminator_ch),
 
@@ -2167,4 +2197,41 @@ test "OSC 7501: the capture stops at the body limit" {
         try testing.expect(p.state != .invalid);
         try testing.expect(p.end('\x1b') != null);
     }
+}
+
+test "OSC 7577: framing, split at every byte" {
+    const testing = std.testing;
+    const body = "pid=5:time=1795543200:clear=1";
+    const mac = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const seq = "7577;" ++ body ++ ":mac=" ++ mac;
+
+    var p: Parser = .init(testing.allocator);
+    defer p.deinit();
+
+    p.nextSlice(seq);
+    const cmd = p.end('\x1b').?;
+    try testing.expectEqualStrings(body, cmd.program_resume.body);
+    try testing.expectEqualStrings(mac, cmd.program_resume.mac);
+
+    for (0..seq.len + 1) |split| {
+        p.reset();
+        p.nextSlice(seq[0..split]);
+        p.nextSlice(seq[split..]);
+        const c = p.end(0x07).?;
+        try testing.expectEqualStrings(body, c.program_resume.body);
+        try testing.expectEqualStrings(mac, c.program_resume.mac);
+    }
+
+    // The reserved body is ignored, not turned into a command.
+    p.reset();
+    p.nextSlice("7577;?");
+    try testing.expect(p.end('\x1b') == null);
+
+    // An oversized report is dropped rather than handed on.
+    p.reset();
+    p.nextSlice("7577;");
+    var i: usize = 0;
+    while (i < Parser.MAX_BUF + 1) : (i += 1) p.next('a');
+    try testing.expectEqual(Parser.State.invalid, p.state);
+    try testing.expect(p.end('\x1b') == null);
 }

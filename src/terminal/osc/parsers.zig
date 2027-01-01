@@ -17,6 +17,7 @@ pub const kitty_desktop_notification = @import("parsers/kitty_desktop_notificati
 pub const kitty_text_sizing = @import("parsers/kitty_text_sizing.zig");
 pub const mouse_shape = @import("parsers/mouse_shape.zig");
 pub const osc9 = @import("parsers/osc9.zig");
+pub const program_resume = @import("parsers/program_resume.zig");
 pub const program_status = @import("parsers/program_status.zig");
 pub const prompt_report = @import("parsers/prompt_report.zig");
 

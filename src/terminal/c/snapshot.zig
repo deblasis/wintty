@@ -631,6 +631,10 @@ fn decoderReadyTerminal(decoder: *DecoderWrapper) anyerror!ReadyTerminal {
         else
             0,
     );
+    errdefer terminal_c.free(terminal);
+    if (decoded.program_resume) |bytes| {
+        try terminal_c.restoreProgramResumeHistory(terminal, bytes);
+    }
     return .{ .terminal = terminal, .metadata = metadata };
 }
 
@@ -711,6 +715,11 @@ pub fn encode(
     const continuation = continuationOwned(terminal);
     if (continuation.result != .success) return continuation.result;
     defer native.gpa().free(continuation.bytes);
+    const program_resume = terminal_c.programResumeHistoryAlloc(
+        terminal,
+        native.gpa(),
+    ) catch return .out_of_memory;
+    defer if (program_resume) |bytes| native.gpa().free(bytes);
 
     // Stream the snapshot through the callback adapter, batching the
     // encoder's writes into few callback invocations.
@@ -720,7 +729,10 @@ pub fn encode(
         native.gpa(),
         &adapter.interface,
         native,
-        .{ .continuation = continuationValue(continuation.bytes) },
+        .{
+            .continuation = continuationValue(continuation.bytes),
+            .program_resume = program_resume,
+        },
     ) catch |err| return mapEncodeError(err, &adapter);
     adapter.interface.flush() catch
         return mapEncodeError(error.WriteFailed, &adapter);
@@ -743,6 +755,11 @@ pub fn encode_buf(
     const continuation = continuationOwned(terminal);
     if (continuation.result != .success) return continuation.result;
     defer native.gpa().free(continuation.bytes);
+    const program_resume = terminal_c.programResumeHistoryAlloc(
+        terminal,
+        native.gpa(),
+    ) catch return .out_of_memory;
+    defer if (program_resume) |bytes| native.gpa().free(bytes);
 
     // A null size query becomes a zero-capacity fixed writer and follows the
     // same WriteFailed counting path as every other undersized destination.
@@ -752,7 +769,10 @@ pub fn encode_buf(
         native.gpa(),
         &writer,
         native,
-        .{ .continuation = continuationValue(continuation.bytes) },
+        .{
+            .continuation = continuationValue(continuation.bytes),
+            .program_resume = program_resume,
+        },
     ) catch |err| switch (err) {
         error.WriteFailed => {
             // The fixed writer may already contain a valid snapshot prefix.
@@ -762,7 +782,10 @@ pub fn encode_buf(
                 native.gpa(),
                 &counter.writer,
                 native,
-                .{ .continuation = continuationValue(continuation.bytes) },
+                .{
+                    .continuation = continuationValue(continuation.bytes),
+                    .program_resume = program_resume,
+                },
             ) catch |count_err| return mapEncodeError(count_err, null);
             out_written.* = std.math.cast(usize, counter.count) orelse
                 return .limit_exceeded;
@@ -793,6 +816,11 @@ pub fn encode_alloc(
     const continuation = continuationOwned(terminal);
     if (continuation.result != .success) return continuation.result;
     defer native.gpa().free(continuation.bytes);
+    const program_resume = terminal_c.programResumeHistoryAlloc(
+        terminal,
+        native.gpa(),
+    ) catch return .out_of_memory;
+    defer if (program_resume) |bytes| native.gpa().free(bytes);
 
     // Encode once, then transfer ownership of the writer's completed slice.
     const alloc = lib.alloc.default(alloc_);
@@ -802,7 +830,10 @@ pub fn encode_alloc(
         native.gpa(),
         &writer.writer,
         native,
-        .{ .continuation = continuationValue(continuation.bytes) },
+        .{
+            .continuation = continuationValue(continuation.bytes),
+            .program_resume = program_resume,
+        },
     ) catch |err| return mapEncodeError(err, null);
     const bytes = writer.toOwnedSlice() catch return .out_of_memory;
     out_ptr.* = bytes.ptr;
@@ -2028,4 +2059,97 @@ test "snapshot decoder restores Kitty graphics images and reports their payloads
         @ptrCast(&pixels),
     ));
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255, 0, 0, 0, 255 }, pixels.ptr[0..pixels.len]);
+}
+
+test "program resume report history survives a snapshot" {
+    const terminal_sys = @import("../sys.zig");
+    var t: terminal_c.Terminal = null;
+    try testing.expectEqual(Result.success, terminal_c.new(
+        &lib.alloc.test_allocator,
+        &t,
+        80,
+        24,
+    ));
+    defer terminal_c.free(t);
+
+    const S = struct {
+        var count: usize = 0;
+        fn programResume(
+            _: terminal_c.Terminal,
+            _: ?*anyopaque,
+            _: *const terminal_c.ProgramResume,
+        ) callconv(lib.calling_conv) void {
+            count += 1;
+        }
+        fn clock(_: terminal_sys.Clock) ?u64 {
+            return 1795543200 * std.time.ns_per_s;
+        }
+        fn send(term: terminal_c.Terminal, body: []const u8) void {
+            var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
+            sha.update(body);
+            sha.update(":dummy-token-replace-me");
+            const mac = std.fmt.bytesToHex(sha.finalResult(), .lower);
+            terminal_c.vt_write(term, "\x1B]7577;", 7);
+            terminal_c.vt_write(term, body.ptr, body.len);
+            terminal_c.vt_write(term, ":mac=", 5);
+            terminal_c.vt_write(term, &mac, mac.len);
+            terminal_c.vt_write(term, "\x1B\\", 2);
+        }
+    };
+    terminal_sys.clock = &S.clock;
+    defer terminal_sys.clock = null;
+    S.count = 0;
+
+    const token = lib.String.init(@as([]const u8, "dummy-token-replace-me"));
+    try testing.expectEqual(Result.success, terminal_c.set(t, .program_resume, @ptrCast(&S.programResume)));
+    try testing.expectEqual(Result.success, terminal_c.set(t, .program_resume_token, @ptrCast(&token)));
+
+    const body = "pid=42:time=1795543200:argv=bnZpbQ==";
+    S.send(t, body);
+    try testing.expectEqual(1, S.count);
+
+    var snapshot_ptr: ?[*]u8 = null;
+    var snapshot_len: usize = 0;
+    try testing.expectEqual(Result.success, encode_alloc(
+        t,
+        &lib.alloc.test_allocator,
+        &snapshot_ptr,
+        &snapshot_len,
+    ));
+    const snapshot = snapshot_ptr.?[0..snapshot_len];
+    defer lib.alloc.default(&lib.alloc.test_allocator).free(snapshot);
+    // The token itself is never written to a snapshot.
+    try testing.expect(std.mem.indexOf(u8, snapshot, "dummy-token-replace-me") == null);
+
+    terminal_c.free(t);
+    t = null;
+
+    var decoder: Decoder = null;
+    try testing.expectEqual(Result.success, decoder_new_buf(
+        &lib.alloc.test_allocator,
+        &decoder,
+        snapshot.ptr,
+        snapshot.len,
+    ));
+    defer if (decoder != null) decoder_free(decoder);
+    var limit: usize = 4096;
+    try testing.expectEqual(Result.success, decoder_set(decoder, .max_continuation_bytes, &limit));
+    var restored: terminal_c.Terminal = null;
+    try testing.expectEqual(Result.success, decoder_decode(decoder, &restored));
+    defer terminal_c.free(restored);
+    decoder_free(decoder);
+    decoder = null;
+
+    // The restored terminal keeps the report history but not the token, so
+    // a report is ignored until the token is set again.
+    S.count = 0;
+    S.send(restored, body);
+    try testing.expectEqual(0, S.count);
+    try testing.expectEqual(Result.success, terminal_c.set(restored, .program_resume, @ptrCast(&S.programResume)));
+    try testing.expectEqual(Result.success, terminal_c.set(restored, .program_resume_token, @ptrCast(&token)));
+    S.send(restored, body);
+    try testing.expectEqual(0, S.count);
+    // A newer different command is still accepted.
+    S.send(restored, "pid=42:time=1795543200:argv=Y2F0");
+    try testing.expectEqual(1, S.count);
 }

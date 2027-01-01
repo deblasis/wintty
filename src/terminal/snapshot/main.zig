@@ -99,6 +99,10 @@
 //! VT parser/stream up to the same state, or no bytes if it should be
 //! in the ground state.
 //!
+//! An optional PROGRAM_RESUME record may sit between CONTINUATION and READY.
+//! It carries opaque embedder state, such as OSC 7577 report history in the
+//! C API. Decoders that don't know its tag skip it.
+//!
 //! READY and FINISH are empty marker records. READY separates the renderable
 //! active state and continuation from history; FINISH terminates the complete
 //! snapshot. Every record, including both markers, is independently protected

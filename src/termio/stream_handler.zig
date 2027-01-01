@@ -817,6 +817,7 @@ pub const StreamHandler = struct {
             .title_pop => try self.titlePop(value),
             .kitty_dnd,
             .osc_unknown,
+            .program_resume,
             => {},
 
             .program_status => try self.programStatus(value),
